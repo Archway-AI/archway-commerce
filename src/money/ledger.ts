@@ -20,7 +20,9 @@ export interface Header {
   orderId: string; currency: string; taxesIncluded: boolean; shopCurrency: string | null; shopTotal?: bigint; total?: bigint;
   /** Frozen checkout exchange rate (presentment units per 1 major shop unit, db/0283 cm__orders.exchange_rate). */
   exchangeRate?: string | null;
-  /** Explicit shop ratio anchor for a zero-total market order when no exchangeRate is supplied. */
+  /** True once a command explicitly persisted a command-supplied exchangeRate (db/0947 cm__money_commands.shop_exchange_rate). */
+  shopRateFromCommand?: boolean;
+  /** Explicit shop ratio anchor persisted on cm__money_commands for a zero-total market order. */
   shopAnchor?: { total: bigint; shopTotal: bigint } | null;
   authorizedMinor?: bigint; cancelled?: boolean; imported?: boolean; importedStatus?: string;
   /** A pre-order's balance is still to collect (db/0895 cm__order_payment_schedules pending or overdue): a payment short of the charge is partial. */
@@ -565,32 +567,59 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           own.push({ kind: "units_refunded", target: "shipping", amount_minor: -a, tax_minor: -tax, included_tax_minor: -incl, source_kind: "refund", source_id: cmd.refundId, replay_key: `units:${cmd.refundId}:shipping` });
           inferred.push({ target: "shipping", amount: a, credit: { amount: a, tax: tax + incl } });
         }
+        const claimedInCmd = new Map<string, bigint>();
         const tg: Target[] = cmd.targets?.flatMap((t): Target[] => {
           const id = t.target === "line" ? t.returnId ?? cmd.returnId : undefined;
           const matches = inferred.filter((x) => x.target === t.target && x.line === t.line && (id != null ? x.returnId === id
             : !cmd.targets!.some((other) => other.line === x.line && other.returnId != null && other.returnId === x.returnId)));
           if (matches.length) {
             const amounts = allocate(t.amount, matches.map((x) => x.amount));
-            return matches.map((x, k) => ({ ...x, amount: amounts[k], returnId: t.returnId ?? x.returnId, gen: t.gen ?? x.gen }));
+            return matches.map((x, k) => ({
+              ...x,
+              amount: amounts[k],
+              qty: matches.length === 1 && t.qty != null && (t.returnId ?? x.returnId) != null ? t.qty : x.qty,
+              returnId: t.returnId ?? x.returnId,
+              gen: t.gen ?? x.gen,
+            }));
           }
           const balance = id && t.line ? returnBalance(t.line, id) : null;
           if (balance) {
+            const key = `${t.line}|${id}`;
+            const already = claimedInCmd.get(key) ?? 0n;
             let qty = t.qty;
             if (qty == null) {
-              const avail = max(0n, balance.units - balance.claimed);
+              const avail = max(0n, balance.units - balance.claimed - already);
               if (t.amount === 0n || avail === 0n) qty = 0n;
               else {
                 let n = 0n;
-                const base = cumShare(balance.amount, balance.claimed, balance.units);
-                while (n < avail && cumShare(balance.amount, balance.claimed + n, balance.units) - base < t.amount) n++;
+                const base = cumShare(balance.amount, balance.claimed + already, balance.units);
+                while (n < avail && cumShare(balance.amount, balance.claimed + already + n, balance.units) - base < t.amount) n++;
                 qty = n;
               }
             }
+            claimedInCmd.set(key, already + qty);
             return [{ ...t, qty, returnId: id, gen: t.gen ?? balance.gen,
               credit: { amount: max(0n, balance.amount - balance.used), tax: max(0n, balance.tax - balance.usedTax) } }];
           }
           return [id != null ? { ...t, returnId: id, qty: t.qty ?? 0n } : t];
         }) ?? inferred;
+        if (!outside) {
+          const claimedByReturn = new Map<string, { line: string; returnId: string; qty: bigint }>();
+          for (const t of tg) {
+            if (t.target !== "line" || t.returnId == null) continue;
+            const q = t.qty ?? 0n;
+            if (q <= 0n) continue;
+            const key = `${t.line}|${t.returnId}`;
+            const cur = claimedByReturn.get(key);
+            if (cur) cur.qty += q;
+            else claimedByReturn.set(key, { line: t.line!, returnId: t.returnId, qty: q });
+          }
+          for (const { line, returnId, qty } of claimedByReturn.values()) {
+            const balance = returnBalance(line, returnId);
+            const avail = balance ? max(0n, balance.units - balance.claimed) : 0n;
+            if (qty > avail) refuse("P4_return_units", `line ${line} return ${returnId} claims ${qty} units, only ${avail} available`);
+          }
+        }
         const legs: Leg[] = cmd.type === "request_refund" ? [{ tender: null, ref: null, amount: cmd.amount!, reserve: true }] : cmd.type === "outside_refund" ? [{ tender: "stripe", ref: cmd.ref, amount: cmd.amount! }] : cmd.legs!.map((l) => ({ ...l, reserve: l.tender === "stripe" }));
         const restFn = ({ creditAfterL, stateAfterL, groupSeq }: RestContext): Draft[] => {
           const cash = legs.reduce((s, l) => s + l.amount, 0n);
@@ -790,11 +819,26 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
     let headerPatch: Partial<Header> | undefined;
     if (header.shopCurrency != null) {
       const salesTotal = cmd.type === "place" ? amountOf(r.entries.filter((e) => e.kind === "sale")) : (header.total ?? amountOf(prior.filter((e) => e.kind === "sale")));
-      if (cmd.exchangeRate != null) {
-        try { parseRate(cmd.exchangeRate); } catch { refuse("shop_rate_required", `invalid exchange rate ${cmd.exchangeRate}`); }
-        headerPatch = { ...headerPatch, exchangeRate: cmd.exchangeRate };
+      const hasNonZeroShop = prior.some((e) => e.shop_amount_minor != null && e.shop_amount_minor !== 0n);
+      if (cmd.exchangeRate != null && cmd.shopTotal != null) {
+        refuse("shop_rate_required", "cannot specify both exchangeRate and shopTotal on the same command");
       }
-      if (salesTotal === 0n && cmd.shopTotal != null) {
+      if (cmd.exchangeRate != null) {
+        let parsed = 0n;
+        try { parsed = parseRate(cmd.exchangeRate); } catch { refuse("shop_rate_required", `invalid exchange rate ${cmd.exchangeRate}`); }
+        if (salesTotal !== 0n) refuse("shop_rate_required", "cannot override exchangeRate on an order with a non-zero placed total");
+        if (header.shopAnchor) refuse("shop_rate_required", "cannot override exchangeRate after a shopTotal anchor has been set");
+        const sameAsHeader = header.exchangeRate != null && (() => { try { return parseRate(header.exchangeRate) === parsed; } catch { return false; } })();
+        if ((hasNonZeroShop || header.shopRateFromCommand) && !sameAsHeader) {
+          refuse("shop_rate_required", "cannot change exchangeRate after shop conversion has been locked");
+        }
+        if (!header.shopRateFromCommand) headerPatch = { ...headerPatch, exchangeRate: cmd.exchangeRate, shopRateFromCommand: true };
+      }
+      if (cmd.shopTotal != null) {
+        if (salesTotal !== 0n) refuse("shop_rate_required", "cannot specify shopTotal anchor on an order with a non-zero placed total");
+        if (header.shopAnchor || header.shopRateFromCommand || hasNonZeroShop) {
+          refuse("shop_rate_required", "cannot set shopTotal anchor after shop conversion has been locked");
+        }
         const anchorAmt = amountOf(r.entries.filter((e) => e.kind === "edit_change"));
         if (anchorAmt === 0n || cmd.shopTotal === 0n || (cmd.shopTotal < 0n) !== (anchorAmt < 0n)) {
           refuse("shop_rate_required", `shopTotal ${cmd.shopTotal} cannot anchor edit amount ${anchorAmt}`);
@@ -804,14 +848,8 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
       const eff: Header = { ...header, ...headerPatch, total: salesTotal };
       const needsConversion = r.entries.some((e) => e.reverses_seq == null && (e.amount_minor !== 0n || taxOf(e) !== 0n));
       if (needsConversion && salesTotal === 0n && !eff.shopAnchor?.total) {
-        const firstEdit = prior.find((e) => e.kind === "edit_change" && e.amount_minor !== 0n && e.shop_amount_minor != null && e.shop_amount_minor !== 0n);
-        const priorGroup = firstEdit ? prior.filter((e) => e.kind === "edit_change" && e.group_seq === firstEdit.group_seq) : [];
-        const priorAmt = amountOf(priorGroup);
-        const priorShop = sum(priorGroup, (e) => e.shop_amount_minor ?? 0n);
         if (eff.exchangeRate != null) {
           try { parseRate(eff.exchangeRate); } catch { refuse("shop_rate_required", `invalid exchange rate ${eff.exchangeRate}`); }
-        } else if (priorAmt !== 0n && priorShop !== 0n) {
-          headerPatch = { ...headerPatch, shopAnchor: { total: priorAmt, shopTotal: priorShop } };
         } else {
           refuse("shop_rate_required", `zero-total market order ${header.orderId} (${header.currency}/${header.shopCurrency}) needs an exchangeRate or shopTotal to book non-zero entries`);
         }

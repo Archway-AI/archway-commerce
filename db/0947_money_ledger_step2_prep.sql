@@ -19,6 +19,24 @@ ALTER TABLE base.cm__order_money_entries
 ALTER TABLE base.cm__order_money_entries
   VALIDATE CONSTRAINT cm_ome_quantity;
 
+ALTER TABLE base.cm__money_commands
+  ADD COLUMN IF NOT EXISTS shop_exchange_rate numeric(20,10),
+  ADD COLUMN IF NOT EXISTS shop_anchor_total_minor bigint,
+  ADD COLUMN IF NOT EXISTS shop_anchor_shop_minor bigint;
+ALTER TABLE base.cm__money_commands
+  DROP CONSTRAINT IF EXISTS cm_mc_shop_conversion;
+ALTER TABLE base.cm__money_commands
+  ADD CONSTRAINT cm_mc_shop_conversion CHECK (
+    (shop_exchange_rate IS NULL OR shop_exchange_rate > 0)
+    AND (shop_anchor_total_minor IS NULL) = (shop_anchor_shop_minor IS NULL)
+    AND (shop_anchor_total_minor IS NULL OR (
+      shop_anchor_total_minor <> 0 AND shop_anchor_shop_minor <> 0
+      AND (shop_anchor_total_minor > 0) = (shop_anchor_shop_minor > 0)))
+    AND NOT (shop_exchange_rate IS NOT NULL AND shop_anchor_total_minor IS NOT NULL)
+  ) NOT VALID;
+ALTER TABLE base.cm__money_commands
+  VALIDATE CONSTRAINT cm_mc_shop_conversion;
+
 CREATE OR REPLACE FUNCTION base.cm_money_rule_rows(p_org uuid, p_order uuid)
 RETURNS TABLE (rule text, org_id uuid, order_id uuid, detail jsonb)
 LANGUAGE sql STABLE

@@ -5534,6 +5534,9 @@ export const moneyCommands = base.table(
     commandHash: bytea("command_hash").notNull(),
     command: text("command").notNull(),
     firstSeq: integer("first_seq"),
+    shopExchangeRate: numeric("shop_exchange_rate", { precision: 20, scale: 10 }),
+    shopAnchorTotalMinor: bigint("shop_anchor_total_minor", { mode: "bigint" }),
+    shopAnchorShopMinor: bigint("shop_anchor_shop_minor", { mode: "bigint" }),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [

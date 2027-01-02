@@ -92,6 +92,8 @@ const MUTATIONS: [string, Edit[]][] = [
   ["M64 P1b_edit_entry_without_edit disabled", [[SQL, "where e.kind = 'edit_change' and e.source_kind = 'edit'", "where false and e.kind = 'edit_change' and e.source_kind = 'edit'"]]],
   ["M65 P1c_refund_cells_without_refund disabled", [[SQL, "where e.kind = 'refund' and e.source_kind = 'refund'", "where false and e.kind = 'refund' and e.source_kind = 'refund'"]]],
   ["M66 P1e_payment_entry_without_txn disabled", [[SQL, "where e.kind = 'payment' and e.source_kind = 'payment_txn'", "where false and e.kind = 'payment' and e.source_kind = 'payment_txn'"]]],
+  ["M67 target-only refund skips P4_return_units check", [[L, "if (qty > avail) refuse(\"P4_return_units\"", "if (false && qty > avail) refuse(\"P4_return_units\""]]],
+  ["M68 append drops persisted shop conversion metadata on cm__money_commands", [[A, "const persistedRate = p.header?.shopRateFromCommand ? (p.header.exchangeRate ?? null) : null;\n  const persistedAnchor = p.header?.shopAnchor ?? null;", "const persistedRate = null;\n  const persistedAnchor = null;"]]],
 ];
 
 const root = new URL("../", import.meta.url).pathname;

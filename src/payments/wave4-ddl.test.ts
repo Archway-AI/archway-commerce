@@ -139,6 +139,10 @@ test("appended money, TypeScript and P11 agree on authorized, paid, cancelled an
           const booked = await append(tx, orgId, id, { type: "book_refund", key: "book", refundId,
             scope: refund.entries[0].group_seq, ref: `pi_${id}`, amount });
           assert.ok("entries" in booked);
+          await tx.query(
+            "insert into base.cm__refunds (org_id, id, order_id, amount_minor, shipping_minor, status) values ($1, $2, $3, $4, 0, 'succeeded')",
+            [orgId, refundId, id, refunded],
+          );
         }
       } else if (expected === "voided") {
         await tx.query("update base.cm__orders set status = 'cancelled' where org_id = $1 and id = $2", [orgId, id]);

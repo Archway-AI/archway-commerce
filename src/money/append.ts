@@ -4,7 +4,6 @@
 // close flags; insert the command row; write financial_status. The caller owns the transaction, so the command row and the group
 // commit together or not at all.
 import { randomUUID } from "node:crypto";
-import { exponentsOf, parseRate, toShopMinor } from "../markets/convert.ts";
 import { BLANK, derive, plan, shopAmounts, commandHash, type Command, type Entry, type Header } from "./ledger.ts";
 
 /** What append needs from a transaction-bound client (a pg PoolClient inside BEGIN). */
@@ -76,21 +75,24 @@ export async function readHeader(tx: Sql, orgId: string, orderId: string, entrie
     "select 1 from base.cm__money_commands where org_id = $1 and order_id = $2 and command = 'place'", [orgId, orderId])).rows.length > 0;
   const total = placed ? sales.reduce((s, e) => s + e.amount_minor, 0n) : undefined;
   const shopCurrency = (o.shop_currency as string | null) ?? null;
-  const exchangeRate = shopCurrency != null ? ((o.exchange_rate as string | null) ?? null) : null;
+  let exchangeRate = shopCurrency != null ? ((o.exchange_rate as string | null) ?? null) : null;
+  let shopRateFromCommand = false;
   let shopAnchor: Header["shopAnchor"];
-  if (shopCurrency != null && total === 0n) {
-    const firstEdit = entries.find((e) => e.kind === "edit_change" && e.amount_minor !== 0n && e.shop_amount_minor != null && e.shop_amount_minor !== 0n);
-    if (firstEdit) {
-      const group = entries.filter((e) => e.kind === "edit_change" && e.group_seq === firstEdit.group_seq);
-      const groupAmt = group.reduce((s, e) => s + e.amount_minor, 0n);
-      const groupShop = group.reduce((s, e) => s + (e.shop_amount_minor ?? 0n), 0n);
-      const fromRate = exchangeRate != null ? toShopMinor(groupAmt, parseRate(exchangeRate), exponentsOf(o.currency as string, shopCurrency)) : null;
-      if (groupAmt !== 0n && groupShop !== 0n && fromRate !== groupShop) shopAnchor = { total: groupAmt, shopTotal: groupShop };
-    }
+  if (shopCurrency != null && (total === 0n || total === undefined)) {
+    const { rows: conv } = await tx.query(
+      `select shop_exchange_rate::text as rate, shop_anchor_total_minor::text as total, shop_anchor_shop_minor::text as shop
+       from base.cm__money_commands
+       where org_id = $1 and order_id = $2
+         and (shop_exchange_rate is not null or shop_anchor_total_minor is not null)`,
+      [orgId, orderId]);
+    const anchorRow = conv.find((r) => r.total != null);
+    if (anchorRow) shopAnchor = { total: BigInt(anchorRow.total as string), shopTotal: BigInt(anchorRow.shop as string) };
+    const rateRow = conv.find((r) => r.rate != null);
+    if (rateRow) { exchangeRate = rateRow.rate as string; shopRateFromCommand = true; }
   }
   return {
     orderId, currency: o.currency as string, taxesIncluded: o.taxes_included as boolean, shopCurrency,
-    shopTotal: o.shop_total == null ? undefined : BigInt(o.shop_total as string), exchangeRate, shopAnchor, cancelled: o.status === "cancelled",
+    shopTotal: o.shop_total == null ? undefined : BigInt(o.shop_total as string), exchangeRate, shopRateFromCommand, shopAnchor, cancelled: o.status === "cancelled",
     authorizedMinor: BigInt(o.authorized_minor as string),
     imported: o.source != null, importedStatus: o.financial_status as string, deferredBalance: o.deferred_balance as boolean,
     total,
@@ -170,9 +172,14 @@ export async function append(tx: Sql, orgId: string, orderId: string, cmd: Comma
          where org_id = $1 and order_id = $2 and rule = $3 and closed_at is null`, [orgId, orderId, f.rule, lastSeq, f.resolution]);
   }
   // The command row (1.4), in the same transaction as the group; a second row for the key fails on the primary key.
+  const persistedRate = p.header?.shopRateFromCommand ? (p.header.exchangeRate ?? null) : null;
+  const persistedAnchor = p.header?.shopAnchor ?? null;
   await tx.query(
-    "insert into base.cm__money_commands (org_id, order_id, group_key, command_hash, command, first_seq) values ($1, $2, $3, decode($4, 'hex'), $5, $6)",
-    [orgId, orderId, cmd.key, hash, cmd.type, fresh.length ? fresh[0].group_seq : null]);
+    `insert into base.cm__money_commands
+       (org_id, order_id, group_key, command_hash, command, first_seq, shop_exchange_rate, shop_anchor_total_minor, shop_anchor_shop_minor)
+     values ($1, $2, $3, decode($4, 'hex'), $5, $6, $7::numeric, $8::bigint, $9::bigint)`,
+    [orgId, orderId, cmd.key, hash, cmd.type, fresh.length ? fresh[0].group_seq : null,
+      persistedRate, persistedAnchor ? persistedAnchor.total.toString() : null, persistedAnchor ? persistedAnchor.shopTotal.toString() : null]);
   await tx.query("update base.cm__orders set financial_status = $3 where org_id = $1 and id = $2",
     [orgId, orderId, derive(header, [...prior, ...fresh]).status]);
   return { replayed: false, entries: fresh, issued: p.issued, cap: p.cap };

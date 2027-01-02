@@ -7106,8 +7106,12 @@ CREATE TABLE base.cm__money_commands (
     command text NOT NULL,
     first_seq integer,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    shop_exchange_rate numeric(20,10),
+    shop_anchor_total_minor bigint,
+    shop_anchor_shop_minor bigint,
     CONSTRAINT cm__money_commands_group_key_check CHECK ((group_key ~ '^[A-Za-z0-9_.:-]+$'::text)),
-    CONSTRAINT cm_mc_command CHECK ((command = ANY (ARRAY['place'::text, 'pay'::text, 'edit'::text, 'refund'::text, 'request_refund'::text, 'outside_refund'::text, 'book_refund'::text, 'release'::text, 'refund_failed'::text, 'exchange_approve'::text, 'return_receive'::text, 'return_close'::text, 'dispute_open'::text, 'dispute_close'::text, 'tax'::text, 'tax_refused'::text, 'cancel'::text, 'debt'::text])))
+    CONSTRAINT cm_mc_command CHECK ((command = ANY (ARRAY['place'::text, 'pay'::text, 'edit'::text, 'refund'::text, 'request_refund'::text, 'outside_refund'::text, 'book_refund'::text, 'release'::text, 'refund_failed'::text, 'exchange_approve'::text, 'return_receive'::text, 'return_close'::text, 'dispute_open'::text, 'dispute_close'::text, 'tax'::text, 'tax_refused'::text, 'cancel'::text, 'debt'::text]))),
+    CONSTRAINT cm_mc_shop_conversion CHECK ((((shop_exchange_rate IS NULL) OR (shop_exchange_rate > (0)::numeric)) AND ((shop_anchor_total_minor IS NULL) = (shop_anchor_shop_minor IS NULL)) AND ((shop_anchor_total_minor IS NULL) OR ((shop_anchor_total_minor <> 0) AND (shop_anchor_shop_minor <> 0) AND ((shop_anchor_total_minor > 0) = (shop_anchor_shop_minor > 0)))) AND (NOT ((shop_exchange_rate IS NOT NULL) AND (shop_anchor_total_minor IS NOT NULL)))))
 );
 
 ALTER TABLE ONLY base.cm__money_commands FORCE ROW LEVEL SECURITY;

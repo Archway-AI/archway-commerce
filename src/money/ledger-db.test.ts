@@ -2,6 +2,7 @@
 // with src/money/append.ts; at every group boundary the database holds the planner's entries and the SQL rules of db/0723 return no row.
 // Every faulty input, written as its final state, gives the row of the rule named for it (or, for a constraint, is refused by it).
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { testDatabase } from "../checkout/test-support.ts";
@@ -402,13 +403,44 @@ describe("an empty zero-total placement through the database (step 2A condition 
     assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 100n, 74n]]);
     assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), model.entries.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]));
   });
-  test("an explicit shopTotal anchor on the first non-zero edit persists across transactions", async () => {
-    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n });
+  test("an explicit shopTotal anchor on the first non-zero edit persists across transactions even when it matches rounded exchange_rate", async () => {
+    // At exchange_rate 1.35, 100 rounds to 74, yet an explicit 74/100 anchor must persist so 10000 books 7400 (not 7407).
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
     await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [] }));
     await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }], shopTotal: 74n }));
-    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
     const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
-    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 100n, 74n]]);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7400n]]);
+  });
+  test("a rate-derived edit retains frozen exchange_rate across transactions (10000 books 7407)", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7407n]]);
+  });
+  test("a command-supplied exchangeRate on an empty placement persists across transactions", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1" });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [], exchangeRate: "1.35" }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7407n]]);
+  });
+  test("target-only zero-value return refunds cannot overclaim the same returned unit", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["Z"] });
+    const retId = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [{ line: lineIds.Z, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "return_receive", key: "recv", returnId: retId, gen: 0, lines: [{ line: lineIds.Z, qty: 1n }] }));
+    const first = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, {
+      type: "refund", key: "r1", refundId: randomUUID(), targets: [{ target: "line", line: lineIds.Z, amount: 0n, qty: 1n, returnId: retId }], legs: [], G: 0n,
+    }));
+    assert.ok(!("refused" in first), json(first));
+    const second = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), targets: [{ target: "line", line: lineIds.Z, amount: 0n, qty: 1n, returnId: retId }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in second && second.refused.code === "P4_return_units", json(second));
   });
 });
 

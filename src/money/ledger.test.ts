@@ -312,6 +312,21 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     assert.deepEqual(ea.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
     const pa = append(anchored, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n });
     assert.deepEqual(pa.entries!.map((x) => x.shop_amount_minor), [74n]);
+
+    // Explicit 74/100 anchor overrides frozen rate 1.35 (10000 -> 7400, not 7407) and rejects later conversion overrides.
+    const anchorVsRate = newOrder("c1-anchor-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    append(anchorVsRate, { type: "place", key: "place", lines: [] });
+    append(anchorVsRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }], shopTotal: 74n });
+    const p10000 = append(anchorVsRate, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n });
+    assert.deepEqual(p10000.entries!.map((x) => x.shop_amount_minor), [7400n]);
+    assert.equal(append(anchorVsRate, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "1.50" }).refused?.code, "shop_rate_required");
+
+    // Command-supplied exchangeRate on empty placement locks conversion for later entries and refuses conflicting overrides.
+    const cmdRate = newOrder("c1-cmd-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1" });
+    assert.equal(append(cmdRate, { type: "place", key: "place", lines: [], exchangeRate: "1.35" }).refused, undefined);
+    const ec = append(cmdRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.deepEqual(ec.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+    assert.equal(append(cmdRate, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "1.50" }).refused?.code, "shop_rate_required");
   });
 
   test("condition 2: cancel and tax_refused are refused placement_required before placement, and succeed after an empty or lined placement", () => {
@@ -353,6 +368,21 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     const b = append(two, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 2n }], legs: [{ tender: "manual", ref: "m_1", amount: 500n }], G: 0n });
     assert.deepEqual(a.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -500n, -2n]]);
     assert.deepEqual(b.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -250n, -1n], ["R2", -250n, -1n]]);
+
+    // Target-only refunds with explicit qty cannot repeatedly claim or overclaim the same zero-value returned unit.
+    const tgtZero = newOrder("c5-target-only-zero");
+    append(tgtZero, { type: "place", key: "place", lines: [{ line: "Z", qty: 1n, amount: 0n }] });
+    append(tgtZero, { type: "return_receive", key: "recv", returnId: "retZ", gen: 0, lines: [{ line: "Z", qty: 1n }] });
+    const dupInCmd = append(tgtZero, { type: "refund", key: "r0", refundId: "r0",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }, { target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }],
+      legs: [], G: 0n });
+    assert.equal(dupInCmd.refused?.code, "P4_return_units");
+    const t1 = append(tgtZero, { type: "refund", key: "r1", refundId: "r1",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(t1.refused, undefined);
+    const t2 = append(tgtZero, { type: "refund", key: "r2", refundId: "r2",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(t2.refused?.code, "P4_return_units");
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {
