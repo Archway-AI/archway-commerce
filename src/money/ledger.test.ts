@@ -327,6 +327,14 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     const ec = append(cmdRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
     assert.deepEqual(ec.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
     assert.equal(append(cmdRate, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "1.50" }).refused?.code, "shop_rate_required");
+
+    // Non-zero presentment rounding to 0 shop cents still locks conversion against later rate overrides or anchors.
+    const roundedZero = newOrder("c1-rounded-zero", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "3" });
+    append(roundedZero, { type: "place", key: "place", lines: [] });
+    const rz1 = append(roundedZero, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 1n }] });
+    assert.deepEqual(rz1.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[1n, 0n]]);
+    assert.equal(append(roundedZero, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 1n }], exchangeRate: "1" }).refused?.code, "shop_rate_required");
+    assert.equal(append(roundedZero, { type: "edit", key: "e3", editId: "e3", changes: [{ line: "B", qty: 1n, amount: 1n }], shopTotal: 1n }).refused?.code, "shop_rate_required");
   });
 
   test("condition 2: cancel and tax_refused are refused placement_required before placement, and succeed after an empty or lined placement", () => {
@@ -418,6 +426,34 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
       targets: [{ target: "line", line: "B", amount: 100n }],
       legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
     assert.equal(o2.refused?.code, "P4_line");
+
+    // Mixed gift card (300) + Stripe (700) on 1 returned unit: releasing failed Stripe leg retains the unit claim on the gift card payout.
+    const mixedFail = newOrder("c5-mixed-leg-fail");
+    append(mixedFail, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(mixedFail, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n });
+    append(mixedFail, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n });
+    append(mixedFail, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const m1 = append(mixedFail, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "gift_card", ref: "gc_1", amount: 300n }, { tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n });
+    assert.equal(m1.refused, undefined);
+    append(mixedFail, { type: "release", key: "r1:fail", scope: m1.entries![0].group_seq, ref: "pi_1", failedLeg: true });
+    const m2 = append(mixedFail, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n });
+    assert.equal(m2.refused?.code, "P4_line");
+
+    // Two Stripe legs (300 + 700) on 1 returned unit: booking leg A then releasing failed leg B transfers and retains the unit claim.
+    const twoStripe = newOrder("c5-two-stripe-fail");
+    append(twoStripe, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(twoStripe, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(twoStripe, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(twoStripe, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const ts1 = append(twoStripe, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(twoStripe, { type: "book_refund", key: "r1:book-a", scope: ts1.entries![0].group_seq, ref: "pi_a", refundId: "r1", amount: 300n });
+    append(twoStripe, { type: "release", key: "r1:fail-b", scope: ts1.entries![0].group_seq, ref: "pi_b", failedLeg: true });
+    const ts2 = append(twoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    assert.equal(ts2.refused?.code, "P4_line");
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {

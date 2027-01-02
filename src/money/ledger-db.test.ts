@@ -478,6 +478,28 @@ describe("an empty zero-total placement through the database (step 2A condition 
       legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n,
     }));
     assert.ok("refused" in keep2 && keep2.refused.code === "P4_line", json(keep2));
+
+    // Mixed gift card (300) + Stripe (700) on 1 returned unit: releasing failed Stripe leg retains the return-unit claim with zero SQL rule rows.
+    const o4 = await insertOrder(t.pool, { lines: ["B"] });
+    const ret4 = randomUUID();
+    const ref4 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "place", key: "place", lines: [{ line: o4.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "return_receive", key: "recv", returnId: ret4, gen: 0, lines: [{ line: o4.lineIds.B, qty: 1n }] }));
+    const m1 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "refund", key: "r1", refundId: ref4, lines: [{ line: o4.lineIds.B, qty: 1n }],
+      legs: [{ tender: "gift_card", ref: "gc_1", amount: 300n }, { tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in m1), json(m1));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "release", key: "r1:fail", scope: m1.entries[0].group_seq, ref: "pi_1", failedLeg: true,
+    }));
+    const m2 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o4.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n,
+    }));
+    assert.ok("refused" in m2 && m2.refused.code === "P4_line", json(m2));
   });
 });
 
