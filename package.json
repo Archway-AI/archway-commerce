@@ -65,31 +65,31 @@
     "db:privileges:check": "node scripts/db-privileges-snapshot.ts --check"
   },
   "dependencies": {
-    "@archwayai/sender-port": "0.2.0",
+    "@archwayai/sender-port": "0.3.0",
     "@csstools/css-tokenizer": "4.0.3",
-    "@hono/node-server": "^2.1.11",
+    "@hono/node-server": "^2.2.0",
     "@vercel/functions": "^3.12.1",
     "braintree": "3.41.1",
     "drizzle-orm": "0.45.4",
-    "graphql": "17.0.2",
+    "graphql": "17.2.0",
     "hono": "^4.13.23",
-    "liquidjs": "10.31.0",
+    "liquidjs": "10.31.2",
     "nodemailer": "11.4.1",
     "parse5": "8.1.1",
     "pg": "8.23.1",
     "smol-toml": "^1.9.1",
-    "stripe": "23.2.0"
+    "stripe": "23.4.0"
   },
   "devDependencies": {
     "@babel/parser": "^8.1.9",
     "@shopify/admin-api-client": "^2.0.1",
-    "@shopify/shopify-api": "^15.1.4",
+    "@shopify/shopify-api": "^15.2.0",
     "@types/braintree": "3.4.6",
     "@types/node": "^26.6.12",
     "@types/nodemailer": "8.0.2",
     "@types/pg": "8.23.1",
-    "cloudinary": "^2.11.0",
-    "rolldown": "1.4.0",
+    "cloudinary": "^2.12.1",
+    "rolldown": "1.6.0",
     "typescript": "^7.0.2"
   },
   "license": "Apache-2.0"
