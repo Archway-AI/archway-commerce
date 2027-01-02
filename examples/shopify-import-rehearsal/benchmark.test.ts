@@ -135,6 +135,7 @@ test("generated Shopify CSV and canonical NDJSON validate cleanly against Archwa
           `${JSON.stringify([
             "order",
             orderInput.sourceIdentifier,
+            (orderInput.email ?? "").toLowerCase(),
             orderInput.currency.toUpperCase(),
             plan.stored.gross.toString(),
             plan.stored.discount.toString(),
@@ -294,7 +295,9 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     | "customer-marketing-drift"
     | "order-total-drift"
     | "order-line-drift"
-    | "order-refund-drift";
+    | "order-refund-drift"
+    | "order-customer-missing"
+    | "order-customer-swapped";
 
   let fault: FaultMode = "ok";
   let shopCurrency = "CAD";
@@ -348,6 +351,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   type StoredOrder = {
     id: string;
     sourceId: string;
+    customerId: string | null;
+    customerEmail: string;
     currency: string;
     subtotalMinor: string;
     discountMinor: string;
@@ -382,6 +387,7 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   let customersByEmail = new Map<string, StoredCustomer>();
   let ordersBySource = new Map<string, StoredOrder>();
   let ordersById = new Map<string, StoredOrder>();
+  let idempotencyLog = new Map<string, { method: string; pathname: string; body: string; status: number; response: string }>();
   let metafieldCalls = 0;
   let collectionMemberCalls = 0;
 
@@ -396,6 +402,7 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     customersByEmail = new Map();
     ordersBySource = new Map();
     ordersById = new Map();
+    idempotencyLog = new Map();
     metafieldCalls = 0;
     collectionMemberCalls = 0;
   };
@@ -425,6 +432,25 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     }
 
     const body = await text(req);
+    const idempotencyKey = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"] : "";
+    if (idempotencyKey && (req.method === "POST" || req.method === "PUT")) {
+      const prior = idempotencyLog.get(idempotencyKey);
+      if (prior) {
+        if (prior.method !== req.method || prior.pathname !== pathname || prior.body !== body) {
+          res.writeHead(409).end(JSON.stringify({ error: "idempotency key reused with different request parameters" }));
+          return;
+        }
+        res.writeHead(prior.status).end(prior.response);
+        return;
+      }
+    }
+    const replyWithIdempotency = (status: number, payload: unknown) => {
+      const serialized = JSON.stringify(payload);
+      if (idempotencyKey && (req.method === "POST" || req.method === "PUT") && status >= 200 && status < 300) {
+        idempotencyLog.set(idempotencyKey, { method: req.method, pathname, body, status, response: serialized });
+      }
+      res.writeHead(status).end(serialized);
+    };
 
     if (req.method === "GET" && pathname === `${base}/shop`) {
       res.writeHead(200).end(JSON.stringify({ name: "Bench Shop", currencyCode: shopCurrency }));
@@ -453,7 +479,7 @@ test("live mode writes products, stock, metafields, collections, and canonical N
       const col: StoredCollection = { id, version: 1, handle: parsed.handle, title: parsed.title, productIds: [] };
       collectionsByHandle.set(parsed.handle, col);
       collectionsById.set(id, col);
-      res.writeHead(201).end(JSON.stringify({ id: col.id, version: col.version }));
+      replyWithIdempotency(201, { id: col.id, version: col.version });
       return;
     }
 
@@ -473,7 +499,7 @@ test("live mode writes products, stock, metafields, collections, and canonical N
           col.version++;
         }
       }
-      res.writeHead(200).end(JSON.stringify({ id: col.id, version: col.version }));
+      replyWithIdempotency(200, { id: col.id, version: col.version });
       return;
     }
 
@@ -581,11 +607,11 @@ test("live mode writes products, stock, metafields, collections, and canonical N
       productsByHandle.set(stored.handle, stored);
       productsById.set(stored.id, stored);
       // Match real src/admin/product-create.ts response shape: variants is string[] of variant IDs.
-      res.writeHead(201).end(JSON.stringify({
+      replyWithIdempotency(201, {
         id: stored.id,
         version: stored.version,
         variants: storedVariants.map((variant) => variant.id),
-      }));
+      });
       return;
     }
 
@@ -646,6 +672,7 @@ test("live mode writes products, stock, metafields, collections, and canonical N
         const rec = JSON.parse(rawLine) as Record<string, unknown>;
         if (rec.entity_type === "customer") {
           const email = String(rec.email).toLowerCase();
+          if (customersByEmail.has(email)) continue;
           const isFirstCustomer = customersByEmail.size === 0;
           const acceptsMarketing = fault === "customer-marketing-drift" && isFirstCustomer
             ? !Boolean(rec.accepts_email_marketing)
@@ -660,6 +687,9 @@ test("live mode writes products, stock, metafields, collections, and canonical N
           });
         } else if (rec.entity_type === "order") {
           const sourceId = String(rec.external_id);
+          if (ordersBySource.has(sourceId)) continue;
+          const customerEmail = String(rec.email ?? "").toLowerCase();
+          const matchedCustomer = customersByEmail.get(customerEmail) ?? null;
           const payload = rec.payload_json as {
             line_items?: { id: string; sku: string; quantity: number; price_minor: number; discount_minor?: number }[];
             refunds?: {
@@ -706,6 +736,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
           const order: StoredOrder = {
             id: `ord-${++seq}`,
             sourceId,
+            customerId: matchedCustomer?.id ?? null,
+            customerEmail,
             currency: String(rec.currency),
             subtotalMinor: String(rec.subtotal_minor ?? 0),
             discountMinor: String(rec.discount_minor ?? 0),
@@ -750,6 +782,18 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     const orderReadMatch = /^\/admin\/v1\/orgs\/[^/]+\/orders\/([^/]+)$/.exec(pathname);
     if (req.method === "GET" && orderReadMatch) {
       const found = ordersById.get(decodeURIComponent(orderReadMatch[1]!)) ?? null;
+      const isFirstOrder = found !== null && ordersBySource.values().next().value?.id === found.id;
+      let orderCustomer: { id: string; email: string } | null = null;
+      if (found) {
+        if (fault === "order-customer-missing" && isFirstOrder) {
+          orderCustomer = null;
+        } else if (fault === "order-customer-swapped" && isFirstOrder) {
+          const other = [...customersByEmail.values()].find((c) => c.email !== found.customerEmail);
+          orderCustomer = other ? { id: other.id, email: other.email } : { id: "cust-wrong", email: "wrong@bench.example" };
+        } else if (found.customerId) {
+          orderCustomer = { id: found.customerId, email: found.customerEmail };
+        }
+      }
       res.writeHead(200).end(JSON.stringify(
         found
           ? {
@@ -767,8 +811,9 @@ test("live mode writes products, stock, metafields, collections, and canonical N
             },
             lines: found.lines,
             refunds: found.refunds,
+            customer: orderCustomer,
           }
-          : { order: null, lines: [], refunds: [] },
+          : { order: null, lines: [], refunds: [], customer: null },
       ));
       return;
     }
@@ -806,6 +851,21 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   assert.equal(okReport.integrity.historyChecksumMatch, true);
   assert.ok(metafieldCalls > 0, "expected PUT /metafields calls for custom.material");
   assert.equal(collectionMemberCalls, okReport.dataset.products, "expected collection membership write per product");
+
+  // 1b. Identical live rerun against the same shop succeeds without HTTP 409 idempotency-key conflicts when collection versions advance.
+  const rerunReport = await runMigrationBenchmark({
+    skus: 25,
+    orders: 12,
+    batchSize: 10,
+    concurrency: 4,
+    mode: "live",
+    apiUrl,
+    orgId,
+    ownerKey: "cmk_live_test_key",
+  });
+  assert.equal(rerunReport.integrity.passed, true);
+  assert.equal(rerunReport.integrity.catalogChecksumMatch, true);
+  assert.equal(rerunReport.integrity.historyChecksumMatch, true);
 
   // 2. Missing owner key fails closed before any HTTP call.
   await assert.rejects(
@@ -853,6 +913,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     ["order-total-drift", /historyChecksumMatch=false/, 2],
     ["order-line-drift", /historyChecksumMatch=false/, 2],
     ["order-refund-drift", /historyChecksumMatch=false/, 8],
+    ["order-customer-missing", /returned no customer association/, 2],
+    ["order-customer-swapped", /customer mismatch/, 4],
   ];
 
   for (const [modeName, expectedError, orderCount] of failClosedCases) {

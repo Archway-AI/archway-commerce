@@ -197,7 +197,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`). |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation. |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`). |
-| 10,000-SKU Shopify migration dry-run (`examples/shopify-import-rehearsal/benchmark.ts`) | Median `1.18 s` total (`25,709 SKUs/sec` import, `6.70 ms` p50 / `9.69 ms` p95 batch, `n=5`) | `linux/x64`, Node `v24.22.3`, deterministic seed `20261001` (`10,000` SKUs, `500` customers, `1,000` orders, `47` batches), in-process loopback HTTP mock and real RFC 4180 CSV parser (no PostgreSQL writes), `0` errors, `0` silent drops, range `0.98` to `1.39 s` total, bound by single-core CSV parsing and JSON serialization. |
+| 10,000-SKU Shopify migration dry-run (`examples/shopify-import-rehearsal/benchmark.ts`) | Median `1.32 s` total (`21,174 SKUs/sec` import, `8.94 ms` p50 / `13.08 ms` p95 batch, `n=5`) | `linux/x64`, Node `v24.22.3`, deterministic seed `20261001` (`10,000` SKUs, `500` customers, `1,000` orders, `47` batches), in-process loopback HTTP mock and real RFC 4180 CSV parser (no PostgreSQL writes), `0` errors, `0` silent drops, range `1.00` to `1.88 s` total, bound by single-core CSV parsing, SHA-256 digesting, and JSON serialization. |
 
 ## Try a workflow
 

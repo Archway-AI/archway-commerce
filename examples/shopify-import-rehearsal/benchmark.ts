@@ -697,6 +697,7 @@ type OrderRefundDigest = {
 
 type OrderHistoryDigestInput = {
   externalId: string;
+  customerEmail: string;
   currency: string;
   subtotalMinor: string;
   discountMinor: string;
@@ -731,6 +732,7 @@ function orderHistoryDigestLine(entry: OrderHistoryDigestInput): string {
   return `${JSON.stringify([
     "order",
     entry.externalId,
+    entry.customerEmail.toLowerCase(),
     entry.currency.toUpperCase(),
     entry.subtotalMinor,
     entry.discountMinor,
@@ -750,12 +752,33 @@ function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
   error?: string;
 } {
   const externalId = String(parsed.external_id ?? "");
+  const customerEmail = String(parsed.email ?? "").trim().toLowerCase();
   const orderCurrency = String(parsed.currency ?? "").toUpperCase();
   const subtotal = Number(parsed.subtotal_minor ?? 0);
   const tax = Number(parsed.tax_minor ?? 0);
   const shipping = Number(parsed.shipping_minor ?? 0);
   const discount = Number(parsed.discount_minor ?? 0);
   const total = Number(parsed.total_minor ?? 0);
+  if (!customerEmail.includes("@")) {
+    return {
+      digestInput: {
+        externalId,
+        customerEmail,
+        currency: orderCurrency,
+        subtotalMinor: String(subtotal),
+        discountMinor: String(discount),
+        shippingMinor: String(shipping),
+        taxMinor: String(tax),
+        totalMinor: String(total),
+        refundedMinor: "0",
+        lines: [],
+        refunds: [],
+      },
+      refundCount: 0,
+      refundedSum: 0,
+      error: `missing customer email on order ${externalId}`,
+    };
+  }
   const payload = parsed.payload_json as {
     line_items?: { id?: string; sku?: string; quantity?: number; price_minor?: number; discount_minor?: number }[];
     refunds?: {
@@ -783,6 +806,7 @@ function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
       return {
         digestInput: {
           externalId,
+          customerEmail,
           currency: orderCurrency,
           subtotalMinor: String(subtotal),
           discountMinor: String(discount),
@@ -816,6 +840,7 @@ function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
       return {
         digestInput: {
           externalId,
+          customerEmail,
           currency: orderCurrency,
           subtotalMinor: String(subtotal),
           discountMinor: String(discount),
@@ -845,6 +870,7 @@ function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
         return {
           digestInput: {
             externalId,
+            customerEmail,
             currency: orderCurrency,
             subtotalMinor: String(subtotal),
             discountMinor: String(discount),
@@ -877,6 +903,7 @@ function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
   return {
     digestInput: {
       externalId,
+      customerEmail,
       currency: orderCurrency,
       subtotalMinor: String(subtotal),
       discountMinor: String(discount),
@@ -1239,6 +1266,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     orderRecords.push({
       digestInput: {
         externalId,
+        customerEmail: customer.email.toLowerCase(),
         currency: options.currency,
         subtotalMinor: String(subtotalMinor),
         discountMinor: String(discountMinor),
@@ -2054,6 +2082,10 @@ type SavedAdminOrderDetail = {
   } | null;
   lines?: SavedAdminOrderLine[];
   refunds?: SavedAdminRefund[];
+  customer?: {
+    id: string;
+    email: string | null;
+  } | null;
 };
 
 async function runLiveImport(
@@ -2251,7 +2283,7 @@ async function runLiveImport(
         "PUT",
         `/collections/${encodeURIComponent(collection.id)}/products/${encodeURIComponent(productId)}`,
         { expectedVersion: collection.version },
-        `bench-${options.seed}-col-member-${collection.handle}-${productId}`,
+        `bench-${options.seed}-col-member-${collection.handle}-${productId}-v${collection.version}`,
       );
       if (typeof updated.version === "number") {
         collection.version = updated.version;
@@ -2427,7 +2459,7 @@ async function runLiveImport(
 
   // 7. Read back persisted customers and orders from the engine and compute historyChecksum from saved records.
   const expectedCustomers = audit.customerLines.map((line) => JSON.parse(line) as { email: string });
-  const expectedOrders = audit.orderLines.map((line) => JSON.parse(line) as { external_id: string });
+  const expectedOrders = audit.orderLines.map((line) => JSON.parse(line) as { external_id: string; email: string });
 
   const persistedCustomers = await runWithConcurrency(expectedCustomers, options.concurrency, async (customer) => {
     const lookup = await adminJson<{ customer: SavedAdminCustomer | null }>(
@@ -2442,6 +2474,10 @@ async function runLiveImport(
     }
     return lookup.customer;
   });
+
+  const persistedCustomerIdByEmail = new Map<string, string>(
+    persistedCustomers.map((customer) => [(customer.email ?? "").toLowerCase(), customer.id!]),
+  );
 
   const persistedOrders = await runWithConcurrency(expectedOrders, options.concurrency, async (order) => {
     const refLookup = await adminJson<{ order: { id: string } | null }>(
@@ -2458,7 +2494,10 @@ async function runLiveImport(
     if (!detail.order?.totals || !Array.isArray(detail.lines) || !Array.isArray(detail.refunds)) {
       throw new Error(`Persisted readback GET /orders/${refLookup.order.id} returned incomplete order detail`);
     }
-    return { externalId: order.external_id, detail };
+    if (!detail.customer?.id || !detail.customer.email) {
+      throw new Error(`Persisted readback GET /orders/${refLookup.order.id} returned no customer association`);
+    }
+    return { externalId: order.external_id, expectedEmail: order.email.toLowerCase(), detail };
   });
 
   const historyHash = createHash("sha256");
@@ -2472,10 +2511,18 @@ async function runLiveImport(
       ),
     );
   }
-  for (const { externalId, detail } of persistedOrders) {
+  for (const { externalId, expectedEmail, detail } of persistedOrders) {
     const savedOrder = detail.order!;
     const savedLines = detail.lines!;
     const savedRefunds = detail.refunds!;
+    const savedCustomer = detail.customer!;
+    const savedCustomerEmail = (savedCustomer.email ?? "").toLowerCase();
+    const expectedCustomerId = persistedCustomerIdByEmail.get(expectedEmail);
+    if (!expectedCustomerId || savedCustomer.id !== expectedCustomerId || savedCustomerEmail !== expectedEmail) {
+      throw new Error(
+        `Persisted order ${externalId} customer mismatch: got ${savedCustomer.id} (${savedCustomerEmail}), expected ${expectedCustomerId ?? "unknown"} (${expectedEmail})`,
+      );
+    }
     const lineById = new Map(savedLines.map((line) => [line.id, line]));
     const refundDigests: OrderRefundDigest[] = savedRefunds.map((refund) => {
       const items = refund.refundLineItems ?? [];
@@ -2499,6 +2546,7 @@ async function runLiveImport(
     historyHash.update(
       orderHistoryDigestLine({
         externalId,
+        customerEmail: savedCustomerEmail,
         currency: savedOrder.currency,
         subtotalMinor: String(savedOrder.totals.subtotalMinor),
         discountMinor: String(savedOrder.totals.discountMinor),

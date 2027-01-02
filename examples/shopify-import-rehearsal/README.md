@@ -29,7 +29,7 @@ node examples/shopify-import-rehearsal/benchmark.ts --skus 10000 --format markdo
 
 The default `dry-run` mode generates a deterministic seeded export (`3,326` products, `10,000` SKUs, `40` collections, `500` customers, and `1,000` historical orders with `167` refunds) including UTF-8 titles, multi-option variants, zero-inventory and non-taxable SKUs, and unsupported Shopify Liquid, POS, Flow, B2B, Shop Pay, and App Bridge fields. It sends every batch through an in-process loopback HTTP server, verifies source and destination SHA-256 checksums (`0` silent drops), and prints a Markdown or `--format json` report.
 
-Measured on `linux/x64` (Node `v24.22.3`, `--skus 10000 --orders 1000 --batch-size 250`, `n=5`, dry-run loopback HTTP without PostgreSQL writes): median total time `1.18 s` (`0.98` to `1.39 s`), median import throughput `25,709 SKUs/sec` (`21,277` to `28,938 SKUs/sec`), median batch latency `6.70 ms` p50 and `9.69 ms` p95 (`47` batches), bound by single-core CSV parsing and JSON serialization.
+Measured on `linux/x64` (Node `v24.22.3`, `--skus 10000 --orders 1000 --batch-size 250`, `n=5`, dry-run loopback HTTP without PostgreSQL writes): median total time `1.32 s` (`1.00` to `1.88 s`), median import throughput `21,174 SKUs/sec` (`19,270` to `30,918 SKUs/sec`), median batch latency `8.94 ms` p50 and `13.08 ms` p95 (`47` batches), bound by single-core CSV parsing, SHA-256 digesting, and JSON serialization.
 
 To benchmark against a running Archway Commerce engine (writes real draft products and canonical NDJSON history to PostgreSQL), pass `--mode live` with `ARCHWAY_OWNER_KEY`:
 
