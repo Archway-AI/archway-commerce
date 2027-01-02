@@ -1,5 +1,6 @@
 // "Capture payments" on several orders: one request at a time, what the report says for each reply, and when the queue stops.
-// The table is the one the Orders page draws, with its key and its bulk actions. The engine and the network are fake.
+// The table is the one the Orders page draws, with its key and its bulk actions. The engine, the network, the signed-in session and the router are fake.
+// So are the confirm and tag dialogs, the buttons, the menus, the tooltips and the links.
 import { act, Children, createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,37 +40,57 @@ vi.mock("../../src/lib/engine.ts", () => ({
     return { ok: true, status: 200, data };
   },
 }));
-vi.mock("../../src/components/ui/dialog.tsx", async original => ({
-  ...await original<typeof import("../../src/components/ui/dialog.tsx")>(),
-  ConfirmDialog: ({ title, description, onConfirm, onOpenChange }: {
-    title: string; description: string; onConfirm: () => void; onOpenChange: (open: boolean) => void;
-  }) => {
-    page.dialog = { onConfirm, onOpenChange };
-    return `${title}: ${description}`;
-  },
-}));
+vi.mock("../../src/components/ui/dialog.tsx", async original => {
+  const contents = ({ children }: { children: ReactNode }) => children;
+  return {
+    ...await original<typeof import("../../src/components/ui/dialog.tsx")>(),
+    Dialog: contents, DialogContent: contents, DialogTitle: contents, DialogDescription: contents,
+    ConfirmDialog: ({ title, description, busy, onConfirm, onOpenChange }: {
+      title: string; description: string; busy?: boolean; onConfirm: () => void; onOpenChange: (open: boolean) => void;
+    }) => {
+      // As the real dialog does while busy (dialog-layout and ui-polish tests): confirm is off and it cannot be closed.
+      page.dialog = {
+        onConfirm: () => { if (!busy) onConfirm(); },
+        onOpenChange: open => { if (!busy) onOpenChange(open); },
+      };
+      return `${title}: ${description}`;
+    },
+  };
+});
 vi.mock("../../src/components/ui/button.tsx", async original => ({
   ...await original<typeof import("../../src/components/ui/button.tsx")>(),
-  Button: ({ children, onClick, disabled }: { children: ReactNode; onClick?: () => void; disabled?: boolean }) => {
+  Button: ({ children, onClick, disabled, "aria-label": name }: {
+    children: ReactNode; onClick?: () => void; disabled?: boolean; "aria-label"?: string;
+  }) => {
     if (typeof children === "string" && onClick) {
       if (disabled) page.press.delete(children);
       else page.press.set(children, onClick);
     }
-    return createElement("button", null, children);
+    return createElement("button", { disabled, "aria-label": name }, children);
   },
 }));
 vi.mock("../../src/components/ui/tooltip.tsx", () => ({
   TooltipProvider: ({ children }: { children: ReactNode }) => children,
   SimpleTooltip: ({ children }: { children: ReactNode }) => children,
 }));
-vi.mock("../../src/components/ui/dropdown-menu.tsx", () => {
+vi.mock("../../src/components/ui/dropdown-menu.tsx", async () => {
+  const { createContext, useContext } = await import("react");
+  // As on the page: a menu whose button is off cannot be opened, so none of its items can be pressed.
+  const Off = createContext(false);
   const contents = ({ children }: { children: ReactNode }) => children;
+  const Trigger = ({ children }: { children: ReactNode }) => children;
   return {
-    DropdownMenu: contents, DropdownMenuContent: contents, DropdownMenuTrigger: contents,
+    DropdownMenu: ({ children }: { children: ReactNode }) => {
+      const trigger = Children.toArray(children).find(child => isValidElement(child) && child.type === Trigger);
+      const button = (trigger as ReactElement<{ children?: ReactElement<{ disabled?: boolean }> }> | undefined)?.props.children;
+      return createElement(Off.Provider, { value: Boolean(button?.props?.disabled) }, children);
+    },
+    DropdownMenuContent: contents, DropdownMenuTrigger: Trigger,
     DropdownMenuCheckboxItem: () => null,
     DropdownMenuItem: ({ children, onSelect, disabled }: { children: ReactNode; onSelect: () => void; disabled?: boolean }) => {
+      const off = useContext(Off);
       const label = Children.toArray(children).join("");
-      if (disabled) page.press.delete(label);
+      if (disabled || off) page.press.delete(label);
       else page.press.set(label, onSelect);
       return null;
     },
@@ -178,8 +199,20 @@ const line = (order: number, words: string) => `Order #${1000 + order} | ${words
 const allAccepted = [1, 2, 3, 4, 5].map(order => line(order, "Request accepted"));
 const selected = () => container.descendants().filter(n => n.tagName === "TR" && n.getAttribute("data-selected") === "true").length;
 
+/** The handlers React holds for a control the table draws itself, with no stand-in. A control that is off takes no press. */
+function control(what: string, match: (node: NodeShim) => boolean) {
+  const node = container.descendants().find(match);
+  expect(node, what).toBeDefined();
+  expect(node!.getAttribute("disabled"), `${what} is off`).toBeNull();
+  const key = Object.keys(node!).find(name => name.startsWith("__reactProps$"))!;
+  return (node as unknown as Record<string, { onClick: () => void; onChange: () => void }>)[key]!;
+}
+const click = (words: string) => run(control(words, n => n.tagName === "BUTTON" && n.textContent === words).onClick);
+const tick = (order: number) =>
+  run(control(`checkbox ${order}`, n => n.tagName === "INPUT" && n.getAttribute("aria-label") === `Select order #${1000 + order}`).onChange);
+
 describe("a capture batch on Orders", () => {
-  it("sends one request at a time, in the order shown, and keeps the five accepted rows", async () => {
+  it("sends one request at a time, in the order they were selected, and keeps the five accepted rows", async () => {
     await showOrders();
     await confirmCapture();
     for (const order of [1, 2, 3, 4, 5]) {
@@ -325,10 +358,167 @@ describe("a capture batch and its report", () => {
     await showOrders([1001, 1002, 1003]);
     await confirmCapture(3);
     await showOrders();
-    await press("Select this page (5)");
+    await tick(4);
+    await tick(5);
     expect(selected()).toBe(5);
     await accept(1, 2, 3);
     expect(requests()).toEqual(captureOf(1, 2, 3));
     expect(report()).toEqual([1, 2, 3].map(order => line(order, "Request accepted")));
+  });
+
+  it("replaces the report as soon as another bulk action runs", async () => {
+    await finished();
+    await press("Select this page (5)");
+    await press("Archive orders");
+    expect(requests()[5]).toBe("POST /api/admin/orders/bulk-status");
+    // Still unanswered, so nothing else has taken the report's place.
+    expect(report()).toEqual([]);
+  });
+
+  it("keeps the report when the tag dialog opens", async () => {
+    await finished();
+    await press("Select this page (5)");
+    await press("Add tags");
+    expect(container.textContent).toContain("Enter comma-separated tags to add to 5 selected item(s).");
+    expect(report()).toEqual(allAccepted);
+    expect(requests()).toEqual(captureOf(1, 2, 3, 4, 5));
+  });
+});
+
+describe("what a capture batch sends", () => {
+  it("gives each order's capture its own request key and an empty body", async () => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1, 2, 3, 4, 5);
+    const keys = sent.map(({ init }) => new Headers(init.headers).get("idempotency-key"));
+    expect(keys).toEqual(Array(5).fill(expect.any(String)));
+    expect(new Set(keys).size).toBe(5);
+    expect(sent.map(({ init }) => init.body)).toEqual(Array(5).fill("{}"));
+  });
+
+  it("sends only the ticked rows, in the order staff ticked them", async () => {
+    await showOrders();
+    await tick(4);
+    await tick(2);
+    await press("Capture payments");
+    expect(container.textContent).toContain("Capture authorized payment for 2 order(s)?");
+    await run(() => page.dialog!.onConfirm());
+    await answer(0, accepted(4));
+    await answer(1, accepted(2));
+    expect(requests()).toEqual(captureOf(4, 2));
+    expect(report()).toEqual([line(4, "Request accepted"), line(2, "Request accepted")]);
+  });
+
+  it("captures the whole store-wide selection, as it stood when staff confirmed", async () => {
+    await showOrders([1001, 1002, 1003]);
+    await press("Select all matching in store");
+    await answer(0, Response.json({ orders: five.map(number => ({ id: `order-${number - 1000}`, number })), pageInfo: { nextCursor: null } }));
+    await press("Capture payments");
+    expect(container.textContent).toContain("Capture authorized payment for 5 order(s)?");
+    await run(() => page.dialog!.onConfirm());
+    await click("Clear selection");
+    expect(selected()).toBe(0);
+    // Request 0 read the matching orders, so the capture of order n is request n.
+    for (const order of [1, 2, 3, 4, 5]) await answer(order, accepted(order));
+    expect(requests()).toEqual(["GET /api/admin/orders?limit=100", ...captureOf(1, 2, 3, 4, 5)]);
+    expect(report()).toEqual(allAccepted);
+  });
+});
+
+describe("a capture batch that is running", () => {
+  it("takes no second confirmation and cannot be closed", async () => {
+    await showOrders();
+    await confirmCapture();
+    await run(() => page.dialog!.onConfirm());
+    await run(() => page.dialog!.onOpenChange(false));
+    expect(requests()).toEqual(captureOf(1));
+    expect(container.textContent).toContain("Capture authorized payment for 5 order(s)?");
+    await accept(1, 2, 3, 4, 5);
+    expect(requests()).toEqual(captureOf(1, 2, 3, 4, 5));
+    expect(report()).toEqual(allAccepted);
+  });
+
+  it("turns the bulk controls off until it ends", async () => {
+    const actions = [
+      "Mark as fulfilled", "Capture payments", "Archive orders", "Add tags",
+      "Release hold", "Unarchive orders", "Remove tags", "Cancel orders",
+    ];
+    const on = (name: string) => {
+      const button = container.descendants().find(n => n.tagName === "BUTTON" && n.getAttribute("aria-label") === name);
+      expect(button, name).toBeDefined();
+      return button!.getAttribute("disabled") === null;
+    };
+    const offered = () => ({
+      actions: actions.filter(label => page.press.has(label)),
+      more: on("More bulk actions"),
+      selectionMenu: on("Selection options"),
+      packingSlips: container.descendants().some(n => n.tagName === "A" && n.textContent === "Print packing slips"),
+    });
+    const all = { actions, more: true, selectionMenu: true, packingSlips: true };
+    await showOrders();
+    await press("Select this page (5)");
+    expect(offered()).toEqual(all);
+    await press("Capture payments");
+    await run(() => page.dialog!.onConfirm());
+    expect(offered()).toEqual({ actions: [], more: false, selectionMenu: false, packingSlips: false });
+    await accept(1, 2, 3, 4);
+    // A refusal keeps the selection, so the controls are still drawn once the batch has ended.
+    await answer(4, refused("Order is on hold"));
+    expect(offered()).toEqual(all);
+  });
+});
+
+describe("a reply inside a capture batch", () => {
+  const unconfirmed = (error?: string) => line(5, error ? `Unconfirmed | ${error}` : "Unconfirmed");
+
+  it("shows a 202 as awaiting approval, with its own link, and still sends the later orders", async () => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1);
+    // src/governance/http.ts respond(), case "pending".
+    await answer(1, Response.json(
+      { status: "pending_approval", requestId: "request-2", level: 1, reason: "Needs an approver" },
+      { status: 202, headers: { "x-governance-request": "request-2" } },
+    ));
+    await accept(3, 4, 5);
+    expect(requests()).toEqual(captureOf(1, 2, 3, 4, 5));
+    expect(report()).toEqual([
+      line(1, "Request accepted"), expect.stringMatching(/^Order #1002 \| Awaiting approval \| View approval request/),
+      line(3, "Request accepted"), line(4, "Request accepted"), line(5, "Request accepted"),
+    ]);
+    expect(container.descendants().filter(n => n.tagName === "A").map(n => n.getAttribute("href"))).toContain("/approvals/request-2");
+  });
+
+  // The reply is to the last order, so these say what its row reads and that it is not sent again. They do not say whether a batch goes on after it.
+  it.each([
+    // lib/principal.ts routeSession(), and the proxy in app/api/admin/[...path]/route.ts.
+    ["a 401", () => Response.json({ error: "Not signed in." }, { status: 401 }), unconfirmed("Not signed in.")],
+    ["a 503", () => Response.json({ error: "Commerce engine is unreachable." }, { status: 503 }), unconfirmed("Commerce engine is unreachable.")],
+    ["an unreadable 502", () => new Response("<html></html>", { status: 502 }), unconfirmed("Request failed (502)")],
+    ["an unreadable 200", () => new Response("<html></html>", { status: 200 }), unconfirmed()],
+  ])("reads %s as unconfirmed and does not send that order again", async (_what, reply, row) => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1, 2, 3, 4);
+    await answer(4, reply());
+    expect(requests()).toEqual(captureOf(1, 2, 3, 4, 5));
+    expect(report()).toEqual([...allAccepted.slice(0, 4), row]);
+  });
+
+  it("keeps the selection after an error reply", async () => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1);
+    await answer(1, refused("Order is on hold"));
+    await accept(3, 4, 5);
+    expect(selected()).toBe(5);
+  });
+
+  it("keeps the selection after a lost reply", async () => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1, 2);
+    await lose(2);
+    expect(selected()).toBe(5);
   });
 });

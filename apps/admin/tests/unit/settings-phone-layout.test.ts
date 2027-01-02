@@ -286,3 +286,59 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     appFrame.mockRestore();
   });
 });
+
+// /users and /keys carry their own copy of the Settings layout, with its own list. A phone gets Back to Settings there from the first paint:
+// until the page's own list arrives, the shell works the target out from the list the page before it reported.
+describe("Back to Settings on the Users and API keys pages on a phone", () => {
+  const general: MenuItem = { id: "general", label: "General", href: "/settings/general", scope: "store" };
+  const users: MenuItem = { id: "users", label: "Users and permissions", href: "/users", scope: "store" };
+  const data: MenuItem = { id: "data", label: "Data", href: "/settings/archway/data", scope: "platform" };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(["/users", "/keys"])("leads from %s to Users and permissions from the first paint on", async (path) => {
+    const items = [general, users, data];
+    // A new key is a new list, as when the other layout mounts. No key is the moment before it has: the page is still loading.
+    const render = (list: string | null) =>
+      createElement(
+        AdminShell,
+        {
+          hasSettings: true,
+          consoleSession: null,
+          accountName: "Sam Staff",
+          storeName: "Fieldwork Goods",
+          storeAction: { label: "General settings", href: "/settings/general" },
+          nav: navForRole("owner"),
+          signOutAction: "/api/auth/sign-out",
+        } as never,
+        list
+          ? createElement(
+              SettingsMenu,
+              { key: list, items, loadFailed: false, storeName: "Fieldwork Goods", domain: "shop.example.com" } as never,
+              createElement("p", null, "Page content"),
+            )
+          : createElement("p", null, "Loading sibling layout"),
+      );
+    const appFrame = vi.spyOn(await import("@archwayai/ui/frame"), "AppFrame");
+    const backLinks = () => appFrame.mock.calls.map(([frame]) => (frame.nav.kind === "list" ? frame.nav.back : undefined));
+
+    state.pathname = "/settings/archway/data";
+    setViewport(390, 16);
+    root = createRoot(container as never);
+    await act(async () => { root!.render(render("before")); });
+    expect(backLinks().at(-1)).toEqual({ label: "Back to Settings", href: "/settings?selected=data" });
+    appFrame.mockClear();
+
+    const wanted = { label: "Back to Settings", href: "/settings?selected=users" };
+    state.pathname = path;
+    await act(async () => { root!.render(render(null)); });
+    expect(backLinks()[0]).toEqual(wanted);
+
+    await act(async () => { root!.render(render("after")); });
+    expect(container.textContent).toContain("Page content");
+    // Every draw since leaving the earlier page, so the earlier page's target never shows again.
+    expect(backLinks()).toEqual(backLinks().map(() => wanted));
+  });
+});
