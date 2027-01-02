@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { formatReconciliationAmount, formatReconciliationList, parseReconciliationResolveResponse } from "./reconciliation.ts";
+import {
+  formatReconciliationAmount,
+  formatReconciliationList,
+  parseReconciliationResolveResponse,
+  resolveReconciliation,
+  RESOLUTIONS,
+} from "./reconciliation.ts";
 
 function resolvedPayload(overrides: Record<string, unknown>) {
   return {
@@ -357,7 +363,69 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
     }
   });
 
-  test("matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses)", (t) => {
+  test("P1-16: rejects HTTP 200 envelope errors (userErrors, error, errors) and request-identity mismatches in parser and HTTP client", async () => {
+    const base = resolvedPayload({ operationId: "op_cli_1", resolution: "confirm" });
+    for (const [label, extra] of [
+      ["non-empty userErrors", { userErrors: [{ field: null, message: "conflict", code: "CONFLICT" }] }],
+      ["non-empty error", { error: "downstream failure" }],
+      ["non-empty errors", { errors: [{ message: "ledger failed" }] }],
+    ] as const) {
+      const badPayload = { ...base, ...extra };
+      assert.throws(() => parseReconciliationResolveResponse(badPayload, 200), /contains error/, label);
+      await assert.rejects(
+        () => resolveReconciliation({
+          apiUrl: "http://127.0.0.1:4318",
+          orgId: "00000000-0000-4000-8000-000000000001",
+          token: "secret-tok",
+          operationId: "op_cli_1",
+          resolution: "confirm",
+          reason: "verify envelope error",
+          idempotencyKey: "recon-env-err",
+          fetch: (async () => Response.json(badPayload, { status: 200 })) as typeof fetch,
+        }),
+        /contains error/,
+        `${label} (HTTP client)`,
+      );
+    }
+
+    // Mismatched operationId and resolution rejected by parser and HTTP client.
+    assert.throws(
+      () => parseReconciliationResolveResponse(base, 200, undefined, { operationId: "op_different", resolution: "confirm" }),
+      /does not match requested operationId/,
+    );
+    assert.throws(
+      () => parseReconciliationResolveResponse(base, 200, undefined, { operationId: "op_cli_1", resolution: "mark_failed" }),
+      /does not match requested resolution/,
+    );
+    await assert.rejects(
+      () => resolveReconciliation({
+        apiUrl: "http://127.0.0.1:4318",
+        orgId: "00000000-0000-4000-8000-000000000001",
+        token: "secret-tok",
+        operationId: "op_different",
+        resolution: "confirm",
+        reason: "verify opId mismatch",
+        idempotencyKey: "recon-opid-mm",
+        fetch: (async () => Response.json(base, { status: 200 })) as typeof fetch,
+      }),
+      /does not match requested operationId/,
+    );
+    await assert.rejects(
+      () => resolveReconciliation({
+        apiUrl: "http://127.0.0.1:4318",
+        orgId: "00000000-0000-4000-8000-000000000001",
+        token: "secret-tok",
+        operationId: "op_cli_1",
+        resolution: "mark_failed",
+        reason: "verify resolution mismatch",
+        idempotencyKey: "recon-res-mm",
+        fetch: (async () => Response.json(base, { status: 200 })) as typeof fetch,
+      }),
+      /does not match requested resolution/,
+    );
+  });
+
+  test("matches 100% of shared src/payments/reconciliation-contract.fixtures.json across parser and HTTP client (P1-16)", async (t) => {
     const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
     const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
     if (!existsSync(fixturePath)) {
@@ -373,23 +441,59 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         id: string;
         description: string;
         expectValid: boolean;
-        payload: Record<string, unknown> & { resolved: boolean };
+        envelopeError?: boolean;
+        request?: { operationId?: string; resolution?: string };
+        payload: Record<string, unknown> & { operationId?: string; resolution?: string; resolved: boolean };
       }[];
     };
 
-    assert.ok(fixtures.resolveResponseCases.length >= 67, "expected full 67-case shared resolveResponseCases corpus");
+    assert.ok(fixtures.resolveResponseCases.length >= 75, "expected full shared resolveResponseCases corpus");
     const seenIds = new Set<string>();
     for (const tc of fixtures.resolveResponseCases) {
       assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
       seenIds.add(tc.id);
+      const expected = tc.request ? { operationId: tc.request.operationId, resolution: tc.request.resolution } : undefined;
+      const reqOperationId = tc.request?.operationId ?? (typeof tc.payload.operationId === "string" ? tc.payload.operationId : "op_1");
+      const reqResolution = tc.request?.resolution
+        ?? (typeof tc.payload.resolution === "string" && (RESOLUTIONS as readonly string[]).includes(tc.payload.resolution)
+          ? tc.payload.resolution
+          : "confirm");
+
       if (tc.expectValid) {
-        const parsed = parseReconciliationResolveResponse(tc.payload, 200);
+        const parsed = parseReconciliationResolveResponse(tc.payload, 200, undefined, expected);
         assert.equal("resolved" in parsed && parsed.resolved, tc.payload.resolved, `${tc.id}: ${tc.description}`);
+        const viaHttp = await resolveReconciliation({
+          apiUrl: "http://127.0.0.1:4318",
+          orgId: "00000000-0000-4000-8000-000000000001",
+          token: "tok",
+          operationId: reqOperationId,
+          resolution: reqResolution,
+          providerReferenceId: reqResolution === "bind_candidate" ? "ref_1" : undefined,
+          reason: "shared fixture verification",
+          idempotencyKey: `fixture-${tc.id}`,
+          fetch: (async () => Response.json(tc.payload, { status: 200 })) as typeof fetch,
+        });
+        assert.equal("resolved" in viaHttp.response && viaHttp.response.resolved, tc.payload.resolved, `${tc.id} (HTTP): ${tc.description}`);
       } else {
         assert.throws(
-          () => parseReconciliationResolveResponse(tc.payload, 200),
+          () => parseReconciliationResolveResponse(tc.payload, 200, undefined, expected),
           Error,
-          `${tc.id} (${tc.description}) must be rejected`,
+          `${tc.id} (${tc.description}) must be rejected by parser`,
+        );
+        await assert.rejects(
+          () => resolveReconciliation({
+            apiUrl: "http://127.0.0.1:4318",
+            orgId: "00000000-0000-4000-8000-000000000001",
+            token: "tok",
+            operationId: reqOperationId,
+            resolution: reqResolution,
+            providerReferenceId: reqResolution === "bind_candidate" ? "ref_1" : undefined,
+            reason: "shared fixture verification",
+            idempotencyKey: `fixture-${tc.id}`,
+            fetch: (async () => Response.json(tc.payload, { status: 200 })) as typeof fetch,
+          }),
+          Error,
+          `${tc.id} (${tc.description}) must be rejected by HTTP client`,
         );
       }
     }

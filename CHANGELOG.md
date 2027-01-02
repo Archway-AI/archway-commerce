@@ -7,6 +7,53 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.17] - 2027-01-02
+
+### Fixed
+
+- Canonicalized local and provider refund ID aliases (`id`, `stripeRefundId`,
+  `providerRefundId`, `giftTransactionId`) and separated the authoritative
+  `summaryExpectedLegCount` floor in `apps/admin/src/lib/refund-exec.ts` so
+  coordinated refund recovery never inflates expected leg counts or stalls
+  when a local refund ID acquires a provider refund ID mid-recovery.
+- Enforced owning-operation fences and current-attempt attribution under PG18
+  locks on direct pending PayPal refund resolution in
+  `src/payments/reconciliation-api.ts` and `src/payments/paypal-adapter.ts`
+  so historical failed-attempt tags cannot settle or fail a retried PayPal
+  refund.
+- Bound `cm.order.collect_balance` success classification to the requested
+  `scheduleId` across both direct MCP responses (`packages/mcp/src/tools.ts`)
+  and redacted Governance summaries (`src/governance/http.ts`,
+  `requestedScheduleMatched`).
+- Validated raw exact-case reconciliation resolve payloads (rejecting
+  mixed-case tokens, `error`/`errors`/`userErrors`, and mismatched
+  `operationId`/`resolution`) before Governance summary projection and across
+  Server, Admin, CLI, MCP direct, and Governance-to-MCP approval paths (0
+  mismatches across 81 shared fixtures).
+- Derived per-item `allowedResolutions` and `lastErrorCode` on reconciliation
+  items so Merchant Admin hides unsupported generic `confirm` on ordinary
+  Braintree refunds while preserving it for `late_credit_after_failed_refund`
+  exceptions.
+- Aligned the Day-2 backup and restore drill in `docs/self-hosting.md` to use
+  one `BACKUP_FILE` variable and guard cleanup behind successful restore and
+  verification queries.
+- Seeded the offline Shopify taxonomy sample (`aa-2-1`) in
+  `apps/admin/scripts/e2e-engine.mjs` so all 491 Merchant Admin Playwright
+  browser tests execute with 0 conditional skips, and surfaced nested
+  Playwright pass/skip/fail counts in `scripts/verify/verdict.ts` and
+  `cli.ts`.
+
+### Changed
+
+- Added port `4321` (`Demo Storefront`) forwarding to
+  `.devcontainer/devcontainer.json`.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.17`.
+
 ## [0.1.0-beta.16] - 2027-01-02
 
 ### Fixed
@@ -655,7 +702,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...HEAD
+[0.1.0-beta.17]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [0.1.0-beta.16]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...v0.1.0-beta.16
 [0.1.0-beta.15]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...v0.1.0-beta.14

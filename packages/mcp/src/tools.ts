@@ -97,6 +97,22 @@ function uncertainWrite(
   });
 }
 
+export type WriteRequestContext = {
+  scheduleId?: string | null;
+  operationId?: string | null;
+  resolution?: string | null;
+};
+
+function extractRequestContext(input: unknown): WriteRequestContext | undefined {
+  if (!isPlainObject(input)) return undefined;
+  const body = isPlainObject(input.body) ? input.body : null;
+  const scheduleId = nonEmptyString(input.scheduleId) ?? (body ? nonEmptyString(body.scheduleId) : null);
+  const operationId = nonEmptyString(input.operationId) ?? (body ? nonEmptyString(body.operationId) : null);
+  const resolution = nonEmptyString(input.resolution) ?? (body ? nonEmptyString(body.resolution) : null);
+  if (!scheduleId && !operationId && !resolution) return undefined;
+  return { scheduleId, operationId, resolution };
+}
+
 function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool {
   const schema = writeToolInputSchema(w.inputSchema);
   return {
@@ -126,7 +142,7 @@ function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool 
         }
         return unreachable(e, idempotencyKey);
       }
-      return classifyWriteAnswer(engine, w.action, answer, idempotencyKey);
+      return classifyWriteAnswer(engine, w.action, answer, idempotencyKey, extractRequestContext(input));
     },
   };
 }
@@ -798,36 +814,46 @@ function reconciliationContradictions(fields: {
   return contradictions;
 }
 
-function classifyReconciliationWire(body: Record<string, unknown>): ReconciliationWireClassification {
-  const target = wrapperObjectsOf(body).find(
+function hasReconciliationEnvelopeError(obj: Record<string, unknown>): boolean {
+  const err = obj.error;
+  if (err !== undefined && err !== null && err !== false) {
+    if (typeof err !== "string" || err.trim().length > 0) return true;
+  }
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) return true;
+  if (Array.isArray(obj.userErrors) && obj.userErrors.length > 0) return true;
+  return false;
+}
+
+function classifyReconciliationWire(
+  body: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
+): ReconciliationWireClassification {
+  const containers = wrapperObjectsOf(body);
+  const target = containers.find(
     (c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c || "resolution" in c,
   ) ?? body;
 
-  if (body.ok === false || target.ok === false) {
+  if (containers.some((c) => c.ok === false)) {
     return { kind: "refused", reason: "ok=false" };
   }
-  if (
-    (target.error !== undefined && target.error !== null && target.error !== false
-      && (typeof target.error !== "string" || target.error.trim().length > 0))
-    || (Array.isArray(target.errors) && target.errors.length > 0)
-    || (Array.isArray(target.userErrors) && target.userErrors.length > 0)
-  ) {
+  if (containers.some((c) => hasReconciliationEnvelopeError(c))) {
     return { kind: "refused", reason: "reconciliation response contains error" };
   }
 
   const missingOrInvalid: string[] = [];
   if (target.ok !== true) missingOrInvalid.push("ok=true");
-  if (!nonEmptyString(target.operationId)) missingOrInvalid.push("operationId");
-  const resolution = nonEmptyString(target.resolution);
+  const operationId = nonEmptyString(target.operationId);
+  if (!operationId) missingOrInvalid.push("operationId");
+  const resolution = typeof target.resolution === "string" ? target.resolution : null;
   if (!resolution || !isReconciliationResolution(resolution)) {
     missingOrInvalid.push(`resolution=${resolution ?? "missing"}`);
   }
-  const state = nonEmptyString(target.state);
+  const state = typeof target.state === "string" ? target.state : null;
   const nonTerminalResolvedState = target.resolved === true && state !== null && RECONCILIATION_NON_TERMINAL_STATES.has(state);
   if (!nonTerminalResolvedState && (!state || !RECONCILIATION_RESULT_STATES.has(state))) {
     missingOrInvalid.push(`state=${state ?? "missing"}`);
   }
-  const resolutionStatus = nonEmptyString(target.resolutionStatus);
+  const resolutionStatus = typeof target.resolutionStatus === "string" ? target.resolutionStatus : null;
   if (!resolutionStatus || !RECONCILIATION_RESOLUTION_STATUSES.has(resolutionStatus)) {
     missingOrInvalid.push(`resolutionStatus=${resolutionStatus ?? "missing"}`);
   }
@@ -841,7 +867,7 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   if ("checkoutReleased" in target && target.checkoutReleased !== undefined && typeof target.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased");
   }
-  if ("operation" in target && target.operation !== undefined && !nonEmptyString(target.operation)) {
+  if ("operation" in target && target.operation !== undefined && (typeof target.operation !== "string" || !target.operation.trim())) {
     missingOrInvalid.push("operation");
   }
   if ("provider" in target && target.provider !== undefined && !nonEmptyString(target.provider)) {
@@ -855,20 +881,33 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   const providerStatus = lowerString(target.providerStatus);
   const nextDueAt = target.nextDueAt as string | null;
   const checkoutReleased = target.checkoutReleased as boolean | undefined;
-  const operation = nonEmptyString(target.operation);
+  const operation = typeof target.operation === "string" ? target.operation : null;
   const provider = lowerString(target.provider);
 
-  const contradictions = reconciliationContradictions({
-    resolved,
-    resolutionStatus,
-    resolution,
-    operation,
-    provider,
-    state,
-    providerStatus,
-    nextDueAt,
-    checkoutReleased,
-  });
+  const expectedOperationId = nonEmptyString(requestContext?.operationId);
+  const expectedResolution = nonEmptyString(requestContext?.resolution);
+  const identityContradictions: string[] = [];
+  if (expectedOperationId && operationId !== expectedOperationId) {
+    identityContradictions.push(`operationId=${operationId} does not match requested operationId=${expectedOperationId}`);
+  }
+  if (expectedResolution && resolution !== expectedResolution) {
+    identityContradictions.push(`resolution=${resolution} does not match requested resolution=${expectedResolution}`);
+  }
+
+  const contradictions = [
+    ...identityContradictions,
+    ...reconciliationContradictions({
+      resolved,
+      resolutionStatus,
+      resolution,
+      operation,
+      provider,
+      state,
+      providerStatus,
+      nextDueAt,
+      checkoutReleased,
+    }),
+  ];
   if (contradictions.length > 0) {
     return { kind: "invalid", contradictory: true, reason: `contradictory reconciliation response (${contradictions.join("; ")})` };
   }
@@ -1082,7 +1121,24 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
   return "missing succeeded refund entity";
 }
 
-function checkCollectBalancePositiveProof(body: Record<string, unknown>): string | null {
+function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; error: string | null } {
+  const hasIdKey = "id" in obj;
+  const hasScheduleIdKey = "scheduleId" in obj;
+  const idVal = hasIdKey ? nonEmptyString(obj.id) : null;
+  const schedVal = hasScheduleIdKey ? nonEmptyString(obj.scheduleId) : null;
+  if (hasIdKey && idVal === null) return { id: null, error: "schedule.id is missing" };
+  if (hasScheduleIdKey && schedVal === null) return { id: null, error: "schedule.scheduleId is missing" };
+  if (idVal !== null && schedVal !== null && idVal !== schedVal) {
+    return { id: null, error: `contradictory schedule.id="${idVal}" vs schedule.scheduleId="${schedVal}"` };
+  }
+  const id = idVal ?? schedVal;
+  return id ? { id, error: null } : { id: null, error: "schedule.id is missing" };
+}
+
+function checkCollectBalancePositiveProof(
+  body: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
+): string | null {
   const containers = wrapperObjectsOf(body);
   let outcome: string | null = null;
   for (const c of containers) {
@@ -1096,28 +1152,143 @@ function checkCollectBalancePositiveProof(body: Record<string, unknown>): string
     return `outcome=${outcome ?? "missing"} (expected paid)`;
   }
 
-  let schedule: Record<string, unknown> | null = null;
-  for (const c of containers) {
-    if ("schedule" in c) {
-      if (!isPlainObject(c.schedule)) return "schedule is null or invalid";
-      schedule = c.schedule;
-      break;
+  const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
+  const explicitTopScheduleIds = new Set<string>();
+  const singularEntries: { id: string; status: string | null }[] = [];
+  const arrayLists: { ids: Set<string> }[] = [];
+  const statusesById = new Map<string, Set<string | null>>();
+  const visitedArrays = new WeakSet<object>();
+
+  const recordStatus = (id: string, status: string | null) => {
+    let seen = statusesById.get(id);
+    if (!seen) {
+      seen = new Set<string | null>();
+      statusesById.set(id, seen);
     }
-    if ("paymentSchedule" in c) {
-      if (!isPlainObject(c.paymentSchedule)) return "paymentSchedule is null or invalid";
-      schedule = c.paymentSchedule;
-      break;
+    seen.add(status);
+  };
+
+  for (const c of containers) {
+    if ("scheduleId" in c && c.scheduleId !== undefined && c.scheduleId !== null) {
+      const topId = nonEmptyString(c.scheduleId);
+      if (!topId) return "scheduleId is invalid";
+      explicitTopScheduleIds.add(topId);
+    }
+    for (const key of ["schedule", "paymentSchedule"] as const) {
+      if (!(key in c)) continue;
+      const raw = c[key];
+      if (!isPlainObject(raw)) return `${key} is null or invalid`;
+      const { id, error } = scheduleEntryIdOf(raw);
+      if (error || !id) return error ?? `${key}.id is missing`;
+      const status = lowerString(raw.status);
+      singularEntries.push({ id, status });
+      recordStatus(id, status);
+    }
+
+    const arrayHolders: Record<string, unknown>[] = isPlainObject(c.order) ? [c, c.order] : [c];
+    for (const holder of arrayHolders) {
+      for (const key of ["schedules", "paymentSchedules"] as const) {
+        if (!(key in holder)) continue;
+        const raw = holder[key];
+        if (!Array.isArray(raw) || raw.length === 0) return `${key} is empty or invalid`;
+        if (visitedArrays.has(raw)) continue;
+        visitedArrays.add(raw);
+        const seenInList = new Set<string>();
+        for (let i = 0; i < raw.length; i++) {
+          const item = raw[i];
+          if (!isPlainObject(item)) return `${key}[${i}] is not an object`;
+          const { id, error } = scheduleEntryIdOf(item);
+          if (error || !id) return `${key}[${i}]: ${error ?? "id is missing"}`;
+          if (seenInList.has(id)) return `duplicate schedule id "${id}" in ${key}`;
+          seenInList.add(id);
+          recordStatus(id, lowerString(item.status));
+        }
+        arrayLists.push({ ids: seenInList });
+      }
     }
   }
-  if (!schedule) {
+
+  if (statusesById.size === 0) {
     return "missing payment schedule proof";
   }
-  if (!entityIdOf(schedule, ["scheduleId"])) {
-    return "schedule.id is missing";
+
+  if (explicitTopScheduleIds.size > 1) {
+    return "contradictory scheduleId values in response";
   }
-  const scheduleStatus = lowerString(schedule.status);
-  if (scheduleStatus !== "paid") {
-    return `schedule.status=${scheduleStatus ?? "missing"} (expected paid)`;
+  const explicitTopScheduleId = explicitTopScheduleIds.size === 1 ? [...explicitTopScheduleIds][0]! : null;
+
+  for (const [id, statuses] of statusesById.entries()) {
+    if (statuses.size > 1) {
+      return `contradictory statuses for schedule "${id}"`;
+    }
+  }
+
+  let singularId: string | null = null;
+  if (singularEntries.length > 0) {
+    singularId = singularEntries[0].id;
+    for (let i = 1; i < singularEntries.length; i++) {
+      if (singularEntries[i].id !== singularId || singularEntries[i].status !== singularEntries[0].status) {
+        return "contradictory schedule representations in response";
+      }
+    }
+  }
+
+  if (explicitTopScheduleId !== null && singularId !== null && explicitTopScheduleId !== singularId) {
+    return `contradictory scheduleId="${explicitTopScheduleId}" vs schedule.id="${singularId}"`;
+  }
+
+  if (singularId !== null && arrayLists.length > 0) {
+    for (const list of arrayLists) {
+      if (!list.ids.has(singularId)) {
+        return `contradictory schedule list missing primary schedule "${singularId}"`;
+      }
+    }
+  }
+
+  const statusOf = (id: string): string | null => {
+    const set = statusesById.get(id);
+    if (!set || set.size !== 1) return null;
+    return [...set][0] ?? null;
+  };
+
+  if (requestedScheduleId !== null) {
+    if (singularId !== null && singularId !== requestedScheduleId) {
+      return `schedule.id="${singularId}" does not match requested scheduleId="${requestedScheduleId}"`;
+    }
+    if (explicitTopScheduleId !== null && explicitTopScheduleId !== requestedScheduleId) {
+      return `scheduleId="${explicitTopScheduleId}" does not match requested scheduleId="${requestedScheduleId}"`;
+    }
+    if (arrayLists.length > 0) {
+      for (const list of arrayLists) {
+        if (!list.ids.has(requestedScheduleId)) {
+          return `contradictory schedule list missing requested schedule "${requestedScheduleId}"`;
+        }
+      }
+    }
+    if (!statusesById.has(requestedScheduleId)) {
+      return `requested scheduleId="${requestedScheduleId}" missing from payment schedule response`;
+    }
+    const reqStatus = statusOf(requestedScheduleId);
+    if (reqStatus !== "paid") {
+      return `requested schedule "${requestedScheduleId}" status=${reqStatus ?? "missing"} (expected paid)`;
+    }
+  } else if (singularId !== null) {
+    const sStatus = statusOf(singularId);
+    if (sStatus !== "paid") {
+      return `schedule.status=${sStatus ?? "missing"} (expected paid)`;
+    }
+  } else {
+    if (statusesById.size !== 1) {
+      return "ambiguous multi-schedule response without requested scheduleId";
+    }
+    const onlyId = [...statusesById.keys()][0]!;
+    if (explicitTopScheduleId !== null && explicitTopScheduleId !== onlyId) {
+      return `contradictory scheduleId="${explicitTopScheduleId}" vs schedule "${onlyId}"`;
+    }
+    const onlyStatus = statusOf(onlyId);
+    if (onlyStatus !== "paid") {
+      return `schedule.status=${onlyStatus ?? "missing"} (expected paid)`;
+    }
   }
 
   for (const c of containers) {
@@ -1217,15 +1388,19 @@ function checkOrderCancelPositiveProof(body: Record<string, unknown>): string | 
   return "missing cancelled order confirmation";
 }
 
-function checkActionPositiveProof(action: string, body: Record<string, unknown>): string | null {
+function checkActionPositiveProof(
+  action: string,
+  body: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
+): string | null {
   switch (financialActionKindOf(action)) {
     case "refund": return checkRefundPositiveProof(body);
     case "capture": return checkCaptureOrVoidPositiveProof(body, "capture");
     case "void": return checkCaptureOrVoidPositiveProof(body, "void");
-    case "collect_balance": return checkCollectBalancePositiveProof(body);
+    case "collect_balance": return checkCollectBalancePositiveProof(body, requestContext);
     case "order_cancel": return checkOrderCancelPositiveProof(body);
     case "reconciliation": {
-      const recon = classifyReconciliationWire(body);
+      const recon = classifyReconciliationWire(body, requestContext);
       return recon.kind === "resolved" ? null : recon.reason;
     }
     default: return null;
@@ -1258,6 +1433,7 @@ export function classifyWriteAnswer(
   action: string,
   a: EngineAnswer,
   idempotencyKey: string,
+  requestContext?: WriteRequestContext,
 ): ToolResult {
   const receipt = receiptOf(engine, a.governanceRequest);
 
@@ -1331,7 +1507,7 @@ export function classifyWriteAnswer(
   }
 
   if (isReconciliationResolveAction(action) && a.status !== 202) {
-    const recon = classifyReconciliationWire(body);
+    const recon = classifyReconciliationWire(body, requestContext);
     if (recon.kind === "refused") {
       return failure({ outcome: "refused", action, status: a.status, receipt, idempotencyKey, error: body });
     }
@@ -1398,7 +1574,7 @@ export function classifyWriteAnswer(
     });
   }
 
-  const missingProof = checkActionPositiveProof(action, body);
+  const missingProof = checkActionPositiveProof(action, body, requestContext);
   if (missingProof) {
     return uncertainWrite(engine, action, idempotencyKey, {
       status: a.status,
@@ -1481,7 +1657,10 @@ type ApprovalOutcomeClassification = {
   invalid?: boolean;
 };
 
-function classifyReconciliationSummary(summary: Record<string, unknown>): ApprovalOutcomeClassification {
+function classifyReconciliationSummary(
+  summary: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
+): ApprovalOutcomeClassification {
   const httpStatus = typeof summary.httpStatus === "number" ? summary.httpStatus : null;
   if (httpStatus !== null) {
     if (httpStatus >= 500 || httpStatus === 408) {
@@ -1501,13 +1680,12 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
 
   const resourceKind = lowerString(summary.resourceKind);
   const hasResourceId = summary.hasResourceId;
-  const rawOperation = nonEmptyString(summary.operation);
-  const operation = rawOperation === "chargemit" ? "chargeMit" : rawOperation;
+  const operation = typeof summary.operation === "string" && summary.operation.length > 0 ? summary.operation : null;
   const provider = lowerString(summary.provider);
-  const resolution = lowerString(summary.resolution);
+  const resolution = typeof summary.resolution === "string" && summary.resolution.length > 0 ? summary.resolution : null;
   const summaryStatus = lowerString(summary.status);
-  const state = lowerString(summary.state) ?? summaryStatus;
-  const resolutionStatus = lowerString(summary.resolutionStatus);
+  const state = typeof summary.state === "string" && summary.state.length > 0 ? summary.state : null;
+  const resolutionStatus = typeof summary.resolutionStatus === "string" && summary.resolutionStatus.length > 0 ? summary.resolutionStatus : null;
   const resolved = typeof summary.resolved === "boolean" ? summary.resolved : null;
   const providerStatus = lowerString(summary.providerStatus);
   const nextDueAt = summary.nextDueAt;
@@ -1516,6 +1694,23 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
 
   if (summaryStatus === "failed") {
     return { outcome: "refused" };
+  }
+
+  if (summary.contractValid !== true) {
+    return {
+      outcome: "uncertain",
+      invalid: true,
+      next: "The approval is marked executed, but the summary reports an invalid or contradictory reconciliation response. Inspect the underlying payment operation.",
+    };
+  }
+
+  const expectedResolution = nonEmptyString(requestContext?.resolution);
+  if (expectedResolution && resolution !== expectedResolution) {
+    return {
+      outcome: "uncertain",
+      invalid: true,
+      next: `The approval is marked executed, but the summary reports a contradictory reconciliation response (resolution=${resolution ?? "missing"} does not match requested resolution=${expectedResolution}). Inspect the underlying payment operation.`,
+    };
   }
 
   const contradictions = reconciliationContradictions({
@@ -1585,9 +1780,10 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
 function classifyOutcomeSummary(
   action: string,
   summary: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
 ): ApprovalOutcomeClassification {
   const kind = financialActionKindOf(action);
-  if (kind === "reconciliation") return classifyReconciliationSummary(summary);
+  if (kind === "reconciliation") return classifyReconciliationSummary(summary, requestContext);
 
   const httpStatus = typeof summary.httpStatus === "number" ? summary.httpStatus : null;
   const resourceKind = lowerString(summary.resourceKind);
@@ -1690,6 +1886,10 @@ function classifyOutcomeSummary(
     const scheduleStatus = lowerString(summary.scheduleStatus);
     const hasScheduleId = summary.hasScheduleId === true
       || (resourceKind === "payment_schedule" && hasResourceId);
+    const requestedScheduleMatched = summary.requestedScheduleMatched === true;
+    const summaryScheduleId = nonEmptyString(summary.scheduleId);
+    const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
+    const directScheduleIdMatches = !requestedScheduleId || !summaryScheduleId || summaryScheduleId === requestedScheduleId;
 
     if (
       scheduleStatus !== null
@@ -1699,12 +1899,19 @@ function classifyOutcomeSummary(
     }
 
     const orderFinancialOk = financialStatus === null || COLLECT_BALANCE_ORDER_STATUSES.has(financialStatus);
-    if (status === "paid" && hasScheduleId && scheduleStatus === "paid" && orderFinancialOk) {
+    if (
+      status === "paid"
+      && hasScheduleId
+      && scheduleStatus === "paid"
+      && requestedScheduleMatched
+      && directScheduleIdMatches
+      && orderFinancialOk
+    ) {
       return { outcome: "applied" };
     }
     return {
       outcome: "uncertain",
-      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a paid payment schedule. Inspect the underlying order and payment schedule.`,
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm payment of the requested payment schedule. Inspect the underlying order and payment schedule.`,
     };
   }
 
@@ -1721,6 +1928,7 @@ function classifyExecutedApprovalOutcome(
   action: string,
   outcome: unknown,
   topResult: unknown,
+  requestContext?: WriteRequestContext,
 ): ApprovalOutcomeClassification {
   const candidates = [outcome, topResult].filter(isPlainObject);
   if (candidates.length === 0) {
@@ -1762,7 +1970,7 @@ function classifyExecutedApprovalOutcome(
     if (hasDetailedTopResult || hasDetailedOutcome) {
       const detailContainer = (hasDetailedTopResult ? topResult : outcomeObj) as Record<string, unknown>;
       const detailBody = unwrapBody(detailContainer);
-      const recon = classifyReconciliationWire(detailBody);
+      const recon = classifyReconciliationWire(detailBody, requestContext);
       if (recon.kind === "invalid") {
         return {
           outcome: "uncertain",
@@ -1778,12 +1986,12 @@ function classifyExecutedApprovalOutcome(
         };
       }
       if (summaryObj) {
-        const summaryClass = classifyReconciliationSummary(summaryObj);
+        const summaryClass = classifyReconciliationSummary(summaryObj, requestContext);
         if (summaryClass.outcome !== "applied") return summaryClass;
       }
       return { outcome: "applied" };
     }
-    if (summaryObj) return classifyReconciliationSummary(summaryObj);
+    if (summaryObj) return classifyReconciliationSummary(summaryObj, requestContext);
     return {
       outcome: "uncertain",
       next: `The approval for ${action} is marked executed, but the engine returned no execution summary or detail. Inspect the underlying payment operation before assuming completion.`,
@@ -1792,7 +2000,7 @@ function classifyExecutedApprovalOutcome(
 
   // When the approval only carries `{ ok: true, summary }`, classify directly through the summary contract.
   if (!hasDetailedTopResult && !hasDetailedOutcome && summaryObj) {
-    return classifyOutcomeSummary(action, summaryObj);
+    return classifyOutcomeSummary(action, summaryObj, requestContext);
   }
 
   if (financialActionKindOf(action) === "refund" && (hasDetailedTopResult || hasDetailedOutcome)) {
@@ -1815,7 +2023,7 @@ function classifyExecutedApprovalOutcome(
     if (scan.uncertain && !uncertainReason) uncertainReason = scan.uncertain;
   }
 
-  const summaryClassification = summaryObj ? classifyOutcomeSummary(action, summaryObj) : null;
+  const summaryClassification = summaryObj ? classifyOutcomeSummary(action, summaryObj, requestContext) : null;
   if (summaryClassification?.outcome === "refused") {
     return { outcome: "refused" };
   }
@@ -1839,7 +2047,7 @@ function classifyExecutedApprovalOutcome(
 
   if (hasDetailedTopResult || hasDetailedOutcome) {
     const detailBody = unwrapBody((hasDetailedTopResult ? topResult : outcomeObj) as Record<string, unknown>);
-    const missingProof = checkActionPositiveProof(action, detailBody);
+    const missingProof = checkActionPositiveProof(action, detailBody, requestContext);
     if (missingProof) {
       return {
         outcome: "uncertain",
@@ -1899,7 +2107,7 @@ function approvalStatusTool(engine: Engine): Tool {
       let next: string | undefined;
       let isError = false;
       if (status === "executed") {
-        const classified = classifyExecutedApprovalOutcome(action, v.outcome, topResult);
+        const classified = classifyExecutedApprovalOutcome(action, v.outcome, topResult, extractRequestContext(v.params));
         outcome = classified.outcome;
         next = classified.next;
         isError = classified.invalid === true;

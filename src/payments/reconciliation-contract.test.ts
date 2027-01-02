@@ -13,6 +13,7 @@ import {
   hasPositiveManualSettlementEvidence,
   parseOrderAuthorizationOpKey,
   RECONCILIATION_OPERATION_SPECS,
+  validateReconciliationResolveResponse,
   verifyDirectRefundAttribution,
   type ReconciliationResolution,
   type ReconciliationResolveResponse,
@@ -489,19 +490,76 @@ describe("assertCoherentResolveResponse", () => {
     assert.throws(() => assertCoherentResolveResponse(withoutProvider), /bind_candidate is only allowed/);
   });
 
+  test("rejects HTTP 200 envelope errors (error, errors, userErrors) and request-identity mismatches (P1-16)", () => {
+    for (const [label, extra] of [
+      ["non-empty error string", { error: "downstream failure" }],
+      ["non-null error object", { error: { code: "ERR", message: "failed" } }],
+      ["non-empty errors array", { errors: [{ message: "ledger error" }] }],
+      ["non-empty userErrors array", { userErrors: [{ field: null, message: "conflict", code: "CONFLICT" }] }],
+    ] as const) {
+      const payload = { ...base, ...extra } as unknown as ReconciliationResolveResponse;
+      assert.throws(() => assertCoherentResolveResponse(payload), /Incoherent/, label);
+      const checked = validateReconciliationResolveResponse(payload);
+      assert.equal(checked.ok, false, label);
+      if (!checked.ok) assert.equal(checked.hasEnvelopeError, true, label);
+    }
+
+    // Empty/falsy error containers remain valid.
+    assert.equal(
+      validateReconciliationResolveResponse({ ...base, error: "", errors: [], userErrors: [] }).ok,
+      true,
+    );
+
+    // Mismatched operationId and resolution are rejected when expected identity is provided.
+    assert.throws(
+      () => assertCoherentResolveResponse(base, { operationId: "op_other", resolution: "confirm" }),
+      /does not match requested operationId/,
+    );
+    assert.equal(
+      validateReconciliationResolveResponse(base, { operationId: "op_other", resolution: "confirm" }).ok,
+      false,
+    );
+    assert.throws(
+      () => assertCoherentResolveResponse(base, { operationId: "op_test", resolution: "mark_failed" }),
+      /does not match requested resolution/,
+    );
+    assert.equal(
+      validateReconciliationResolveResponse(base, { operationId: "op_test", resolution: "mark_failed" }).ok,
+      false,
+    );
+    assert.equal(
+      validateReconciliationResolveResponse(base, { operationId: "op_test", resolution: "confirm" }).ok,
+      true,
+    );
+  });
+
   test("validates every case in shared reconciliation-contract.fixtures.json corpus", () => {
-    assert.ok(contractFixtures.resolveResponseCases.length >= 30, "shared fixture corpus must have >= 30 resolve response cases");
+    assert.ok(contractFixtures.resolveResponseCases.length >= 75, "shared fixture corpus must have >= 75 resolve response cases");
     const seenIds = new Set<string>();
-    for (const tc of contractFixtures.resolveResponseCases) {
+    for (const tc of contractFixtures.resolveResponseCases as Array<{
+      id: string;
+      description: string;
+      expectValid: boolean;
+      envelopeError?: boolean;
+      request?: { operationId?: string; resolution?: string };
+      payload: Record<string, unknown>;
+    }>) {
       assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
       seenIds.add(tc.id);
+      const expected = tc.request ? { operationId: tc.request.operationId, resolution: tc.request.resolution } : undefined;
       const payload = tc.payload as ReconciliationResolveResponse;
+      const validated = validateReconciliationResolveResponse(tc.payload, expected);
       if (tc.expectValid) {
-        const result = assertCoherentResolveResponse(payload);
+        assert.equal(validated.ok, true, `${tc.id}: ${tc.description}`);
+        const result = assertCoherentResolveResponse(payload, expected);
         assert.equal(result.ok, true, `${tc.id}: ${tc.description}`);
       } else {
+        assert.equal(validated.ok, false, `${tc.id} (${tc.description}) must fail validateReconciliationResolveResponse`);
+        if (!validated.ok && tc.envelopeError) {
+          assert.equal(validated.hasEnvelopeError, true, `${tc.id} must flag hasEnvelopeError`);
+        }
         assert.throws(
-          () => assertCoherentResolveResponse(payload),
+          () => assertCoherentResolveResponse(payload, expected),
           /Incoherent/,
           `${tc.id} (${tc.description}) must be rejected`,
         );
@@ -511,20 +569,36 @@ describe("assertCoherentResolveResponse", () => {
 });
 
 describe("allowedResolutionsForReconciliationItem", () => {
-  test("matches every case in shared reconciliation-contract.fixtures.json and restricts bind_candidate to PayPal/Braintree refunds", () => {
+  test("matches every case in shared reconciliation-contract.fixtures.json and distinguishes ordinary vs late-credit Braintree refunds", () => {
     const seenIds = new Set<string>();
-    for (const tc of contractFixtures.allowedResolutionsCases) {
+    for (const tc of contractFixtures.allowedResolutionsCases as Array<{
+      id: string;
+      description: string;
+      provider: string;
+      operation: string;
+      lastErrorCode?: string | null;
+      expected: ReconciliationResolution[];
+    }>) {
       assert.equal(seenIds.has(tc.id), false, `duplicate allowedResolutionsCases id: ${tc.id}`);
       seenIds.add(tc.id);
       assert.deepEqual(
-        allowedResolutionsForReconciliationItem(tc.provider, tc.operation),
-        tc.expected as ReconciliationResolution[],
+        allowedResolutionsForReconciliationItem(
+          tc.provider,
+          tc.operation,
+          tc.lastErrorCode !== undefined ? { lastErrorCode: tc.lastErrorCode } : undefined,
+        ),
+        tc.expected,
         `${tc.id}: ${tc.description}`,
       );
     }
     assert.equal(allowedResolutionsForReconciliationItem("stripe", "refund").includes("bind_candidate"), false);
     assert.equal(allowedResolutionsForReconciliationItem("paypal", "refund").includes("bind_candidate"), true);
-    assert.equal(allowedResolutionsForReconciliationItem("braintree", "refund").includes("bind_candidate"), true);
+    assert.equal(allowedResolutionsForReconciliationItem("paypal", "refund").includes("confirm"), true);
+    assert.deepEqual(allowedResolutionsForReconciliationItem("braintree", "refund"), ["bind_candidate", "mark_failed"]);
+    assert.deepEqual(
+      allowedResolutionsForReconciliationItem("braintree", "refund", { lastErrorCode: "late_credit_after_failed_refund" }),
+      ["confirm", "bind_candidate", "mark_failed"],
+    );
     assert.equal(allowedResolutionsForReconciliationItem("paypal", "confirm").includes("bind_candidate"), false);
     assert.equal(allowedResolutionsForReconciliationItem("braintree", "external_refund").includes("bind_candidate"), false);
   });

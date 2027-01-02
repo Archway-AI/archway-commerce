@@ -2,6 +2,7 @@
 import { randomUUIDv7 } from "node:crypto";
 import type { Context, Handler } from "hono";
 import type { PaymentProviderId } from "../payments/port.ts";
+import { validateReconciliationResolveResponse } from "../payments/reconciliation-contract.ts";
 import { isStripePublishableKey } from "../shop/settings.ts";
 import type { ActionName } from "./actions.ts";
 import { credentialOf } from "./auth.ts";
@@ -158,7 +159,7 @@ const SUMMARY_RECONCILIATION_OPERATIONS: ReadonlySet<string> = new Set([
   "confirm",
   "payment",
   "authorize",
-  "chargemit",
+  "chargeMit",
   "capture",
   "order_capture",
   "void",
@@ -283,7 +284,6 @@ const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const PAYMENT_BODY_KEYS = ["payment", "payments", "capture", "captures", "void", "voids", "transaction", "transactions"] as const;
 const REFUND_ID_KEYS = ["id", "refundId", "providerRefundId"] as const;
 const PAYMENT_ID_KEYS = ["id", "paymentId", "transactionId", "captureId", "voidId"] as const;
-const SCHEDULE_ID_KEYS = ["id", "scheduleId"] as const;
 
 export type OutcomeSummaryResourceKind = "order" | "refund" | "payment" | "payment_schedule" | "reconciliation";
 
@@ -293,6 +293,7 @@ export type OutcomeSummary = {
   hasResourceId?: boolean;
   hasScheduleId?: boolean;
   scheduleStatus?: string;
+  requestedScheduleMatched?: boolean;
   financialStatus?: string;
   status?: string;
   refundLegCount?: number;
@@ -307,6 +308,7 @@ export type OutcomeSummary = {
   providerStatus?: string | null;
   nextDueAt?: string | null;
   checkoutReleased?: boolean;
+  contractValid?: boolean;
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -325,6 +327,10 @@ function normalizedAllowlisted(value: unknown, allowed: ReadonlySet<string>): st
   if (typeof value !== "string") return undefined;
   const norm = value.trim().toLowerCase();
   return allowed.has(norm) ? norm : undefined;
+}
+
+function exactAllowlisted(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+  return typeof value === "string" && allowed.has(value) ? value : undefined;
 }
 
 function hasBodyError(body: Record<string, unknown>): boolean {
@@ -362,6 +368,9 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (scheduleStatus !== undefined) {
     summary.scheduleStatus = scheduleStatus;
   }
+  if (typeof value.requestedScheduleMatched === "boolean") {
+    summary.requestedScheduleMatched = value.requestedScheduleMatched;
+  }
   const financialStatus = normalizedAllowlisted(value.financialStatus, SUMMARY_FINANCIAL_STATUSES);
   if (financialStatus !== undefined) {
     summary.financialStatus = financialStatus;
@@ -379,7 +388,7 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (isNonNegativeInt(value.failedLegCount)) {
     summary.failedLegCount = value.failedLegCount;
   }
-  const operation = normalizedAllowlisted(value.operation, SUMMARY_RECONCILIATION_OPERATIONS);
+  const operation = exactAllowlisted(value.operation, SUMMARY_RECONCILIATION_OPERATIONS);
   if (operation !== undefined) {
     summary.operation = operation;
   }
@@ -387,15 +396,15 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (provider !== undefined) {
     summary.provider = provider as PaymentProviderId | "unknown";
   }
-  const resolution = normalizedAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
+  const resolution = exactAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
   if (resolution !== undefined) {
     summary.resolution = resolution;
   }
-  const state = normalizedAllowlisted(value.state, SUMMARY_RECONCILIATION_STATES);
+  const state = exactAllowlisted(value.state, SUMMARY_RECONCILIATION_STATES);
   if (state !== undefined) {
     summary.state = state;
   }
-  const resolutionStatus = normalizedAllowlisted(value.resolutionStatus, SUMMARY_RESOLUTION_STATUSES);
+  const resolutionStatus = exactAllowlisted(value.resolutionStatus, SUMMARY_RESOLUTION_STATUSES);
   if (resolutionStatus !== undefined) {
     summary.resolutionStatus = resolutionStatus;
   }
@@ -417,6 +426,9 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   }
   if (typeof value.checkoutReleased === "boolean") {
     summary.checkoutReleased = value.checkoutReleased;
+  }
+  if (typeof value.contractValid === "boolean") {
+    summary.contractValid = value.contractValid;
   }
 
   return Object.keys(summary).length > 0 ? summary : undefined;
@@ -653,7 +665,199 @@ function analyzeRefundLegs(body: Record<string, unknown>, refund: Record<string,
   };
 }
 
-function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
+type ScheduleAnalysis = {
+  present: boolean;
+  hasScheduleId: boolean;
+  scheduleStatus?: string;
+  requestedScheduleMatched: boolean;
+};
+
+function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; conflicting: boolean } {
+  const hasIdKey = "id" in obj;
+  const hasScheduleIdKey = "scheduleId" in obj;
+  const idVal = hasIdKey && isNonEmptyString(obj.id) ? obj.id.trim() : null;
+  const schedVal = hasScheduleIdKey && isNonEmptyString(obj.scheduleId) ? obj.scheduleId.trim() : null;
+  if (hasIdKey && idVal === null) return { id: null, conflicting: true };
+  if (hasScheduleIdKey && schedVal === null) return { id: null, conflicting: true };
+  if (idVal !== null && schedVal !== null && idVal !== schedVal) return { id: null, conflicting: true };
+  return { id: idVal ?? schedVal, conflicting: false };
+}
+
+function analyzePaymentSchedules(
+  body: Record<string, unknown>,
+  order: Record<string, unknown> | undefined,
+  requestedScheduleId: string | null,
+  forcedFailed: boolean,
+): ScheduleAnalysis {
+  const hasSingularKey = "schedule" in body || "paymentSchedule" in body;
+  const hasArrayKey = "schedules" in body || "paymentSchedules" in body
+    || Boolean(order && ("schedules" in order || "paymentSchedules" in order));
+  const hasTopScheduleIdKey = "scheduleId" in body;
+  const present = hasSingularKey || hasArrayKey;
+
+  if (!present) {
+    return {
+      present: false,
+      hasScheduleId: false,
+      requestedScheduleMatched: false,
+    };
+  }
+
+  let hasContradiction = false;
+  let explicitTopScheduleId: string | null = null;
+  if (hasTopScheduleIdKey && body.scheduleId !== undefined && body.scheduleId !== null) {
+    if (!isNonEmptyString(body.scheduleId)) {
+      hasContradiction = true;
+    } else {
+      explicitTopScheduleId = body.scheduleId.trim();
+    }
+  }
+
+  const singularEntries: { id: string; status: string | null }[] = [];
+  const arrayLists: { ids: Set<string> }[] = [];
+  const statusesById = new Map<string, Set<string | null>>();
+
+  const recordStatus = (id: string, status: string | null) => {
+    let seen = statusesById.get(id);
+    if (!seen) {
+      seen = new Set<string | null>();
+      statusesById.set(id, seen);
+    }
+    seen.add(status);
+  };
+
+  for (const key of ["schedule", "paymentSchedule"] as const) {
+    if (!(key in body)) continue;
+    const raw = body[key];
+    if (!isPlainObject(raw)) {
+      hasContradiction = true;
+      continue;
+    }
+    const { id, conflicting } = scheduleEntryIdOf(raw);
+    const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim().toLowerCase() : null;
+    if (conflicting || !id) {
+      hasContradiction = true;
+      continue;
+    }
+    singularEntries.push({ id, status });
+    recordStatus(id, status);
+  }
+
+  const arrayContainers: Record<string, unknown>[] = order ? [body, order] : [body];
+  for (const container of arrayContainers) {
+    for (const key of ["schedules", "paymentSchedules"] as const) {
+      if (!(key in container)) continue;
+      const raw = container[key];
+      if (!Array.isArray(raw) || raw.length === 0) {
+        hasContradiction = true;
+        continue;
+      }
+      const seenInList = new Set<string>();
+      for (const item of raw) {
+        if (!isPlainObject(item)) {
+          hasContradiction = true;
+          continue;
+        }
+        const { id, conflicting } = scheduleEntryIdOf(item);
+        const status = typeof item.status === "string" && item.status.trim() ? item.status.trim().toLowerCase() : null;
+        if (conflicting || !id) {
+          hasContradiction = true;
+          continue;
+        }
+        if (seenInList.has(id)) {
+          hasContradiction = true;
+        }
+        seenInList.add(id);
+        recordStatus(id, status);
+      }
+      arrayLists.push({ ids: seenInList });
+    }
+  }
+
+  // Contradiction checks across representations.
+  for (const statuses of statusesById.values()) {
+    if (statuses.size > 1) hasContradiction = true;
+  }
+  let singularId: string | null = null;
+  if (singularEntries.length > 0) {
+    singularId = singularEntries[0].id;
+    for (let i = 1; i < singularEntries.length; i++) {
+      if (singularEntries[i].id !== singularId || singularEntries[i].status !== singularEntries[0].status) {
+        hasContradiction = true;
+      }
+    }
+  }
+  if (explicitTopScheduleId !== null && singularId !== null && explicitTopScheduleId !== singularId) {
+    hasContradiction = true;
+  }
+  if (singularId !== null && arrayLists.length > 0) {
+    for (const list of arrayLists) {
+      if (!list.ids.has(singularId)) {
+        hasContradiction = true;
+      }
+    }
+  }
+  if (requestedScheduleId !== null && arrayLists.length > 0) {
+    for (const list of arrayLists) {
+      if (!list.ids.has(requestedScheduleId)) {
+        hasContradiction = true;
+      }
+    }
+  }
+
+  const singleStatusOf = (id: string): string | null => {
+    const set = statusesById.get(id);
+    if (!set || set.size !== 1) return null;
+    return [...set][0] ?? null;
+  };
+
+  let targetId: string | null = null;
+  if (requestedScheduleId !== null) {
+    targetId = statusesById.has(requestedScheduleId) ? requestedScheduleId : singularId;
+  } else if (singularId !== null) {
+    targetId = singularId;
+  } else if (statusesById.size === 1) {
+    targetId = [...statusesById.keys()][0] ?? null;
+  }
+
+  const targetStatus = targetId !== null ? singleStatusOf(targetId) : null;
+  const scheduleStatus = !hasContradiction && targetStatus !== null
+    ? normalizedAllowlisted(targetStatus, SUMMARY_SCHEDULE_STATUSES)
+    : undefined;
+  const hasScheduleId = !hasContradiction && targetId !== null;
+
+  let requestedScheduleMatched = false;
+  if (!forcedFailed && !hasContradiction && statusesById.size > 0) {
+    if (requestedScheduleId !== null) {
+      const singularMatches = singularId === null || singularId === requestedScheduleId;
+      const topMatches = explicitTopScheduleId === null || explicitTopScheduleId === requestedScheduleId;
+      const reqStatus = singleStatusOf(requestedScheduleId);
+      requestedScheduleMatched = singularMatches && topMatches && reqStatus === "paid";
+    } else if (singularId !== null) {
+      requestedScheduleMatched = singleStatusOf(singularId) === "paid";
+    } else if (statusesById.size === 1) {
+      const onlyId = [...statusesById.keys()][0]!;
+      const topMatches = explicitTopScheduleId === null || explicitTopScheduleId === onlyId;
+      requestedScheduleMatched = topMatches && singleStatusOf(onlyId) === "paid";
+    }
+  }
+
+  return {
+    present: true,
+    hasScheduleId,
+    ...(scheduleStatus !== undefined ? { scheduleStatus } : {}),
+    requestedScheduleMatched,
+  };
+}
+
+function requestedParamString(params: unknown, key: string): string | null {
+  if (!isPlainObject(params)) return null;
+  if (isNonEmptyString(params[key])) return params[key].trim();
+  if (isPlainObject(params.body) && isNonEmptyString(params.body[key])) return params.body[key].trim();
+  return null;
+}
+
+function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" | "params">): OutcomeSummary | undefined {
   if (!isPlainObject(detail)) return undefined;
   const summary: OutcomeSummary = {};
 
@@ -666,18 +870,20 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
     const order = isPlainObject(body.order) ? body.order : undefined;
     const refund = isPlainObject(body.refund) ? body.refund : undefined;
     const payment = firstPaymentEntity(body);
-    const schedule = isPlainObject(body.schedule)
-      ? body.schedule
-      : isPlainObject(body.paymentSchedule)
-        ? body.paymentSchedule
-        : undefined;
     const legAnalysis = analyzeRefundLegs(body, refund);
+    const forcedFailed = body.ok === false || body.success === false || body.applied === false || hasBodyError(body);
+    const requestedScheduleId = request?.action === "cm.order.collect_balance"
+      ? requestedParamString(request.params, "scheduleId")
+      : null;
+    const scheduleAnalysis = analyzePaymentSchedules(body, order, requestedScheduleId, forcedFailed);
 
+    const isReconStatus2xx = summary.httpStatus === undefined || (summary.httpStatus >= 200 && summary.httpStatus < 300 && summary.httpStatus !== 202);
     const isReconciliation =
-      "resolutionStatus" in body || "resolved" in body || "operationId" in body || "resolution" in body;
+      "resolutionStatus" in body || "resolved" in body || "operationId" in body || "resolution" in body
+      || (request?.action === "cm.payment.reconciliation_resolve" && isReconStatus2xx);
     const isRefund = "refund" in body || "refunds" in body || "legs" in body || "refundIds" in body;
     const isPayment = PAYMENT_BODY_KEYS.some((key) => key in body);
-    const isSchedule = "schedule" in body || "paymentSchedule" in body;
+    const isSchedule = scheduleAnalysis.present;
     const isOrder = "order" in body;
 
     if (isReconciliation) {
@@ -694,16 +900,20 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.hasResourceId = hasPaymentResourceIds(body);
     } else if (isSchedule) {
       summary.resourceKind = "payment_schedule";
-      const hasScheduleId = schedule !== undefined && hasAnyId(schedule, SCHEDULE_ID_KEYS);
-      summary.hasResourceId = hasScheduleId;
-      summary.hasScheduleId = hasScheduleId;
-      const scheduleStatus = normalizedAllowlisted(schedule?.status, SUMMARY_SCHEDULE_STATUSES);
-      if (scheduleStatus !== undefined) {
-        summary.scheduleStatus = scheduleStatus;
+      summary.hasResourceId = scheduleAnalysis.hasScheduleId;
+      summary.hasScheduleId = scheduleAnalysis.hasScheduleId;
+      if (scheduleAnalysis.scheduleStatus !== undefined) {
+        summary.scheduleStatus = scheduleAnalysis.scheduleStatus;
       }
+      summary.requestedScheduleMatched = scheduleAnalysis.requestedScheduleMatched;
     } else if (isOrder) {
       summary.resourceKind = "order";
       summary.hasResourceId = order !== undefined && hasAnyId(order, ["id"]);
+      if (request?.action === "cm.order.collect_balance") {
+        summary.requestedScheduleMatched = false;
+      }
+    } else if (request?.action === "cm.order.collect_balance") {
+      summary.requestedScheduleMatched = false;
     }
 
     const rawFinancialStatus = order?.financialStatus ?? body.financialStatus;
@@ -711,9 +921,13 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.financialStatus = normalizedAllowlisted(rawFinancialStatus, SUMMARY_FINANCIAL_STATUSES) ?? "unknown";
     }
 
-    const forcedFailed = body.ok === false || body.success === false || body.applied === false || hasBodyError(body);
     if (forcedFailed) {
       summary.status = "failed";
+    } else if (isReconciliation) {
+      const reconState = exactAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);
+      if (reconState !== undefined) {
+        summary.status = reconState;
+      }
     } else {
       const refundStatusRaw = isNonEmptyString(refund?.status) ? refund.status.trim().toLowerCase() : undefined;
       const bodyStatusRaw = isNonEmptyString(body.status) ? body.status.trim().toLowerCase() : undefined;
@@ -757,17 +971,25 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
     }
 
     if (isReconciliation) {
+      const expectedOperationId = requestedParamString(request?.params, "operationId");
+      const expectedResolution = requestedParamString(request?.params, "resolution");
+      const reconValidation = validateReconciliationResolveResponse(body, {
+        ...(expectedOperationId !== null ? { operationId: expectedOperationId } : {}),
+        ...(expectedResolution !== null ? { resolution: expectedResolution } : {}),
+      });
+      summary.contractValid = reconValidation.ok;
+
       if (isNonEmptyString(body.operation)) {
-        summary.operation = normalizedAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS) ?? "unknown";
+        summary.operation = exactAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS) ?? "unknown";
       }
       if (isNonEmptyString(body.provider)) {
         summary.provider = (normalizedAllowlisted(body.provider, SUMMARY_PROVIDERS) ?? "unknown") as PaymentProviderId | "unknown";
       }
-      const resolution = normalizedAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
+      const resolution = exactAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
       if (resolution !== undefined) summary.resolution = resolution;
-      const state = normalizedAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);
+      const state = exactAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);
       if (state !== undefined) summary.state = state;
-      const resolutionStatus = normalizedAllowlisted(body.resolutionStatus, SUMMARY_RESOLUTION_STATUSES);
+      const resolutionStatus = exactAllowlisted(body.resolutionStatus, SUMMARY_RESOLUTION_STATUSES);
       if (resolutionStatus !== undefined) summary.resolutionStatus = resolutionStatus;
       if (typeof body.resolved === "boolean") summary.resolved = body.resolved;
       if (body.providerStatus === null) {
@@ -799,7 +1021,7 @@ export const viewOf = (r: GovRequest) => ({
     ? null
     : "ok" in r.outcome && r.outcome.ok
       ? (() => {
-        const summary = outcomeSummaryOf(r.outcome.detail);
+        const summary = outcomeSummaryOf(r.outcome.detail, r);
         return summary ? { ok: true, summary } : { ok: true };
       })()
       : r.outcome,

@@ -157,7 +157,7 @@ Release tags from `v0.1.0-beta.6` onward publish multi-arch (`linux/amd64` and `
 
 To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart).
 
-Set `ARCHWAY_IMAGE_TAG` (or `COMMERCE_IMAGE_TAG`) in `.env` to pin a release tag without a leading `v`, such as `0.1.0-beta.16` or `sha-<commit>`. `ARCHWAY_IMAGE_TAG` pins a tag only. Because the engine and admin images have separate multi-arch index digests, pin immutable digests by setting full `@sha256:...` references on `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env`. Both `docker-compose.prebuilt.yml` and `deploy/vps/docker-compose.caddy.yml` support these overrides:
+Set `ARCHWAY_IMAGE_TAG` (or `COMMERCE_IMAGE_TAG`) in `.env` to pin a release tag without a leading `v`, such as `0.1.0-beta.17` or `sha-<commit>`. `ARCHWAY_IMAGE_TAG` pins a tag only. Because the engine and admin images have separate multi-arch index digests, pin immutable digests by setting full `@sha256:...` references on `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env`. Both `docker-compose.prebuilt.yml` and `deploy/vps/docker-compose.caddy.yml` support these overrides:
 
 ```dotenv
 ARCHWAY_ENGINE_IMAGE=ghcr.io/archway-ai/archway-commerce@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -186,17 +186,24 @@ Take logical PostgreSQL backups with `pg_dump` in custom format and verify resto
 
 ```sh
 # 1. Logical backup of the commerce database
+BACKUP_FILE="commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  pg_dump -U postgres -Fc commerce > "commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  pg_dump -U postgres -Fc commerce > "$BACKUP_FILE"
 
-# 2. Verify the dump against a separate throwaway database without touching live data
+# 2. Verify "$BACKUP_FILE" against a separate throwaway database without touching live data.
+# Only drop commerce_restore_check if pg_restore and the verification query both succeed.
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  createdb -U postgres commerce_restore_check
+  createdb -U postgres commerce_restore_check && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges < commerce-backup.dump
+  pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges --exit-on-error < "$BACKUP_FILE" && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  dropdb -U postgres commerce_restore_check
+  psql -U postgres -d commerce_restore_check -v ON_ERROR_STOP=1 \
+    -c "SELECT count(*) AS migrations FROM base.cm__schema_migrations; SELECT count(*) AS shops FROM base.cm__shops;" && \
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE commerce_restore_check;"
 ```
+
+If `pg_restore` or the verification query fails, `commerce_restore_check` remains available for inspection; drop it manually after diagnosing the failure.
 
 For an in-place disaster recovery restore into `commerce`, stop writers first (`docker compose -f docker-compose.prebuilt.yml stop app admin cron`), restore with `pg_restore --clean --if-exists -d commerce`, restart the stack so `db-init` reapplies grants and RLS checks, and verify with `docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
 
@@ -212,7 +219,7 @@ docker compose -f docker-compose.prebuilt.yml cp app:/tmp/tenant-export ./tenant
 
 Pin production images in `.env` before upgrading.
 
-- **Pin by release tag.** Set `ARCHWAY_IMAGE_TAG=0.1.0-beta.16` (without a leading `v`) so both engine and admin track that release tag.
+- **Pin by release tag.** Set `ARCHWAY_IMAGE_TAG=0.1.0-beta.17` (without a leading `v`) so both engine and admin track that release tag.
 - **Pin by immutable digest.** Engine and admin publish independent multi-arch OCI index digests. Set both `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env` to their full `ghcr.io/archway-ai/...@sha256:...` references from the release `GITHUB_STEP_SUMMARY`.
 
 Run upgrades forward in four steps.

@@ -46,7 +46,7 @@ import {
   CHECKOUT_RELEASE_FAILED_ERROR,
   escapeSqlLike,
   isPayPalGateway,
-  isPayPalRefundCorrelationTagForKey,
+  isPayPalRefundCorrelationTagForAttempt,
   parseReversalAttemptKey,
   parseReversalClaimKey,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
@@ -103,6 +103,8 @@ export type ReconciliationItem = {
   kind: string;
   state: ReconciliationState;
   reason: string;
+  lastErrorCode: string | null;
+  allowedResolutions: readonly ReconciliationResolution[];
   orderId: string | null;
   orderNumber: number | null;
   checkoutId: string | null;
@@ -299,6 +301,14 @@ function buildResolveResponse(input: {
     resolvedAt: input.resolvedAt.toISOString(),
     ...(input.checkoutReleased !== undefined ? { checkoutReleased: input.checkoutReleased } : {}),
   });
+}
+
+function allowedResolutionsForListItem(
+  provider: string,
+  operation: string,
+  lastErrorCode: string | null,
+): readonly ReconciliationResolution[] {
+  return allowedResolutionsForReconciliationItem(provider, operation, { lastErrorCode });
 }
 
 function classifyOp(
@@ -910,6 +920,7 @@ export async function listPaymentReconciliationItems(
         ?? null;
 
       const { state, reason } = classifyOp(op, Boolean(row.is_unsettled_confirmed));
+      const lastErrorCode = op.lastErrorCode ?? null;
       items.push({
         operationId: encodeOperationId({
           kind: "op",
@@ -922,6 +933,8 @@ export async function listPaymentReconciliationItems(
         kind: op.operation,
         state,
         reason,
+        lastErrorCode,
+        allowedResolutions: allowedResolutionsForListItem(op.paymentProvider, op.operation, lastErrorCode),
         orderId: linkedRefund?.refund.orderId ?? matchedOrder?.id ?? null,
         orderNumber: linkedRefund?.orderNumber ?? matchedOrder?.number ?? null,
         checkoutId,
@@ -941,6 +954,8 @@ export async function listPaymentReconciliationItems(
         kind: "external_refund",
         state: "reconciling",
         reason: "pending_refund_settlement",
+        lastErrorCode: null,
+        allowedResolutions: allowedResolutionsForListItem(entry.refund.paymentProvider, "external_refund", null),
         orderId: entry.refund.orderId,
         orderNumber: entry.orderNumber,
         checkoutId: entry.orderCheckoutId,
@@ -1203,10 +1218,151 @@ async function verifyLiveRefund(
   throw new WriteError(409, `Live provider verification is required to resolve ${route.paymentProvider} external refunds`);
 }
 
-function directRefundMatcher(provider: PaymentProviderId): (tag: string, refundId: string) => boolean {
-  if (provider === "paypal") return isPayPalRefundCorrelationTagForKey;
+function directRefundMatcher(
+  provider: PaymentProviderId,
+  opts?: { attempt?: number; req?: Record<string, unknown> },
+): (tag: string, refundId: string) => boolean {
+  if (provider === "paypal") {
+    const attempt = opts?.attempt ?? 1;
+    const req = opts?.req;
+    return (tag, refundId) => isPayPalRefundCorrelationTagForAttempt(tag, refundId, attempt, req);
+  }
   if (provider === "braintree") return isBraintreeRefundCorrelationTagForKey;
   return () => false;
+}
+
+type PayPalDirectRefundOwnership = {
+  primaryOp: typeof ops.$inferSelect | null;
+  req: Record<string, unknown> | undefined;
+  attempt: number;
+};
+
+function isUnresolvedOwningOp(op: Pick<typeof ops.$inferSelect, "state" | "nextDueAt">): boolean {
+  return op.state === "unknown" || op.state === "sent" || op.state === "prepared" || op.nextDueAt !== null;
+}
+
+async function assertPayPalDirectRefundOwnership(
+  q: Queryable,
+  orgId: string,
+  route: Route,
+  refund: Pick<typeof refunds.$inferSelect, "id" | "providerRefundId">,
+  refId: string,
+  resolution: ReconciliationResolution,
+  opts: {
+    forUpdate?: boolean;
+    verified?: { id: string; correlationTag: string | null };
+    expectedPrimaryOpKey?: string | null;
+    expectedPrimaryOpFence?: number;
+    expectedAttempt?: number;
+  } = {},
+): Promise<PayPalDirectRefundOwnership> {
+  const remoteIds = [...new Set([refund.providerRefundId, refId, opts.verified?.id].filter((id): id is string => Boolean(id)))];
+  const matchPredicates = [
+    eq(ops.operationKey, refund.id),
+    ...(remoteIds.length === 1
+      ? [eq(ops.remoteId, remoteIds[0])]
+      : remoteIds.length > 1
+        ? [inArray(ops.remoteId, remoteIds)]
+        : []),
+  ];
+  const baseQuery = q.select().from(ops).where(and(
+    eq(ops.orgId, orgId),
+    eq(ops.paymentProvider, route.paymentProvider),
+    eq(ops.providerAccountId, route.accountId),
+    eq(ops.merchantAccountId, route.merchantAccountId),
+    or(...matchPredicates),
+  )).orderBy(asc(ops.operationKey));
+  const owningOps = opts.forUpdate ? await baseQuery.for("update") : await baseQuery;
+
+  const unresolvedOp = owningOps.find((row) => row.operationKey === refund.id && isUnresolvedOwningOp(row))
+    ?? owningOps.find((row) => isUnresolvedOwningOp(row));
+  if (unresolvedOp) {
+    const owningOpId = encodeOperationId({
+      kind: "op",
+      provider: unresolvedOp.paymentProvider,
+      providerAccountId: unresolvedOp.providerAccountId,
+      merchantAccountId: unresolvedOp.merchantAccountId,
+      operationKey: unresolvedOp.operationKey,
+    });
+    throw new WriteError(
+      409,
+      `Pending PayPal refund ${refund.id} is owned by unresolved operation ${owningOpId}; resolve via the owning operation instead`,
+    );
+  }
+
+  const foreignClaim = owningOps.find(
+    (row) => row.operationKey !== refund.id
+      && row.remoteId !== null
+      && (row.remoteId === refId || row.remoteId === opts.verified?.id),
+  );
+  if (foreignClaim) {
+    throw new WriteError(409, "Provider refund reference is already claimed by another operation, refund, or transaction");
+  }
+
+  const primaryOp = owningOps.find((row) => row.operationKey === refund.id && row.operation === "refund")
+    ?? owningOps.find((row) => row.operationKey === refund.id)
+    ?? null;
+
+  if (opts.expectedPrimaryOpKey !== undefined) {
+    const actualKey = primaryOp?.operationKey ?? null;
+    if (actualKey !== opts.expectedPrimaryOpKey) {
+      throw new WriteError(409, "PayPal refund operation ownership changed during reconciliation; retry");
+    }
+    if (primaryOp && opts.expectedPrimaryOpFence !== undefined && primaryOp.attemptFence !== opts.expectedPrimaryOpFence) {
+      throw new WriteError(409, "PayPal refund operation attempt changed during reconciliation; retry");
+    }
+  }
+
+  if (!primaryOp) {
+    if (opts.expectedAttempt !== undefined && opts.expectedAttempt !== 1) {
+      throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+    }
+    return { primaryOp: null, req: undefined, attempt: 1 };
+  }
+
+  if (primaryOp.state === "refused" && resolution === "confirm") {
+    throw new WriteError(
+      409,
+      `Owning PayPal refund operation for ${refund.id} is already refused; cannot confirm via direct pending refund`,
+    );
+  }
+  if (primaryOp.state === "confirmed" && resolution === "mark_failed") {
+    throw new WriteError(
+      409,
+      `Owning PayPal refund operation for ${refund.id} is already confirmed; cannot mark failed via direct pending refund`,
+    );
+  }
+  if (primaryOp.remoteId && primaryOp.remoteId !== refId) {
+    throw new WriteError(409, "Owning PayPal refund operation is already bound to a different provider reference");
+  }
+
+  const [reqSnap] = /^[0-9a-f]{32}/i.test(primaryOp.requestDigest)
+    ? await q.select({ money: snapshots.money }).from(snapshots)
+      .where(and(eq(snapshots.orgId, orgId), eq(snapshots.id, paypalRequestSnapshotId(primaryOp.requestDigest))))
+      .limit(1)
+    : [];
+  const req = reqSnap?.money as Record<string, unknown> | undefined;
+  const attemptInfo = await readPayPalRefundAttemptInfo(q, orgId, primaryOp.requestDigest);
+
+  if (opts.expectedAttempt !== undefined && attemptInfo.attempt !== opts.expectedAttempt) {
+    throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+  }
+  if (attemptInfo.priorFailedRefundIds.includes(refId)) {
+    throw new WriteError(
+      409,
+      `PayPal refund ${refId} belongs to a prior failed attempt and cannot bind attempt ${attemptInfo.attempt}`,
+    );
+  }
+  if (opts.verified) {
+    const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(q, orgId, primaryOp, req, opts.verified);
+    if (!eligibility.ok) {
+      throw new WriteError(409, eligibility.message);
+    }
+    if (eligibility.attempt !== attemptInfo.attempt) {
+      throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+    }
+  }
+  return { primaryOp, req, attempt: attemptInfo.attempt };
 }
 
 function extractSnapshotParentPaymentId(req: Record<string, unknown> | undefined): string | null {
@@ -2179,6 +2335,10 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (refund.providerRefundId && providerReferenceId && refund.providerRefundId !== providerReferenceId) {
           throw new WriteError(409, "Pending refund is already bound to a different provider reference");
         }
+        let prePayPalOwnership: PayPalDirectRefundOwnership | null = null;
+        if (route.paymentProvider === "paypal") {
+          prePayPalOwnership = await assertPayPalDirectRefundOwnership(db, orgId, route, refund, refId, resolution);
+        }
         const gateway = await resolveGateway(db, deps, route, order.currency);
         const expectedAmount: Amount = { currency: order.currency, minor: refund.amountMinor };
         const verified = await verifyLiveRefund(gateway, route, { refId, captureId, providerPaymentId, amount: expectedAmount });
@@ -2190,12 +2350,30 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot ${resolution === "confirm" ? "confirm" : "mark failed"}`,
           );
         }
+        if (route.paymentProvider === "paypal" && prePayPalOwnership?.primaryOp) {
+          const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(
+            db,
+            orgId,
+            prePayPalOwnership.primaryOp,
+            prePayPalOwnership.req,
+            { id: verified.id, correlationTag: verified.correlationTag },
+          );
+          if (!eligibility.ok) {
+            throw new WriteError(409, eligibility.message);
+          }
+          if (eligibility.attempt !== prePayPalOwnership.attempt) {
+            throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+          }
+        }
         const attribution = verifyDirectRefundAttribution({
           provider: route.paymentProvider,
           refundId: refund.id,
           alreadyBound: Boolean(refund.providerRefundId),
           correlationTag: verified.correlationTag,
-          matchesRefundKey: directRefundMatcher(route.paymentProvider),
+          matchesRefundKey: directRefundMatcher(
+            route.paymentProvider,
+            prePayPalOwnership ? { attempt: prePayPalOwnership.attempt, req: prePayPalOwnership.req } : undefined,
+          ),
         });
         if (!attribution.ok) {
           throw new WriteError(409, attribution.message);
@@ -2214,6 +2392,14 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedAt,
         });
         await withTx(db, async (tx) => {
+          if (route.paymentProvider === "paypal") {
+            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([
+              route.orgId,
+              route.merchantAccountId,
+              "paypal:capture:" + captureId,
+            ])},0))`);
+          }
+          // Global lock order: orders -> refunds -> provider_operations.
           await tx.select({ id: orders.id }).from(orders)
             .where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).for("update");
           const [lockedRefund] = await tx.select().from(refunds)
@@ -2223,12 +2409,25 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           if (lockedRefund.providerRefundId && lockedRefund.providerRefundId !== refId) {
             throw new WriteError(409, "Pending refund is already bound to a different provider reference");
           }
+          let lockedPayPalOwnership: PayPalDirectRefundOwnership | null = null;
+          if (route.paymentProvider === "paypal") {
+            lockedPayPalOwnership = await assertPayPalDirectRefundOwnership(tx, orgId, route, lockedRefund, refId, resolution, {
+              forUpdate: true,
+              verified: { id: verified.id, correlationTag: verified.correlationTag },
+              expectedPrimaryOpKey: prePayPalOwnership?.primaryOp?.operationKey ?? null,
+              expectedPrimaryOpFence: prePayPalOwnership?.primaryOp?.attemptFence,
+              expectedAttempt: prePayPalOwnership?.attempt,
+            });
+          }
           const lockedAttribution = verifyDirectRefundAttribution({
             provider: route.paymentProvider,
             refundId: lockedRefund.id,
             alreadyBound: Boolean(lockedRefund.providerRefundId),
             correlationTag: verified.correlationTag,
-            matchesRefundKey: directRefundMatcher(route.paymentProvider),
+            matchesRefundKey: directRefundMatcher(
+              route.paymentProvider,
+              lockedPayPalOwnership ? { attempt: lockedPayPalOwnership.attempt, req: lockedPayPalOwnership.req } : undefined,
+            ),
           });
           if (!lockedAttribution.ok) {
             throw new WriteError(409, lockedAttribution.message);
@@ -2278,7 +2477,21 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       if (!baseOpSpec) {
         throw new WriteError(409, `Operation kind ${op.operation} cannot be resolved through payment reconciliation`);
       }
-      if (!allowedResolutionsForReconciliationItem(route.paymentProvider, op.operation).includes(resolution)) {
+      if (
+        !allowedResolutionsForReconciliationItem(route.paymentProvider, op.operation, {
+          lastErrorCode: op.lastErrorCode,
+        }).includes(resolution)
+      ) {
+        if (
+          route.paymentProvider === "braintree"
+          && op.operation === "refund"
+          && resolution === "confirm"
+        ) {
+          throw new WriteError(
+            409,
+            "Cannot generically confirm a Braintree refund operation; use bind_candidate to verify and settle the refund",
+          );
+        }
         throw new WriteError(409, `${resolution} is not valid for ${route.paymentProvider} ${op.operation} operations`);
       }
       if (op.state === "refused") {

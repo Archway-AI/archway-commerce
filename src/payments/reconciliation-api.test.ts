@@ -34,7 +34,7 @@ import { settingsFromEnv } from "../shop/settings.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
 import { adyenGateway } from "./adyen-adapter.ts";
 import { braintreeGateway } from "./braintree-adapter.ts";
-import { braintreeRefundOrderId, digest } from "./braintree-operations.ts";
+import { BRAINTREE_AMBIGUOUS_REFUND_ERROR, braintreeRefundOrderId, digest } from "./braintree-operations.ts";
 import { BRAINTREE_SETTLEMENT_DECLINED_ERROR, pollBraintreeTransactions } from "./braintree-poller.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
 import { applyGatewayCheckout } from "./gateway-settlement.ts";
@@ -3934,6 +3934,7 @@ test("PG18: H4 & M3 reject cross-refund mark_failed reuse (two $20 refunds on $1
       resourceKind: "reconciliation",
       hasResourceId: true,
       status: "refused",
+      contractValid: true,
       provider: "paypal",
       operation: "refund",
       resolution: "mark_failed",
@@ -7331,4 +7332,755 @@ test("PG18: O-Fix1 #3 unbound PayPal refund confirm/mark_failed reject attempt-a
   assert.equal(ambOpFinal.remoteId, rA2ExtOk);
   assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, ambKey)))[0].status, "succeeded");
   assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrderC.orderId)))[0].refundedMinor, 2000n);
+});
+
+test("PG18: P1-14 PayPal direct pending-refund resolution enforces owning-operation fences and current-attempt attribution under PG18 locks", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p14_pp_direct_ownership");
+
+  const tokRes = await f.fakePayPal.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: {
+      authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: "grant_type=client_credentials",
+  });
+  const ppToken = (await tokRes.json() as { access_token: string }).access_token;
+  const ppAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: "PP_RECON_SELLER" })).toString("base64url") + ".";
+
+  async function createTaggedPayPalRefund(captureId: string, value: string, status: "COMPLETED" | "FAILED", customId?: string) {
+    f.fakePayPal.nextRefundStatus = status;
+    const res = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${captureId}/refund`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ppToken}`,
+        "paypal-auth-assertion": ppAssertion,
+        "paypal-request-id": "pp-p14-" + randomUUID(),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: { currency_code: "CAD", value },
+        ...(customId !== undefined ? { custom_id: customId } : {}),
+      }),
+    });
+    assert.equal(res.status, 201);
+    return (await res.json() as { id: string }).id;
+  }
+
+  // (A) Failed PayPal attempt 1 + uncertain attempt 2 -> direct rf:<refundId> resolution (confirm & mark_failed)
+  //     with attempt 1's ID, attempt 1's tag, or attempt 2's ID MUST be rejected with 409 before provider calls!
+  const ppOrderA = await f.placePayPalOrder(10_000n);
+  const refundAId = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: refundAId,
+    orderId: ppOrderA.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrderA.paymentId,
+    providerRefundId: null,
+    status: "pending",
+    amountMinor: 2500n,
+    createdAt: new Date(f.now()),
+  });
+
+  f.fakePayPal.nextRefundStatus = "FAILED";
+  const a1Res = await f.makePayPalGateway().refund({
+    key: refundAId,
+    paymentId: ppOrderA.captureId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.ok(a1Res.ok && a1Res.value.status === "failed");
+  const attempt1RefundId = a1Res.value.id;
+
+  // Attempt 2 times out after creating an attempt-2 refund -> owning op is state='unknown', remoteId=null.
+  f.fakePayPal.fault("timeout", /\/refund$/);
+  const a2Res = await f.makePayPalGateway().refund({
+    key: refundAId,
+    paymentId: ppOrderA.captureId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.equal(a2Res.ok, false);
+  const attempt2Refund = [...f.fakePayPal.refunds.values()].find(
+    (r) => r.custom_id === paypalRefundAttemptCustomId(refundAId, 2),
+  );
+  assert.ok(attempt2Refund, "attempt-2 refund carrying attempt-2 custom_id must exist");
+
+  const staleA1OkId = await createTaggedPayPalRefund(
+    ppOrderA.captureId,
+    "25.00",
+    "COMPLETED",
+    paypalRefundAttemptCustomId(refundAId, 1),
+  );
+  const staleA1FailId = await createTaggedPayPalRefund(
+    ppOrderA.captureId,
+    "25.00",
+    "FAILED",
+    paypalRefundAttemptCustomId(refundAId, 1),
+  );
+
+  const directRfAId = encodeOperationId({ kind: "refund", refundId: refundAId });
+  const owningOpAId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: refundAId,
+  });
+
+  // Spy on gateway.retrieveRefund to prove pre-provider owning-op check blocks BEFORE any PayPal API call.
+  let retrieveRefundCalls = 0;
+  const realPpA = f.makePayPalGateway();
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPpA,
+    retrieveRefund: async (...args: Parameters<typeof realPpA.retrieveRefund>) => {
+      retrieveRefundCalls++;
+      return realPpA.retrieveRefund(...args);
+    },
+  } as unknown as PaymentGatewayPort);
+
+  for (const [resolution, refId] of [
+    ["confirm", staleA1OkId],
+    ["mark_failed", attempt1RefundId],
+    ["mark_failed", staleA1FailId],
+    ["confirm", attempt2Refund.id],
+  ] as const) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${directRfAId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({
+        resolution,
+        providerReferenceId: refId,
+        reason: `Attempt direct ${resolution} while owning op is unresolved`,
+      }),
+    });
+    assert.equal(res.status, 409, `Direct ${resolution} with ${refId} must reject 409 while owning op is unresolved: ${res.text}`);
+    assert.ok(res.text.includes(owningOpAId), `409 should direct operator to owning operation ${owningOpAId}: ${res.text}`);
+  }
+  assert.equal(retrieveRefundCalls, 0, "pre-provider owning-op check must reject without calling PayPal");
+
+  // Also verify owning op in state='sent' (active lease) AND state='confirmed' with nextDueAt != null both reject 409!
+  await f.adminDb.update(providerOperations).set({
+    state: "sent",
+    leaseUntil: new Date(Date.now() + 60_000),
+    nextDueAt: null,
+  }).where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, refundAId)));
+  const sentRes = await f.requestRecon(f.shopA.orgId, `/${directRfAId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: staleA1OkId,
+      reason: "Attempt direct confirm while owning op is actively sent",
+    }),
+  });
+  assert.equal(sentRes.status, 409, sentRes.text);
+  assert.ok(sentRes.text.includes(owningOpAId));
+
+  await f.adminDb.update(providerOperations).set({
+    state: "confirmed",
+    remoteId: attempt2Refund.id,
+    leaseUntil: null,
+    nextDueAt: new Date(f.now() + 60_000),
+  }).where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, refundAId)));
+  const dueRes = await f.requestRecon(f.shopA.orgId, `/${directRfAId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: attempt2Refund.id,
+      reason: "Attempt direct confirm while owning op still has nextDueAt",
+    }),
+  });
+  assert.equal(dueRes.status, 409, dueRes.text);
+  assert.ok(dueRes.text.includes(owningOpAId));
+  assert.equal(retrieveRefundCalls, 0);
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+
+  // Verify owning op matched via remoteId = refund.providerRefundId (different operationKey) also rejects 409!
+  const remoteOwnedRefundId = randomUUID();
+  const remoteOwnedRef = await createTaggedPayPalRefund(
+    ppOrderA.captureId,
+    "10.00",
+    "COMPLETED",
+    paypalRefundAttemptCustomId(remoteOwnedRefundId, 1),
+  );
+  const foreignOpKey = `external_owner_${randomUUID()}`;
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: remoteOwnedRefundId,
+    orderId: ppOrderA.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrderA.paymentId,
+    providerRefundId: remoteOwnedRef,
+    status: "pending",
+    amountMinor: 1000n,
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: foreignOpKey,
+    operation: "refund",
+    requestDigest: digest(["remote-owner", foreignOpKey]),
+    state: "unknown",
+    remoteId: remoteOwnedRef,
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const remoteOwnedDirectId = encodeOperationId({ kind: "refund", refundId: remoteOwnedRefundId });
+  const remoteOwnedRes = await f.requestRecon(f.shopA.orgId, `/${remoteOwnedDirectId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Attempt direct confirm when remoteId is owned by unresolved op" }),
+  });
+  assert.equal(remoteOwnedRes.status, 409, remoteOwnedRes.text);
+  assert.match(remoteOwnedRes.text, /unresolved operation/i);
+
+  // (B) Even when the owning op is NO LONGER unresolved (state='refused', nextDueAt=null, remoteId=null at attempt 2
+  //     with priorFailedRefundIds=[attempt1RefundId]), direct rf:<refundId> MUST still enforce current-attempt ownership:
+  //     reject attempt-1 refund ID, attempt-1 tag, and attempt-3 tag on BOTH confirm and mark_failed,
+  //     while accepting attempt 2's current-attempt FAILED tag on mark_failed!
+  await f.adminDb.update(providerOperations).set({
+    state: "refused",
+    remoteId: null,
+    lastErrorCode: PAYPAL_REFUND_FAILED_ERROR,
+    leaseUntil: null,
+    nextDueAt: null,
+  }).where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, refundAId)));
+
+  const a3FailId = await createTaggedPayPalRefund(
+    ppOrderA.captureId,
+    "25.00",
+    "FAILED",
+    paypalRefundAttemptCustomId(refundAId, 3),
+  );
+  const a2FailId = await createTaggedPayPalRefund(
+    ppOrderA.captureId,
+    "25.00",
+    "FAILED",
+    paypalRefundAttemptCustomId(refundAId, 2),
+  );
+
+  for (const [resolution, refId, desc] of [
+    ["confirm", staleA1OkId, "confirm with attempt-1 tag when op is refused at attempt 2"],
+    ["confirm", attempt2Refund.id, "confirm when owning op is already refused"],
+    ["mark_failed", attempt1RefundId, "mark_failed with priorFailedRefundId from attempt 1"],
+    ["mark_failed", staleA1FailId, "mark_failed with separate FAILED refund carrying attempt-1 tag"],
+    ["mark_failed", a3FailId, "mark_failed with future attempt-3 tag"],
+  ] as const) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${directRfAId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution, providerReferenceId: refId, reason: desc }),
+    });
+    assert.equal(res.status, 409, `Must reject ${desc}: ${res.text}`);
+  }
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, refundAId)))[0].status, "pending");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrderA.orderId)))[0].refundedMinor, 0n);
+
+  // Current attempt-2 FAILED tag succeeds cleanly on mark_failed!
+  const acceptA2Fail = await f.requestRecon(f.shopA.orgId, `/${directRfAId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "mark_failed",
+      providerReferenceId: a2FailId,
+      reason: "Mark failed using verified current attempt-2 refund",
+    }),
+  });
+  assert.equal(acceptA2Fail.status, 200, acceptA2Fail.text);
+  assert.equal(acceptA2Fail.json?.resolved, true);
+  assert.equal(acceptA2Fail.json?.state, "refused");
+  const [refundAFinal] = await f.adminDb.select().from(refunds).where(eq(refunds.id, refundAId));
+  assert.equal(refundAFinal.status, "failed");
+  assert.equal(refundAFinal.providerRefundId, a2FailId);
+
+  // (C1) Competing active operation vs stale direct item under PG18 locks (TOCTOU):
+  //      Direct pending PayPal refund starts with NO owning op, then an active owning op appears
+  //      between retrieveRefund and withTx lock -> locked check returns 409 with zero mutation!
+  const ppOrderC = await f.placePayPalOrder(10_000n);
+  const raceRefundId = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: raceRefundId,
+    orderId: ppOrderC.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrderC.paymentId,
+    providerRefundId: null,
+    status: "pending",
+    amountMinor: 2000n,
+    createdAt: new Date(f.now()),
+  });
+  const raceA1Ok = await createTaggedPayPalRefund(
+    ppOrderC.captureId,
+    "20.00",
+    "COMPLETED",
+    paypalRefundAttemptCustomId(raceRefundId, 1),
+  );
+  const raceDirectId = encodeOperationId({ kind: "refund", refundId: raceRefundId });
+
+  const realPpC = f.makePayPalGateway();
+  let injectedCompetingOp = false;
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPpC,
+    retrieveRefund: async (...args: Parameters<typeof realPpC.retrieveRefund>) => {
+      const res = await realPpC.retrieveRefund(...args);
+      if (!injectedCompetingOp) {
+        injectedCompetingOp = true;
+        await f.adminDb.insert(providerOperations).values({
+          orgId: f.shopA.orgId,
+          paymentProvider: "paypal",
+          providerAccountId: f.ppRoute.accountId,
+          merchantAccountId: f.ppRoute.merchantAccountId,
+          operationKey: raceRefundId,
+          operation: "refund",
+          requestDigest: digest(["competing-active-op", raceRefundId]),
+          state: "sent",
+          remoteId: null,
+          leaseUntil: new Date(Date.now() + 60_000),
+          createdAt: new Date(f.now()),
+          updatedAt: new Date(f.now()),
+        });
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+
+  const raceRes = await f.requestRecon(f.shopA.orgId, `/${raceDirectId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: raceA1Ok,
+      reason: "Stale direct confirm racing against competing active operation",
+    }),
+  });
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+  assert.equal(raceRes.status, 409, raceRes.text);
+  assert.match(raceRes.text, /unresolved operation/i);
+  const [raceRefundAfter] = await f.adminDb.select().from(refunds).where(eq(refunds.id, raceRefundId));
+  assert.equal(raceRefundAfter.status, "pending");
+  assert.equal(raceRefundAfter.providerRefundId, null);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrderC.orderId)))[0].refundedMinor, 0n);
+
+  // (C2) Competing attempt advancement under PG18 locks (TOCTOU):
+  //      Historical owning op starts refused at attempt 1 (remoteId=null); between retrieveRefund and withTx,
+  //      attempt advances 1 -> 2 (snapshot + attemptFence) -> locked check rejects attempt-1 tag with 409!
+  const ppOrderC2 = await f.placePayPalOrder(10_000n);
+  const driftRefundId = randomUUID();
+  const driftDigest = digest(["drift-direct-op", driftRefundId]);
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: driftRefundId,
+    orderId: ppOrderC2.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrderC2.paymentId,
+    providerRefundId: null,
+    status: "pending",
+    amountMinor: 1500n,
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: driftRefundId,
+    operation: "refund",
+    requestDigest: driftDigest,
+    state: "refused",
+    remoteId: null,
+    attemptFence: 1,
+    lastErrorCode: PAYPAL_REFUND_FAILED_ERROR,
+    leaseUntil: null,
+    nextDueAt: null,
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const driftA1Fail = await createTaggedPayPalRefund(
+    ppOrderC2.captureId,
+    "15.00",
+    "FAILED",
+    paypalRefundAttemptCustomId(driftRefundId, 1),
+  );
+  const driftDirectId = encodeOperationId({ kind: "refund", refundId: driftRefundId });
+  const realPpC2 = f.makePayPalGateway();
+  let injectedAttemptDrift = false;
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPpC2,
+    retrieveRefund: async (...args: Parameters<typeof realPpC2.retrieveRefund>) => {
+      const res = await realPpC2.retrieveRefund(...args);
+      if (!injectedAttemptDrift) {
+        injectedAttemptDrift = true;
+        const at = new Date(f.now());
+        await f.adminDb.insert(paymentSnapshots).values({
+          orgId: f.shopA.orgId,
+          id: digest(["paypal:refund:attempt_start", driftDigest, 2]).slice(0, 32),
+          money: { kind: "paypal_refund_attempt", operationKey: driftRefundId, attempt: 2, priorFailedRefundId: driftA1Fail, startedAt: at.toISOString() },
+          currency: "CAD",
+          lines: [],
+          tax: {},
+          createdAt: at,
+        });
+        await f.adminDb.update(providerOperations)
+          .set({ attemptFence: 2 })
+          .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, driftRefundId)));
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const driftRes = await f.requestRecon(f.shopA.orgId, `/${driftDirectId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "mark_failed",
+      providerReferenceId: driftA1Fail,
+      reason: "Attempt-1 direct mark_failed racing against attempt-2 advancement",
+    }),
+  });
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+  assert.equal(driftRes.status, 409, driftRes.text);
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, driftRefundId)))[0].status, "pending");
+
+  // (D) Valid current-attempt direct pending PayPal refund (with NO unresolved owning op) succeeds cleanly,
+  //     and rejects attempt-2 tags when no owning op exists (active attempt = 1)!
+  const ppOrderD = await f.placePayPalOrder(10_000n);
+  const cleanRefundId = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: cleanRefundId,
+    orderId: ppOrderD.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrderD.paymentId,
+    providerRefundId: null,
+    status: "pending",
+    amountMinor: 2500n,
+    createdAt: new Date(f.now()),
+  });
+  const cleanA2Ok = await createTaggedPayPalRefund(
+    ppOrderD.captureId,
+    "25.00",
+    "COMPLETED",
+    paypalRefundAttemptCustomId(cleanRefundId, 2),
+  );
+  const cleanA1Ok = await createTaggedPayPalRefund(
+    ppOrderD.captureId,
+    "25.00",
+    "COMPLETED",
+    paypalRefundAttemptCustomId(cleanRefundId, 1),
+  );
+  const cleanDirectId = encodeOperationId({ kind: "refund", refundId: cleanRefundId });
+
+  const rejectWrongAttemptNoOp = await f.requestRecon(f.shopA.orgId, `/${cleanDirectId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: cleanA2Ok,
+      reason: "Attempt-2 tag without an owning op must be rejected",
+    }),
+  });
+  assert.equal(rejectWrongAttemptNoOp.status, 409, rejectWrongAttemptNoOp.text);
+
+  const cleanConfirmRes = await f.requestRecon(f.shopA.orgId, `/${cleanDirectId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: cleanA1Ok,
+      reason: "Valid current-attempt direct pending PayPal refund",
+    }),
+  });
+  assert.equal(cleanConfirmRes.status, 200, cleanConfirmRes.text);
+  assert.equal(cleanConfirmRes.json?.resolved, true);
+  assert.equal(cleanConfirmRes.json?.state, "confirmed");
+  assert.equal(cleanConfirmRes.json?.providerReferenceId, cleanA1Ok);
+  const [cleanRefundAfter] = await f.adminDb.select().from(refunds).where(eq(refunds.id, cleanRefundId));
+  assert.equal(cleanRefundAfter.status, "succeeded");
+  assert.equal(cleanRefundAfter.providerRefundId, cleanA1Ok);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrderD.orderId)))[0].refundedMinor, 2500n);
+});
+
+test("PG18: P2-4 reconciliation list returns per-item allowedResolutions and lastErrorCode distinguishing ordinary Braintree refunds from late-credit exceptions", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p24_allowed_resolutions");
+  const at = new Date(f.now());
+
+  const btOrder = await f.placeBraintreeOrder(5000n);
+  const ppOrder = await f.placePayPalOrder(5000n);
+
+  // 1. Ordinary Braintree refund ops (lastErrorCode = null and lastErrorCode = braintree_ambiguous_refund)
+  const btOrdRefundKey = `bt-p24-ord-refund-${randomUUID()}`;
+  const btAmbRefundKey = `bt-p24-amb-refund-${randomUUID()}`;
+  // 2. PayPal refund op, confirm op
+  const ppRefundKey = `pp-p24-refund-${randomUUID()}`;
+  const ppConfirmKey = `pp-p24-confirm-${randomUUID()}`;
+  // 3. Stripe ops across all operation kinds
+  const stripeOps = [
+    { key: `st-p24-refund-${randomUUID()}`, operation: "refund", expected: ["mark_failed"] },
+    { key: `st-p24-capture-${randomUUID()}`, operation: "capture", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-order-capture-${randomUUID()}`, operation: "order_capture", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-void-${randomUUID()}`, operation: "void", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-order-void-${randomUUID()}`, operation: "order_void", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-authorize-${randomUUID()}`, operation: "authorize", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-chargeMit-${randomUUID()}`, operation: "chargeMit", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-payment-${randomUUID()}`, operation: "payment", expected: ["confirm", "mark_failed"] },
+    { key: `st-p24-refund-poll-${randomUUID()}`, operation: "refund_poll", expected: ["mark_failed"] },
+    { key: `st-p24-credit-${randomUUID()}`, operation: "credit", expected: ["mark_failed"] },
+    { key: `st-p24-unknown-op-${randomUUID()}`, operation: "custom_unknown_op", expected: [] },
+  ] as const;
+
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      operationKey: btOrdRefundKey,
+      operation: "refund",
+      requestDigest: digest(["p24", btOrdRefundKey]),
+      state: "unknown",
+      lastErrorCode: null,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      operationKey: btAmbRefundKey,
+      operation: "refund",
+      requestDigest: digest(["p24", btAmbRefundKey]),
+      state: "unknown",
+      lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: ppRefundKey,
+      operation: "refund",
+      requestDigest: digest(["p24", ppRefundKey]),
+      state: "unknown",
+      lastErrorCode: PAYPAL_AMBIGUOUS_REFUND_ERROR,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: ppConfirmKey,
+      operation: "confirm",
+      requestDigest: digest(["p24", ppConfirmKey]),
+      state: "unknown",
+      lastErrorCode: PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
+      createdAt: at,
+      updatedAt: at,
+    },
+    ...stripeOps.map((spec) => ({
+      orgId: f.shopA.orgId,
+      paymentProvider: "stripe" as const,
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      operationKey: spec.key,
+      operation: spec.operation,
+      requestDigest: digest(["p24", spec.key]),
+      state: "unknown",
+      lastErrorCode: null,
+      createdAt: at,
+      updatedAt: at,
+    })),
+  ]);
+
+  // Direct pending PayPal and Braintree external_refund items (lastErrorCode must be null).
+  const ppExtRefundId = randomUUID();
+  const btExtRefundId = randomUUID();
+  await f.adminDb.insert(refunds).values([
+    {
+      orgId: f.shopA.orgId,
+      id: ppExtRefundId,
+      orderId: ppOrder.orderId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      providerPaymentId: ppOrder.paymentId,
+      providerRefundId: `pp_ext_${randomUUID()}`,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      id: btExtRefundId,
+      orderId: btOrder.orderId,
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      providerPaymentId: btOrder.paymentId,
+      providerRefundId: `bt_ext_${randomUUID()}`,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: at,
+    },
+  ]);
+
+  // Late-credit Braintree refund item (lastErrorCode = late_credit_after_failed_refund)
+  const btLateCredit = (await f.fakeBraintree.transaction.refund(btOrder.paymentId, "7.00")).transaction!;
+  f.fakeBraintree.settle(btLateCredit.id);
+  const btLateRefundId = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: btLateRefundId,
+    orderId: btOrder.orderId,
+    paymentProvider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    providerPaymentId: btOrder.paymentId,
+    providerRefundId: btLateCredit.id,
+    status: "failed",
+    amountMinor: 700n,
+    createdAt: at,
+  });
+  await f.adminDb.transaction((tx) => settleDirectRefund(tx, {
+    kind: "refund",
+    route: f.btRoute,
+    version: 1,
+    eventId: `p24-late:${randomUUID()}`,
+    occurredAt: at.toISOString(),
+    providerPaymentId: btOrder.paymentId,
+    providerRefundId: btLateCredit.id,
+    refund: { id: btLateCredit.id, paymentId: btOrder.paymentId, amount: { minor: 700n, currency: "CAD" }, status: "succeeded" },
+  }, at));
+
+  const listRes = await f.requestRecon(f.shopA.orgId, "", { method: "GET", token: f.ownerAKey });
+  assert.equal(listRes.status, 200, listRes.text);
+  const queue = listRes.json as unknown as ReconciliationListResponse;
+  const byOpId = new Map(queue.items.map((item) => [item.operationId, item]));
+
+  const btOrdOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: btOrdRefundKey,
+  });
+  const btOrdItem = byOpId.get(btOrdOpId);
+  assert.ok(btOrdItem, "ordinary Braintree refund must appear in list");
+  assert.equal(btOrdItem.lastErrorCode, null);
+  assert.deepEqual(btOrdItem.allowedResolutions, ["bind_candidate", "mark_failed"]);
+
+  const btAmbOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: btAmbRefundKey,
+  });
+  const btAmbItem = byOpId.get(btAmbOpId);
+  assert.ok(btAmbItem, "ambiguous Braintree refund must appear in list");
+  assert.equal(btAmbItem.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR);
+  assert.deepEqual(btAmbItem.allowedResolutions, ["bind_candidate", "mark_failed"]);
+
+  // Calling confirm on ordinary Braintree refund items MUST return 409!
+  for (const opId of [btOrdOpId, btAmbOpId]) {
+    const confirmOrdBt = await f.requestRecon(f.shopA.orgId, `/${opId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution: "confirm", reason: "Ordinary Braintree refund cannot be generically confirmed" }),
+    });
+    assert.equal(confirmOrdBt.status, 409, confirmOrdBt.text);
+  }
+
+  // Late-credit Braintree refund item includes confirm AND lastErrorCode = late_credit_after_failed_refund, and confirm succeeds!
+  const btLateItem = queue.items.find((item) => item.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR);
+  assert.ok(btLateItem, "late-credit Braintree refund must appear in list");
+  assert.equal(btLateItem.provider, "braintree");
+  assert.equal(btLateItem.kind, "refund");
+  assert.equal(btLateItem.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR);
+  assert.deepEqual(btLateItem.allowedResolutions, ["confirm", "bind_candidate", "mark_failed"]);
+  const confirmLateBt = await f.requestRecon(f.shopA.orgId, `/${btLateItem.operationId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm verified late Braintree credit" }),
+  });
+  assert.equal(confirmLateBt.status, 200, confirmLateBt.text);
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, btLateRefundId)))[0].status, "succeeded");
+
+  // Verify PayPal refund, PayPal confirm, direct external_refund items, and Stripe operation kinds
+  const ppRefundItem = byOpId.get(encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppRefundKey,
+  }));
+  assert.ok(ppRefundItem);
+  assert.equal(ppRefundItem.lastErrorCode, PAYPAL_AMBIGUOUS_REFUND_ERROR);
+  assert.deepEqual(ppRefundItem.allowedResolutions, ["confirm", "bind_candidate", "mark_failed"]);
+
+  const ppConfirmItem = byOpId.get(encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppConfirmKey,
+  }));
+  assert.ok(ppConfirmItem);
+  assert.equal(ppConfirmItem.lastErrorCode, PAYPAL_POST_CAPTURE_MISMATCH_ERROR);
+  assert.deepEqual(ppConfirmItem.allowedResolutions, ["confirm", "refund_or_void", "mark_failed"]);
+
+  const ppExtItem = byOpId.get(encodeOperationId({ kind: "refund", refundId: ppExtRefundId }));
+  assert.ok(ppExtItem);
+  assert.equal(ppExtItem.kind, "external_refund");
+  assert.equal(ppExtItem.lastErrorCode, null);
+  assert.deepEqual(ppExtItem.allowedResolutions, ["confirm", "mark_failed"]);
+
+  const btExtItem = byOpId.get(encodeOperationId({ kind: "refund", refundId: btExtRefundId }));
+  assert.ok(btExtItem);
+  assert.equal(btExtItem.kind, "external_refund");
+  assert.equal(btExtItem.lastErrorCode, null);
+  assert.deepEqual(btExtItem.allowedResolutions, ["confirm", "mark_failed"]);
+
+  for (const spec of stripeOps) {
+    const item = byOpId.get(encodeOperationId({
+      kind: "op",
+      provider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      operationKey: spec.key,
+    }));
+    assert.ok(item, `Stripe ${spec.operation} item must appear in list`);
+    assert.equal(item.lastErrorCode, null);
+    assert.deepEqual(item.allowedResolutions, [...spec.expected], `allowedResolutions mismatch for stripe/${spec.operation}`);
+  }
 });
