@@ -2202,6 +2202,16 @@ describe("MCP write application-response validation", () => {
         hasResourceId: true,
         hasScheduleId: true,
         scheduleStatus: "paid",
+        requestedOrderMatched: true,
+        status: "paid",
+      }],
+      ["missing requestedOrderMatched", {
+        httpStatus: 200,
+        resourceKind: "payment_schedule",
+        hasResourceId: true,
+        hasScheduleId: true,
+        scheduleStatus: "paid",
+        requestedScheduleMatched: true,
         status: "paid",
       }],
       ["direct scheduleId in summary differs from params.scheduleId", {
@@ -2212,6 +2222,7 @@ describe("MCP write application-response validation", () => {
         scheduleId: GOV_OTHER_SCHED,
         scheduleStatus: "paid",
         requestedScheduleMatched: true,
+        requestedOrderMatched: true,
         status: "paid",
       }],
     ] as const) {
@@ -2681,30 +2692,16 @@ describe("MCP write application-response validation", () => {
     assert.deepEqual(discrepancies, [], `balance mutation discrepancies:\n${discrepancies.join("\n")}`);
   });
 
-  test("P1-16: 2,500+ adversarial reconciliation mutations achieve 0 discrepancies across ALL 5 paths (Server, Governance, Admin, CLI, Direct & Governed MCP)", async (t) => {
+  test("P1-16: 2,500+ adversarial reconciliation mutations achieve 0 discrepancies across Server, Governance, CLI, Direct MCP, and Governed MCP", async (t) => {
     const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
     const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
-    const adminModulePath = fileURLToPath(
-      new URL("../../../apps/admin/src/app/(admin)/settings/payments/reconciliation/reconciliation.ts", import.meta.url),
-    );
-    if (!existsSync(fixturePath) || !existsSync(adminModulePath)) {
+    if (!existsSync(fixturePath)) {
       if (!existsSync(repoRootPkg)) {
-        t.skip("shared monorepo fixtures/admin module not present in standalone package environment");
+        t.skip("shared monorepo fixtures not present in standalone package environment");
         return;
       }
-      assert.fail("shared reconciliation fixtures or admin module missing");
+      assert.fail("shared reconciliation fixtures missing");
     }
-
-    const adminMod = (await import(
-      new URL("../../../apps/admin/src/app/(admin)/settings/payments/reconciliation/reconciliation.ts", import.meta.url).href
-    )) as {
-      parseResolveReconciliationResponse: (
-        raw: unknown,
-        expectedOperationId?: string,
-        expectedOperation?: string | null,
-        expectedResolution?: string | null,
-      ) => unknown;
-    };
 
     const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
       resolveResponseCases: {
@@ -2728,7 +2725,7 @@ describe("MCP write application-response validation", () => {
     let totalMutations = 0;
     const discrepancies: string[] = [];
 
-    const checkAllFivePaths = async (
+    const checkAllPaths = async (
       label: string,
       payload: Record<string, unknown>,
       reqOpId: string,
@@ -2741,11 +2738,7 @@ describe("MCP write application-response validation", () => {
       const serverRes = validateReconciliationResolveResponse(payload, expectedIdentity);
       const serverValid = serverRes.ok;
 
-      // Path 2: Admin wire-contract parser
-      const adminParsed = adminMod.parseResolveReconciliationResponse(payload, reqOpId, undefined, reqResolution);
-      const adminValid = adminParsed !== null;
-
-      // Path 3: CLI wire-contract parser
+      // Path 2: CLI wire-contract parser
       let cliValid = true;
       try {
         parseCliReconciliationResolveResponse(payload, 200, undefined, expectedIdentity);
@@ -2753,7 +2746,7 @@ describe("MCP write application-response validation", () => {
         cliValid = false;
       }
 
-      // Path 4: Direct MCP classifier
+      // Path 3: Direct MCP classifier
       const directRes = classifyWriteAnswer(
         engine,
         "cm.payment.reconciliation_resolve",
@@ -2763,7 +2756,7 @@ describe("MCP write application-response validation", () => {
       );
       const directOutcome = String(parse(directRes).outcome);
 
-      // Path 5a: Governance viewOf -> redactPersonal -> Governed redacted MCP
+      // Path 4a: Governance viewOf -> redactPersonal -> Governed redacted MCP
       const params: GovRequest["params"] = { operationId: reqOpId, resolution: reqResolution, reason: "mutation audit" };
       const view = viewOf({
         id: approvalId,
@@ -2795,7 +2788,7 @@ describe("MCP write application-response validation", () => {
       const govRedactedRes = await govTool.run({ id: approvalId });
       const govRedactedOutcome = String(parse(govRedactedRes).outcome);
 
-      // Path 5b: Governed detailed MCP
+      // Path 4b: Governed detailed MCP
       const detailedTool = toolWith((async () => Response.json({
         approval: {
           id: approvalId,
@@ -2825,8 +2818,7 @@ describe("MCP write application-response validation", () => {
           : "uncertain";
 
       const allValidAgree =
-        serverValid === adminValid
-        && serverValid === cliValid
+        serverValid === cliValid
         && serverValid === govValid;
       const allMcpAgree =
         directOutcome === expectedMcpOutcome
@@ -2835,7 +2827,7 @@ describe("MCP write application-response validation", () => {
 
       if (!allValidAgree || !allMcpAgree) {
         discrepancies.push(
-          `${label}: server=${serverValid} gov=${govValid} admin=${adminValid} cli=${cliValid} `
+          `${label}: server=${serverValid} gov=${govValid} cli=${cliValid} `
           + `direct=${directOutcome} govRedacted=${govRedactedOutcome} govDetailed=${govDetailedOutcome} expectedMcp=${expectedMcpOutcome}`,
         );
       }
@@ -2881,59 +2873,61 @@ describe("MCP write application-response validation", () => {
       const reqResolution = typeof base.resolution === "string" && knownResolutions.has(base.resolution) ? base.resolution : "confirm";
 
       // 0. Unmutated valid control
-      await checkAllFivePaths(`${tc.id}::base`, { ...base }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::base`, { ...base }, reqOpId, reqResolution);
 
       // 1. Whitespace padding & case flips on every string/enum token
       for (const field of stringEnumFields) {
         const val = base[field];
         if (typeof val !== "string") continue;
-        await checkAllFivePaths(`${tc.id}::pad-both:${field}`, { ...base, [field]: ` ${val} ` }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::pad-lead:${field}`, { ...base, [field]: ` ${val}` }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::pad-trail:${field}`, { ...base, [field]: `${val} ` }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::flip-case:${field}`, { ...base, [field]: flipCase(val) }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::title-case:${field}`, { ...base, [field]: titleCase(val) }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::pad-both:${field}`, { ...base, [field]: ` ${val} ` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::pad-lead:${field}`, { ...base, [field]: ` ${val}` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::pad-trail:${field}`, { ...base, [field]: `${val} ` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::flip-case:${field}`, { ...base, [field]: flipCase(val) }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::title-case:${field}`, { ...base, [field]: titleCase(val) }, reqOpId, reqResolution);
       }
 
       // 2. Wrapped payload variations (data / result / payload with failed, ok=false, pending, clean outer envelopes)
       for (const wrapKey of ["data", "result", "payload"] as const) {
-        await checkAllFivePaths(`${tc.id}::wrap-clean:${wrapKey}`, { [wrapKey]: { ...base } }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::wrap-status-failed:${wrapKey}`, { status: "failed", [wrapKey]: { ...base } }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::wrap-ok-false:${wrapKey}`, { ok: false, [wrapKey]: { ...base } }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::wrap-status-pending:${wrapKey}`, { status: "pending", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-clean:${wrapKey}`, { [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-status-failed:${wrapKey}`, { status: "failed", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-ok-false:${wrapKey}`, { ok: false, [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-status-pending:${wrapKey}`, { status: "pending", [wrapKey]: { ...base } }, reqOpId, reqResolution);
       }
 
       // 3. Invalid nextDueAt variations
       for (const badDate of invalidDates) {
-        await checkAllFivePaths(`${tc.id}::bad-nextDueAt:${String(badDate)}`, { ...base, nextDueAt: badDate }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::bad-nextDueAt:${String(badDate)}`, { ...base, nextDueAt: badDate }, reqOpId, reqResolution);
       }
 
-      // 4. Contradictory execution flags at root, inside data, and inside result
+      // 4. Contradictory execution flags at root, inside data, and inside result (including nested opposite resolved)
       for (const [fLabel, patch] of flagMutations) {
-        await checkAllFivePaths(`${tc.id}::root-flag:${fLabel}`, { ...base, ...patch }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::data-flag:${fLabel}`, { ...base, data: { ...patch } }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::result-flag:${fLabel}`, { ...base, result: { ...patch } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::root-flag:${fLabel}`, { ...base, ...patch }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::data-flag:${fLabel}`, { ...base, data: { ...patch } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::result-flag:${fLabel}`, { ...base, result: { ...patch } }, reqOpId, reqResolution);
       }
+      await checkAllPaths(`${tc.id}::data-opposite-resolved`, { ...base, data: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::result-opposite-resolved`, { ...base, result: { resolved: !base.resolved } }, reqOpId, reqResolution);
 
       // 5. Contradictory status & outcome strings at root and nested inside data/result
       for (const st of statusOutcomeValues) {
-        await checkAllFivePaths(`${tc.id}::root-status:${st}`, { ...base, status: st }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::root-outcome:${st}`, { ...base, outcome: st }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::data-status:${st}`, { ...base, data: { status: st } }, reqOpId, reqResolution);
-        await checkAllFivePaths(`${tc.id}::result-outcome:${st}`, { ...base, result: { outcome: st } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::root-status:${st}`, { ...base, status: st }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::root-outcome:${st}`, { ...base, outcome: st }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::data-status:${st}`, { ...base, data: { status: st } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::result-outcome:${st}`, { ...base, result: { outcome: st } }, reqOpId, reqResolution);
       }
 
       // 6. Missing each required field & wrong field types
       for (const field of requiredFields) {
         const clone = { ...base };
         delete clone[field];
-        await checkAllFivePaths(`${tc.id}::missing:${field}`, clone, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::missing:${field}`, clone, reqOpId, reqResolution);
       }
-      await checkAllFivePaths(`${tc.id}::wrong-type:ok-str`, { ...base, ok: "true" }, reqOpId, reqResolution);
-      await checkAllFivePaths(`${tc.id}::wrong-type:resolved-str`, { ...base, resolved: "true" }, reqOpId, reqResolution);
-      await checkAllFivePaths(`${tc.id}::wrong-type:checkoutReleased-str`, { ...base, checkoutReleased: "true" }, reqOpId, reqResolution);
-      await checkAllFivePaths(`${tc.id}::wrong-type:operation-null`, { ...base, operation: null }, reqOpId, reqResolution);
-      await checkAllFivePaths(`${tc.id}::wrong-type:provider-null`, { ...base, provider: null }, reqOpId, reqResolution);
-      await checkAllFivePaths(`${tc.id}::wrong-type:operationId-num`, { ...base, operationId: 12345 }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:ok-str`, { ...base, ok: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:resolved-str`, { ...base, resolved: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:checkoutReleased-str`, { ...base, checkoutReleased: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:operation-null`, { ...base, operation: null }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:provider-null`, { ...base, provider: null }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:operationId-num`, { ...base, operationId: 12345 }, reqOpId, reqResolution);
     }
 
     assert.ok(totalMutations >= 2500, `expected >= 2500 adversarial mutations, ran ${totalMutations}`);

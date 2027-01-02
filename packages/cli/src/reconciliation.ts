@@ -579,6 +579,8 @@ function inspectReconciliationEnvelope(body: Record<string, unknown>): "none" | 
       || obj.approvalRequired === true
       || (typeof obj.approvalId === "string" && obj.approvalId.trim().length > 0)
       || ((rootResolved || obj.resolved === true) && obj.pending === true)
+      || (rootResolved && obj.resolved === false)
+      || (rootUnresolved && obj.resolved === true)
     ) {
       sawContradiction = true;
     }

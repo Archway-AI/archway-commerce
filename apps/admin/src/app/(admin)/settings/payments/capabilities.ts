@@ -368,12 +368,16 @@ export function paymentCapabilityNotices({
   }
 
   const braintreeCardMethod = payments.methods.find((m) => m.id === "braintree");
+  const hasEnabledBraintreeWallet = payments.methods.some(
+    (m) => (m.id === "paypal" || m.id === "venmo") && m.enabled,
+  );
   if (
     primary === "braintree" &&
     payments.provider.connected &&
     payments.provider.usable &&
     braintreeCardMethod &&
-    !braintreeCardMethod.enabled
+    !braintreeCardMethod.enabled &&
+    hasEnabledBraintreeWallet
   ) {
     notices.push({
       id: "braintree-cards-blocked",

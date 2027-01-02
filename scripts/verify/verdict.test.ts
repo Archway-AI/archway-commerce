@@ -537,4 +537,28 @@ test("VERDICT.json and REPORT.md surface optional and strict conformance compari
   assert.deepEqual(strictPassVerdict.comparisons?.[0], {
     step: "storefront conformance, shop A", kind: "storefront", mode: "strict", executed: 96, passed: 96, skipped: 0, failed: 0, expected: 96,
   });
+
+  // Strict step passing with missing or malformed conformance report fails closed as incomplete (exit 1)
+  for (const [label, reader] of [
+    ["missing report", () => undefined],
+    ["malformed report", () => ({ unexpected: true })],
+  ] as const) {
+    const strictMissingSteps = attachComparisons(
+      [step("pass", {
+        suite: "contract",
+        name: "public reference conformance (no database)",
+        command: "node conformance/reference/run.ts --report /tmp/reference-conformance.json",
+      })],
+      reader,
+    );
+    const strictMissingVerdict = buildVerdict({
+      suite: "contract", runid: "con12350", startedAt: "s", finishedAt: "f", git: { sha: "dc0e2228", dirty: false },
+      node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false }, steps: strictMissingSteps,
+    });
+    assert.equal(strictMissingVerdict.overall, "incomplete", label);
+    assert.equal(strictMissingVerdict.exitCode, 1, label);
+    assert.equal(strictMissingVerdict.comparisons?.[0]?.mode, "strict", label);
+    assert.equal(strictMissingVerdict.comparisons?.[0]?.executed, 0, label);
+    assert.equal(strictMissingVerdict.comparisons?.[0]?.note, "missing or malformed conformance report", label);
+  }
 });

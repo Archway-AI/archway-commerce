@@ -403,10 +403,29 @@ export function buildPaymentsView(input: {
     : checkout.braintreeCardsBlocked
       ? `${braintreeWalletsEnabled ? "Cards are blocked at checkout because" : "Cards would be blocked at checkout because"} 3D Secure 2 policy is ${braintreePolicy} without proven 3DS linkage${braintreeWalletsEnabled ? " (eligible wallets remain available)" : ""}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for required 3DS or SCA cards.`
       : `3D Secure 2 policy is ${braintreePolicy}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for European/UK SCA cards.`;
+  const fallbackMethods =
+    primary === "braintree" && usable && !checkout.braintreeRouteUsable
+      ? checkout.followableFallbackProviders.map((fb) =>
+          fb === "stripe"
+            ? {
+                id: "stripe_fallback",
+                name: "Cards and wallets through Stripe (routing fallback)",
+                enabled: true,
+                detail:
+                  "Active routing rules fall back to Stripe because Braintree cannot process this store country without proven 3DS linkage.",
+              }
+            : {
+                id: `${fb}_fallback`,
+                name: `${PAYMENT_NAMES[fb]} (routing fallback)`,
+                enabled: true,
+                detail: `Active routing rules fall back to ${PAYMENT_NAMES[fb]} because Braintree cannot process this store country without proven 3DS linkage.`,
+              },
+        )
+      : [];
   const methods = primary === "paypal"
     ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: usable, detail: "PayPal shows eligible options for each buyer and order." }]
     : primary === "braintree"
-    ? [{ id: "braintree", name: "Cards through Braintree", enabled: braintreeCardsEnabled, detail: braintreeCardDetail }, ...walletMethods(braintreeWalletsEnabled, braintreeWalletsEnabled && isUsUsd)]
+    ? [{ id: "braintree", name: "Cards through Braintree", enabled: braintreeCardsEnabled, detail: braintreeCardDetail }, ...walletMethods(braintreeWalletsEnabled, braintreeWalletsEnabled && isUsUsd), ...fallbackMethods]
     : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: usable, detail: "Cards requiring 3D Secure are unavailable." }]
     : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {

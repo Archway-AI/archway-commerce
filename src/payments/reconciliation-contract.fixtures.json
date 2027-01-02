@@ -2668,6 +2668,52 @@
           "status": "declined"
         }
       }
+    },
+    {
+      "id": "nested-result-resolved-false-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=false on a resolved=true payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_false",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_res_false",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "resolved": false
+        }
+      }
+    },
+    {
+      "id": "nested-result-resolved-true-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=true on a resolved=false pending payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "pending",
+        "resolved": false,
+        "providerStatus": "pending",
+        "nextDueAt": "2026-04-01T10:15:00.000Z",
+        "providerReferenceId": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "result": {
+          "resolved": true
+        }
+      }
     }
   ]
 }

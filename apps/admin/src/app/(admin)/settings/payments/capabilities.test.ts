@@ -553,6 +553,30 @@ describe("payment configuration compatibility validator and pre-save guards", ()
         elements(tree).some((el) => el.props["data-testid"] === "compatibility-issue-braintree_3ds_restriction"),
       ).toBe(false);
       expect(elements(tree).some((el) => el.props["data-testid"] === "routing-compatibility-ack")).toBe(true);
+
+      // AU Braintree-primary store usable only via Stripe fallback must not show the Braintree wallets-available notice.
+      const auFallbackNotices = paymentCapabilityNotices({
+        payments: basePayments({
+          shopCountry: "AU",
+          provider: {
+            id: "braintree",
+            name: "Braintree",
+            connected: true,
+            mode: "test",
+            livePaymentsAllowed: false,
+            usable: true,
+            problems: ["Braintree cannot process checkouts for store country AU while 3DS linkage is unproven; active routing rules fall back to another provider."],
+          },
+          methods: [
+            { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards unavailable." },
+            { id: "paypal", name: "PayPal", enabled: false, detail: "Through Braintree." },
+            { id: "venmo", name: "Venmo", enabled: false, detail: "Through Braintree." },
+            { id: "stripe_fallback", name: "Cards and wallets through Stripe (routing fallback)", enabled: true, detail: "Fallback active." },
+          ],
+        }),
+        taxMode: "none",
+      });
+      expect(auFallbackNotices.some((n) => n.id === "braintree-cards-blocked")).toBe(false);
     } finally {
       hooks.active = false;
       hooks.reset();

@@ -1505,11 +1505,7 @@ function populateCollectBalanceSummary(
     summary.requestedScheduleMatched = false;
   }
 
-  if (!orderIdentity.ok) {
-    summary.requestedOrderMatched = false;
-  } else if (requestedOrderIdOrNumber !== null) {
-    summary.requestedOrderMatched = true;
-  }
+  summary.requestedOrderMatched = verdict === "applied" && orderIdentity.ok;
 
   if (verdict === "refused") {
     const cleanSingleFailure =

@@ -265,7 +265,23 @@ export function attachComparisons(
     const manifest = target.manifestFile ? readJson(target.manifestFile) : undefined;
     const report = readJson(target.reportFile);
     const comparison = parseConformanceComparison(target.kind, target.defaultMode, step.command, { manifest, report });
-    return comparison ? { ...step, comparison } : step;
+    if (comparison) return { ...step, comparison };
+    const strict = target.defaultMode === "strict" || step.command.includes("--require-oracle");
+    if (strict && step.required && step.status === "pass") {
+      return {
+        ...step,
+        comparison: {
+          kind: target.kind,
+          mode: "strict",
+          executed: 0,
+          passed: 0,
+          skipped: 0,
+          failed: 0,
+          note: "missing or malformed conformance report",
+        },
+      };
+    }
+    return step;
   });
 }
 

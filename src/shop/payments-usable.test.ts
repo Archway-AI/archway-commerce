@@ -963,6 +963,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     assert.equal(methodEnabled(auWithStripeFallback, "braintree"), false);
     assert.equal(methodEnabled(auWithStripeFallback, "paypal"), false);
     assert.equal(methodEnabled(auWithStripeFallback, "venmo"), false);
+    assert.equal(methodEnabled(auWithStripeFallback, "stripe_fallback"), true);
     assert.ok(auWithStripeFallback.provider.problems.some((p) => /fall back/i.test(p) && /AU/.test(p)));
     assertNoLeaks(auWithStripeFallback, [stripeSk, stripePk, btBase["braintree.privateKey"], BT_MID, STRIPE_MID]);
 

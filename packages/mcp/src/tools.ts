@@ -1002,6 +1002,8 @@ function inspectReconciliationEnvelope(rec: Record<string, unknown>): "none" | "
       || obj.approvalRequired === true
       || (typeof obj.approvalId === "string" && obj.approvalId.trim().length > 0)
       || ((rootResolved || obj.resolved === true) && obj.pending === true)
+      || (rootResolved && obj.resolved === false)
+      || (rootUnresolved && obj.resolved === true)
     ) {
       sawContradiction = true;
     }
@@ -2689,7 +2691,7 @@ function classifyOutcomeSummary(
     const hasScheduleId = summary.hasScheduleId === true
       || (resourceKind === "payment_schedule" && hasResourceId);
     const requestedScheduleMatched = summary.requestedScheduleMatched === true;
-    const requestedOrderMatched = summary.requestedOrderMatched !== false;
+    const requestedOrderMatched = summary.requestedOrderMatched === true;
     const summaryScheduleId = nonEmptyString(summary.scheduleId);
     const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
     const directScheduleIdMatches = !requestedScheduleId || !summaryScheduleId || summaryScheduleId === requestedScheduleId;

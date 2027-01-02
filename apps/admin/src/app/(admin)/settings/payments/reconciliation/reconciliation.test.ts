@@ -1530,6 +1530,121 @@ describe("payment reconciliation helpers", () => {
       }
     }
   });
+
+  it("matches Server contract on 2,500+ adversarial reconciliation mutations with 0 discrepancies (P1-16)", async () => {
+    const fixturePath = fileURLToPath(
+      new URL("../../../../../../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url),
+    );
+    const serverContractUrl = new URL(
+      "../../../../../../../../src/payments/reconciliation-contract.ts",
+      import.meta.url,
+    ).href;
+    const { validateReconciliationResolveResponse } = (await import(/* @vite-ignore */ serverContractUrl)) as {
+      validateReconciliationResolveResponse: (
+        raw: unknown,
+        expected?: { operationId?: string | null; resolution?: string | null },
+      ) => { ok: boolean };
+    };
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: { id: string; expectValid: boolean; payload: Record<string, unknown> }[];
+    };
+    const validBases = fixtures.resolveResponseCases.filter((tc) => tc.expectValid);
+    expect(validBases.length).toBeGreaterThanOrEqual(28);
+
+    const flipCase = (s: string): string => (s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase());
+    const titleCase = (s: string): string => (s.length > 0 ? s[0]!.toUpperCase() + s.slice(1).toLowerCase() : s);
+    const knownResolutions = new Set(["confirm", "refund_or_void", "bind_candidate", "mark_failed"]);
+    const stringEnumFields = ["operation", "provider", "resolution", "state", "resolutionStatus", "providerStatus", "nextDueAt", "operationId"] as const;
+    const requiredFields = ["ok", "operationId", "resolution", "state", "resolutionStatus", "resolved", "providerStatus", "nextDueAt"] as const;
+    const invalidDates: unknown[] = ["not-a-date", "2027-99-99", "2027-02-30T00:00:00Z", " 2027-01-02T00:00:00Z ", "2027-01-02", 12345, ""];
+    const flagMutations: [string, Record<string, unknown>][] = [
+      ["unknown=true", { unknown: true }],
+      ["uncertain=true", { uncertain: true }],
+      ["failed=true", { failed: true }],
+      ["refused=true", { refused: true }],
+      ["declined=true", { declined: true }],
+      ["rejected=true", { rejected: true }],
+      ["error=true", { error: true }],
+      ["pending=true", { pending: true }],
+      ["approvalId", { approvalId: "appr_1" }],
+      ["approvalRequired=true", { approvalRequired: true }],
+      ["requiresApproval=true", { requiresApproval: true }],
+      ["ok=false", { ok: false }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["error=str", { error: "downstream failure" }],
+      ["errors=arr", { errors: [{ message: "err" }] }],
+      ["userErrors=arr", { userErrors: [{ message: "uerr" }] }],
+      ["errorMessage=str", { errorMessage: "emsg" }],
+      ["failureReason=str", { failureReason: "declined" }],
+    ];
+    const statusOutcomeValues = ["failed", "declined", "pending", "unknown", "error", "processing", "requires_action", "needs_approval"] as const;
+
+    let totalMutations = 0;
+    const discrepancies: string[] = [];
+    const check = (label: string, payload: Record<string, unknown>, reqOpId: string, reqResolution: string) => {
+      totalMutations++;
+      const serverValid = validateReconciliationResolveResponse(payload, { operationId: reqOpId, resolution: reqResolution }).ok;
+      const adminValid = parseResolveReconciliationResponse(payload, reqOpId, undefined, reqResolution) !== null;
+      if (serverValid !== adminValid) {
+        discrepancies.push(`${label}: server=${serverValid} admin=${adminValid}`);
+      }
+    };
+
+    for (const tc of validBases) {
+      const base = tc.payload;
+      const reqOpId = String(base.operationId);
+      const reqResolution = typeof base.resolution === "string" && knownResolutions.has(base.resolution) ? base.resolution : "confirm";
+
+      check(`${tc.id}::base`, { ...base }, reqOpId, reqResolution);
+      for (const field of stringEnumFields) {
+        const val = base[field];
+        if (typeof val !== "string") continue;
+        check(`${tc.id}::pad-both:${field}`, { ...base, [field]: ` ${val} ` }, reqOpId, reqResolution);
+        check(`${tc.id}::pad-lead:${field}`, { ...base, [field]: ` ${val}` }, reqOpId, reqResolution);
+        check(`${tc.id}::pad-trail:${field}`, { ...base, [field]: `${val} ` }, reqOpId, reqResolution);
+        check(`${tc.id}::flip-case:${field}`, { ...base, [field]: flipCase(val) }, reqOpId, reqResolution);
+        check(`${tc.id}::title-case:${field}`, { ...base, [field]: titleCase(val) }, reqOpId, reqResolution);
+      }
+      for (const wrapKey of ["data", "result", "payload"] as const) {
+        check(`${tc.id}::wrap-clean:${wrapKey}`, { [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-status-failed:${wrapKey}`, { status: "failed", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-ok-false:${wrapKey}`, { ok: false, [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-status-pending:${wrapKey}`, { status: "pending", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+      }
+      for (const badDate of invalidDates) {
+        check(`${tc.id}::bad-nextDueAt:${String(badDate)}`, { ...base, nextDueAt: badDate }, reqOpId, reqResolution);
+      }
+      for (const [fLabel, patch] of flagMutations) {
+        check(`${tc.id}::root-flag:${fLabel}`, { ...base, ...patch }, reqOpId, reqResolution);
+        check(`${tc.id}::data-flag:${fLabel}`, { ...base, data: { ...patch } }, reqOpId, reqResolution);
+        check(`${tc.id}::result-flag:${fLabel}`, { ...base, result: { ...patch } }, reqOpId, reqResolution);
+      }
+      check(`${tc.id}::data-opposite-resolved`, { ...base, data: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      check(`${tc.id}::result-opposite-resolved`, { ...base, result: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      for (const st of statusOutcomeValues) {
+        check(`${tc.id}::root-status:${st}`, { ...base, status: st }, reqOpId, reqResolution);
+        check(`${tc.id}::root-outcome:${st}`, { ...base, outcome: st }, reqOpId, reqResolution);
+        check(`${tc.id}::data-status:${st}`, { ...base, data: { status: st } }, reqOpId, reqResolution);
+        check(`${tc.id}::result-outcome:${st}`, { ...base, result: { outcome: st } }, reqOpId, reqResolution);
+      }
+      for (const field of requiredFields) {
+        const clone = { ...base };
+        delete clone[field];
+        check(`${tc.id}::missing:${field}`, clone, reqOpId, reqResolution);
+      }
+      check(`${tc.id}::wrong-type:ok-str`, { ...base, ok: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:resolved-str`, { ...base, resolved: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:checkoutReleased-str`, { ...base, checkoutReleased: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:operation-null`, { ...base, operation: null }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:provider-null`, { ...base, provider: null }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:operationId-num`, { ...base, operationId: 12345 }, reqOpId, reqResolution);
+    }
+
+    expect(totalMutations).toBeGreaterThanOrEqual(2500);
+    expect(discrepancies).toEqual([]);
+  });
 });
 
 describe("ReconciliationQueue component", () => {

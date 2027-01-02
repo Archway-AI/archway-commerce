@@ -281,6 +281,7 @@ export type CheckoutReadinessResult = {
   braintreeCardsBlocked: boolean;
   braintreeRouteUsable: boolean;
   braintree3dsLinkageProven: boolean;
+  followableFallbackProviders: readonly PaymentProviderId[];
 };
 
 /**
@@ -377,6 +378,7 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
   );
   const followableRule = ruleTargets.length > 0;
   const followableBraintreeTargets = ruleTargets.filter((r) => r.provider === "braintree");
+  const followableFallbackProviders = [...new Set(ruleTargets.map((r) => r.provider).filter((p) => p !== provider))];
 
   const taxBlocked = taxActive && provider !== "stripe" && !followableRule;
   const braintreeGeoBlocked = provider === "braintree" && !defaultBraintreeGeoEligible && !followableRule;
@@ -450,5 +452,6 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
     braintreeCardsBlocked,
     braintreeRouteUsable,
     braintree3dsLinkageProven,
+    followableFallbackProviders,
   };
 }
