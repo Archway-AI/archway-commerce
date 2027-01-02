@@ -11,7 +11,10 @@ import type { SQL } from "drizzle-orm";
 import type { Queryable } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { decimal, gid } from "../format.ts";
-import { LISTED_VARIANT, filterGroups, priceBound, priceRange, searchConditions, visible, visibleListingChild, p } from "./port.ts";
+import { exponentsOf, marketUnitPrice } from "../markets/convert.ts";
+import type { Presentment } from "../markets/store.ts";
+import { maxMinor } from "../money/money.ts";
+import { LISTED_VARIANT, filterGroups, marketPriceCondition, priceBound, priceRange, searchConditions, visible, visibleListingChild, p } from "./port.ts";
 import type { ProductListQuery } from "./port.ts";
 
 export type FilterSetting = { key: string; label: string | null; position: number };
@@ -94,10 +97,20 @@ const FEW_OPTION_CHOICES = 600;
 
 type Row = Record<string, unknown>;
 
-export async function computeFilters(db: Queryable, orgId: string, currency: string, q: ProductListQuery, settings: FilterSetting[], nothingFound = false): Promise<FilterNode[]> {
+export async function computeFilters(db: Queryable, orgId: string, currency: string, q: ProductListQuery, settings: FilterSetting[], nothingFound = false, presentment: Presentment | null = null): Promise<FilterNode[]> {
   // A search or collection that holds no product, with no filter applied, has no filters at all (Shopify: []).
   if (!settings.length || (nothingFound && !q.filters?.length)) return [];
-  const groups = filterGroups(orgId, q.filters, currency);
+  const activeCurrency = presentment?.currency ?? currency;
+  const groups = filterGroups(orgId, q.filters, activeCurrency, presentment);
+  const ceilingMinor = (r: Row | undefined): bigint | null => {
+    if (!r) return null;
+    if (!presentment) return r.max == null ? null : BigInt(String(r.max));
+    const fixed = r.max_fixed == null ? null : BigInt(String(r.max_fixed));
+    const fxShop = r.max_fx == null ? null : BigInt(String(r.max_fx));
+    const fx = fxShop == null ? null : marketUnitPrice(fxShop, presentment.rate, presentment.adjustmentBp, presentment.rounding, exponentsOf(presentment.shopCurrency, presentment.currency));
+    if (fixed != null && fx != null) return maxMinor(fixed, fx);
+    return fixed ?? fx;
+  };
   // The products every count starts from: the collection or search, and every active filter except the facet's own group.
   const from = q.collection
     ? sql`base.cm__products p join base.cm__collection_products cp on cp.org_id = p.org_id and cp.product_id = p.id and cp.collection_id = ${q.collection.id}`
@@ -134,10 +147,18 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
   // probed per product: as three correlated `exists` (in stock, out of stock, the price) on a 25,000-product shop, each calling
   // base.cm__variant_sellable per variant, this was most of a search's time. A bundle still asks the function (the minimum over its components).
   const availabilityCounts = (base: SQL, apply: { price: boolean; available: boolean }) => {
-    const range = apply.price ? priceRange(q.filters, currency) : null;
-    const inRange = range ? sql`${range.min == null ? sql`true` : sql`l.price_minor >= ${range.min}`} and ${range.max == null ? sql`true` : sql`l.price_minor <= ${range.max}`}` : sql`true`;
+    const range = apply.price ? priceRange(q.filters, activeCurrency) : null;
+    const inRange = range ? marketPriceCondition(sql`mp.price_minor`, sql`l.price_minor`, range, presentment) : sql`true`;
     const wanted = apply.available ? (q.filters ?? []).flatMap((f) => (f.available == null ? [] : [f.available ? sql`x.yes` : sql`x.no`])) : [];
+    const wantedCond = wanted.length ? sql`(${sql.join(wanted, sql` or `)})` : sql`true`;
     const variantCols = sql`v.id, v.price_minor, v.inventory_policy = 'continue' or not v.inventory_tracked as always`;
+    const mpJoin = presentment ? sql`left join base.cm__market_prices mp on mp.org_id = ${orgId} and mp.market_id = ${presentment.marketId} and mp.variant_id = l.id` : sql``;
+    const maxCols = presentment
+      ? sql`max(mp.price_minor) as max_fixed, max(l.price_minor) filter (where mp.variant_id is null) as max_fx`
+      : sql`max(l.price_minor) as max`;
+    const outerMax = presentment
+      ? sql`max(x.max_fixed) filter (where ${wantedCond}) as max_fixed, max(x.max_fx) filter (where ${wantedCond}) as max_fx`
+      : sql`max(x.max) filter (where ${wantedCond}) as max`;
     return rows(sql`with matched as materialized (
         select p.id from ${from} where ${base}
       ), listed as materialized (
@@ -163,12 +184,12 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
         select c.id, case when b.id is not null then base.cm__variant_sellable(${orgId}, c.id) else coalesce(s.n, 0) end > 0 as available
         from counted c left join stock s on s.id = c.id left join bundled b on b.id = c.id
       ), products as (
-        select l.product_id, bool_or(l.always or sl.available) as yes, bool_or(not (l.always or sl.available)) as no, max(l.price_minor) as max,
+        select l.product_id, bool_or(l.always or sl.available) as yes, bool_or(not (l.always or sl.available)) as no, ${maxCols},
           bool_or(${inRange}) as in_range
-        from listed l left join sellable sl on sl.id = l.id group by l.product_id
+        from listed l left join sellable sl on sl.id = l.id ${mpJoin} group by l.product_id
       )
       select count(*) filter (where x.in_range and x.yes)::int as yes, count(*) filter (where x.in_range and x.no)::int as no,
-        max(x.max) filter (where ${wanted.length ? sql`(${sql.join(wanted, sql` or `)})` : sql`true`}) as max
+        ${outerMax}
       from matched m left join products x on x.product_id = m.id`).then(([r]) => r);
   };
   // When both availability and price are enabled (the default for every shop), one scan over the shared base computes both.
@@ -198,11 +219,24 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
       case "price": {
         const r = hasAvailability
           ? await loadAvailabilityAndPrice()
-          : (await rows(sql`select max((select max(v.price_minor) from base.cm__variants v where v.org_id = p.org_id and ${LISTED_VARIANT})) as max from ${from} where ${W}`))[0];
-        if (r?.max == null) return null;
+          : presentment
+            ? (await rows(sql`with matched as materialized (select p.id from ${from} where ${W}),
+                listed as (
+                  select v.id, v.price_minor from base.cm__variants v where v.org_id = ${orgId} and v.product_id in (select id from matched)
+                  union all select v.id, v.price_minor from base.cm__products c
+                    join base.cm__variants v on v.org_id = ${orgId} and v.product_id = c.id
+                    where c.org_id = ${orgId} and c.combined_listing_parent_id is not null and c.combined_listing_parent_id in (select id from matched)
+                      and ${visibleListingChild}
+                )
+                select max(mp.price_minor) as max_fixed, max(l.price_minor) filter (where mp.variant_id is null) as max_fx
+                from listed l
+                left join base.cm__market_prices mp on mp.org_id = ${orgId} and mp.market_id = ${presentment.marketId} and mp.variant_id = l.id`))[0]
+            : (await rows(sql`select max((select max(v.price_minor) from base.cm__variants v where v.org_id = p.org_id and ${LISTED_VARIANT})) as max from ${from} where ${W}`))[0];
+        const max = ceilingMinor(r);
+        if (max == null) return null;
         return { id: "filter.v.price", label, type: "PRICE_RANGE", presentation: null, values: [
           // Shopify prints the ceiling as a float: 669.0.
-          { id: "filter.v.price", label, count: 0, input: priceInput(q.filters, currency, decimal(String(r.max), currency)) },
+          { id: "filter.v.price", label, count: 0, input: priceInput(q.filters, activeCurrency, decimal(String(max), activeCurrency)) },
         ] };
       }
       case "product_type":

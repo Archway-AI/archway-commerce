@@ -246,7 +246,12 @@ describe("multi-provider settings", () => {
   });
 
   test("settingsFromEnv reads each provider variable into its one field", () => {
-    const s = settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "braintree", BRAINTREE_PRIVATE_KEY: "pk-from-env", ADYEN_LIVE_PREFIX: "prefix" });
+    const s = settingsFromEnv({
+      ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1",
+      PAYMENTS_PRIMARY_PROVIDER: "braintree",
+      BRAINTREE_PRIVATE_KEY: "pk-from-env",
+      ADYEN_LIVE_PREFIX: "prefix",
+    });
     assert.equal(s.payments.primary, "braintree");
     assert.equal(s.braintree.privateKey, "pk-from-env");
     assert.equal(s.adyen.livePrefix, "prefix");
@@ -334,7 +339,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     await registerMerchantAccount(t.db, s.orgId, { providerAccountId: btSandboxAcct.id, externalRef: BT.merchantAccountId, isDefault: true });
     const sandbox = await readPayments(t.db, s.orgId, {});
     assert.deepEqual(sandbox.provider, { id: "braintree", name: "Braintree", connected: true, mode: "test", livePaymentsAllowed: false, usable: true, problems: [] });
-    assert.deepEqual(sandbox.methods.map((m) => [m.id, m.enabled]), [["braintree", true], ["paypal", true], ["venmo", true], ["gift_cards", true], ["manual", true]]);
+    assert.deepEqual(sandbox.methods.map((m) => [m.id, m.enabled]), [["braintree", true], ["paypal", true], ["venmo", true], ["gift_cards", false], ["manual", true]]);
     await s.patch({ braintree: { environment: "production" } });
     const btLiveAcct = await registerPaymentAccount(t.db, s.orgId, { paymentProvider: "braintree", merchantRef: BT.merchantId, live: true });
     await t.db.update(paymentAccounts).set({ accepting: true }).where(eq(paymentAccounts.id, btLiveAcct.id));
@@ -355,7 +360,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     await s.patch({ payments: { primary: "adyen" }, adyen: { merchantAccount: AD.merchantAccount, clientKey: "test_CLIENTKEYZQ6abc", environment: "live" } });
     await s.secret("adyen.apiKey", AD_API);
     await s.secret("adyen.hmacKey", AD_HMAC);
-    const mixed = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" });
+    const mixed = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1", ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     assert.equal(mixed.provider.usable, false);
     assert.deepEqual(mixed.provider.problems, ["The client key is for the other environment.", "A live account needs its live endpoint prefix."]);
     await s.patch({ adyen: { clientKey: AD.clientKey, livePrefix: AD.livePrefix } });
@@ -364,7 +369,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     await registerMerchantAccount(t.db, s.orgId, { providerAccountId: adyenAcct.id, externalRef: AD.merchantAccount, isDefault: true });
     await t.db.update(shops).set({ defaultPaymentProvider: "adyen", defaultPaymentAccountId: adyenAcct.id }).where(eq(shops.orgId, s.orgId));
     invalidateShopSettings(t.db, s.orgId);
-    const live = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" });
+    const live = await readPayments(t.db, s.orgId, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1", ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     assert.deepEqual(live.provider, { id: "adyen", name: "Adyen", connected: true, mode: "live", livePaymentsAllowed: true, usable: true, problems: [] });
     assert.deepEqual(live.methods.map((m) => m.id), ["adyen", "gift_cards", "manual"]);
     noLeak(JSON.stringify(live));
@@ -440,7 +445,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     await s.secret("braintree.privateKey", BT_PRIVATE);
     await s.secret("adyen.apiKey", AD_API);
     await s.secret("adyen.hmacKey", AD_HMAC);
-    const page = await readSettingsPage(t.db, s.orgId, "payment-provider", {});
+    const page = await readSettingsPage(t.db, s.orgId, "payment-provider", { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     const status = page.status as { routing: unknown; providers: Record<string, { configured: boolean; mode: string | null }> };
     assert.deepEqual(status.routing, { primary: "adyen", wallet: "braintree" });
     assert.deepEqual([status.providers.braintree!.configured, status.providers.braintree!.mode], [true, "test"]);

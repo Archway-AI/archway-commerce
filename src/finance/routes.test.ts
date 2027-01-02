@@ -5,6 +5,7 @@ import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { adminDepsFromEnv, adminRoutes } from "../admin/routes.ts";
+import { restrictedTestDatabase, trackClientOverlaps } from "../db/rls-test-support.ts";
 import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import { disputes, financeState, fraudAccounts, fraudEvaluations, fraudOperations, fulfillments, orders, payouts, shops } from "../db/schema.ts";
@@ -423,5 +424,50 @@ describe("finance admin routes", () => {
     ]);
     await db.insert(fraudOperations).values({ ...claim, operationKey: "claim:dp_b", remoteId: "claim-b" });
     assert.deepEqual((await list()).map((d: Json) => d.fraudGuarantee.claimId), ["claim-a", "claim-b"]);
+  });
+
+  test("disputes filter by orderId and orderRef in SQL and finance GET routes share read-only transactions under RLS with zero client overlap", async (ctx) => {
+    const otherRoot = `/admin/v1/orgs/${other.orgId}`;
+    const secondOrder = await placeOrder(other, "pi_other_filter_2");
+    await t.db.insert(disputes).values({
+      orgId: other.orgId, id: randomUUIDv7(), orderId: secondOrder.id, stripeDisputeId: "dp_other_order2",
+      kind: "chargeback", status: "needs_response", amountMinor: 900n, currency: "CAD", reason: "general", openedAt: at(0.5),
+    });
+
+    const byUuid = await call(keys.otherOwner.key, `/finance/disputes?orderId=${secondOrder.id}`, otherRoot);
+    assert.equal(byUuid.status, 200);
+    assert.deepEqual(byUuid.json.disputes.map((d: Json) => d.stripeDisputeId), ["dp_other_order2"]);
+
+    const byNumber = await call(keys.otherOwner.key, `/finance/disputes?orderRef=${secondOrder.number}`, otherRoot);
+    assert.equal(byNumber.status, 200);
+    assert.deepEqual(byNumber.json.disputes.map((d: Json) => d.stripeDisputeId), ["dp_other_order2"]);
+
+    const byRefUuid = await call(keys.otherOwner.key, `/finance/disputes?orderRef=${secondOrder.id}`, otherRoot);
+    assert.equal(byRefUuid.status, 200);
+    assert.deepEqual(byRefUuid.json.disputes.map((d: Json) => d.stripeDisputeId), ["dp_other_order2"]);
+
+    const byStatusAndRef = await call(keys.otherOwner.key, `/finance/disputes?orderRef=${secondOrder.number}&status=WON`, otherRoot);
+    assert.equal(byStatusAndRef.status, 200);
+    assert.deepEqual(byStatusAndRef.json.disputes, []);
+
+    assert.deepEqual((await call(keys.otherOwner.key, "/finance/disputes?orderRef=999999", otherRoot)).json.disputes, []);
+    assert.deepEqual((await call(keys.otherOwner.key, "/finance/disputes?orderRef=not-an-order", otherRoot)).json.disputes, []);
+    assert.deepEqual((await call(keys.otherOwner.key, `/finance/disputes?orderId=${order.id}&orderRef=${secondOrder.number}`, otherRoot)).json.disputes, []);
+
+    const badOrderId = await call(keys.otherOwner.key, "/finance/disputes?orderId=not-a-uuid", otherRoot);
+    assert.equal(badOrderId.status, 400);
+    assert.deepEqual(badOrderId.json.userErrors[0].field, ["orderId"]);
+
+    const { admin, app: restricted } = await restrictedTestDatabase(ctx, "fin_ro_tx");
+    const rShop = await seedShop(admin.db, { stockA: 1 });
+    const rOwner = await createKey(admin.db, { orgId: rShop.orgId, kind: "person", role: "owner", display: "Fin RO" });
+    const rApp = adminRoutes(restricted.db, { finance: new FakeFinance() });
+    const { overlaps } = await trackClientOverlaps(async () => {
+      for (const path of ["/finance/summary", "/finance/payouts", "/finance/transactions", "/finance/disputes"]) {
+        const res = await rApp.request(`/admin/v1/orgs/${rShop.orgId}${path}`, { headers: { authorization: `Bearer ${rOwner.key}` } });
+        assert.equal(res.status, 200, path);
+      }
+    });
+    assert.equal(overlaps, 0);
   });
 });

@@ -131,8 +131,8 @@ for (const width of [1440, 1280, 640]) {
       const from = "2025-03-03";
       const to = "2025-03-10";
       await page.goto("/analytics");
-      await page.getByLabel("Date range").selectOption("custom");
       await page.getByLabel("From", { exact: true }).fill(from);
+      await expect(page.getByLabel("Date range")).toHaveValue("custom");
       await page.getByLabel("To", { exact: true }).fill(to);
       await page.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/preset=custom/);

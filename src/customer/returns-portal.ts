@@ -14,7 +14,7 @@ import { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
 import { esc, formatMoney, page } from "../checkout/pages.ts";
 import type { Db } from "../db/client.ts";
-import { withTx } from "../db/client.ts";
+import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import {
   customers, fulfillments, orderLines, orders, products, returnLines, returns, shops, variants,
 } from "../db/schema.ts";
@@ -23,7 +23,9 @@ import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { activeReturnLabels, RETURN_LABEL_STATUSES } from "../fulfillment/labels.ts";
 import type { LabelRow } from "../fulfillment/labels.ts";
 import { readBoundedBytes, readBoundedText } from "../http/body.ts";
+import { throttled } from "../http/client-limit.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import type { LimiterFactory } from "../orders/rate-limit.ts";
 import {
   computeRestockingFee, effectiveReturnShippingFeeMinor, evaluateOrderReturnEligibility, loadReturnPolicy, presentReturnPolicy,
 } from "../returns/policy.ts";
@@ -105,84 +107,86 @@ function prepaidLabelHtml(label: PrepaidLabel | null): string {
 }
 
 export async function loadPortalContext(db: Db, orgId: string, order: PortalOrderRow, now: Date) {
-  const [policy, lines, shipped, taken, existingReturns, shopRow] = await Promise.all([
-    loadReturnPolicy(db, orgId),
-    db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
-    db.select({ at: fulfillments.createdAt }).from(fulfillments)
-      .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
-      .orderBy(desc(fulfillments.createdAt)).limit(1),
-    db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
-      .from(returnLines)
-      .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits))
-      .groupBy(returnLines.orderLineId),
-    listReturns(db, orgId, { orderId: order.id, limit: 50 }),
-    db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)),
-  ]);
+  return withReadOnlyOrgTx(db, orgId, async () => {
+    const [policy, lines, shipped, taken, existingReturns, shopRow] = await Promise.all([
+      loadReturnPolicy(db, orgId),
+      db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
+      db.select({ at: fulfillments.createdAt }).from(fulfillments)
+        .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
+        .orderBy(desc(fulfillments.createdAt)).limit(1),
+      db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
+        .from(returnLines)
+        .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
+        .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits))
+        .groupBy(returnLines.orderLineId),
+      listReturns(db, orgId, { orderId: order.id, limit: 50 }),
+      db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)),
+    ]);
 
-  // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
-  const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
-  const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
-  const productRows = productIds.length
-    ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
-      .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
-    : [];
-  const productsById = new Map(productRows.map((p) => [p.id, p]));
-  const returnedByLineId = new Map(taken.map((t) => [t.orderLineId, t.quantity]));
+    // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
+    const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
+    const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
+    const productRows = productIds.length
+      ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
+        .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
+      : [];
+    const productsById = new Map(productRows.map((p) => [p.id, p]));
+    const returnedByLineId = new Map(taken.map((t) => [t.orderLineId, t.quantity]));
 
-  const eligibility = evaluateOrderReturnEligibility({
-    policy,
-    order,
-    lines: lines.filter((l) => l.addedByReturnId === null),
-    productsById,
-    returnedByLineId,
-    latestFulfilledAt: shipped[0]?.at ?? null,
-    now,
+    const eligibility = evaluateOrderReturnEligibility({
+      policy,
+      order,
+      lines: lines.filter((l) => l.addedByReturnId === null),
+      productsById,
+      returnedByLineId,
+      latestFulfilledAt: shipped[0]?.at ?? null,
+      now,
+    });
+
+    // Available exchange variants in the order's currency (active products with sellable stock or untracked/continue).
+    const exchangeOptions = policy.allowExchanges
+      ? await db.select({
+          variantId: variants.id,
+          legacyId: variants.legacyId,
+          productId: products.id,
+          productTitle: products.title,
+          variantTitle: variants.title,
+          sku: variants.sku,
+          priceMinor: variants.priceMinor,
+          currency: variants.currency,
+          inventoryTracked: variants.inventoryTracked,
+          inventoryPolicy: variants.inventoryPolicy,
+          available: sql<number>`coalesce((select sum(il.on_hand - il.committed - il.reserved)::int from base.cm__inventory_levels il join base.cm__locations loc on loc.org_id = il.org_id and loc.id = il.location_id and loc.active where il.org_id = ${variants.orgId} and il.variant_id = ${variants.id}), 0)`,
+        })
+        .from(variants)
+        .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
+        .where(and(eq(variants.orgId, orgId), eq(variants.currency, order.currency), eq(products.status, "active")))
+        .orderBy(asc(products.title), asc(variants.position))
+        .limit(100)
+      : [];
+
+    const inStockExchanges = exchangeOptions
+      .filter((v) => !v.inventoryTracked || v.inventoryPolicy === "continue" || v.available > 0)
+      .map((v) => ({
+        variantId: v.variantId,
+        productId: v.productId,
+        productTitle: v.productTitle,
+        variantTitle: v.variantTitle,
+        sku: v.sku,
+        priceMinor: String(v.priceMinor),
+        currency: v.currency,
+        available: v.inventoryTracked ? v.available : null,
+      }));
+
+    return {
+      shopName: shopRow[0]?.name ?? null,
+      policy,
+      lines: lines.filter((l) => l.addedByReturnId === null),
+      eligibility,
+      existingReturns: existingReturns.map((r) => ({ ...r, prepaidLabel: prepaidLabelOf(labels.get(r.id)) })),
+      exchangeOptions: inStockExchanges,
+    };
   });
-
-  // Available exchange variants in the order's currency (active products with sellable stock or untracked/continue).
-  const exchangeOptions = policy.allowExchanges
-    ? await db.select({
-        variantId: variants.id,
-        legacyId: variants.legacyId,
-        productId: products.id,
-        productTitle: products.title,
-        variantTitle: variants.title,
-        sku: variants.sku,
-        priceMinor: variants.priceMinor,
-        currency: variants.currency,
-        inventoryTracked: variants.inventoryTracked,
-        inventoryPolicy: variants.inventoryPolicy,
-        available: sql<number>`coalesce((select sum(il.on_hand - il.committed - il.reserved)::int from base.cm__inventory_levels il join base.cm__locations loc on loc.org_id = il.org_id and loc.id = il.location_id and loc.active where il.org_id = ${variants.orgId} and il.variant_id = ${variants.id}), 0)`,
-      })
-      .from(variants)
-      .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
-      .where(and(eq(variants.orgId, orgId), eq(variants.currency, order.currency), eq(products.status, "active")))
-      .orderBy(asc(products.title), asc(variants.position))
-      .limit(100)
-    : [];
-
-  const inStockExchanges = exchangeOptions
-    .filter((v) => !v.inventoryTracked || v.inventoryPolicy === "continue" || v.available > 0)
-    .map((v) => ({
-      variantId: v.variantId,
-      productId: v.productId,
-      productTitle: v.productTitle,
-      variantTitle: v.variantTitle,
-      sku: v.sku,
-      priceMinor: String(v.priceMinor),
-      currency: v.currency,
-      available: v.inventoryTracked ? v.available : null,
-    }));
-
-  return {
-    shopName: shopRow[0]?.name ?? null,
-    policy,
-    lines: lines.filter((l) => l.addedByReturnId === null),
-    eligibility,
-    existingReturns: existingReturns.map((r) => ({ ...r, prepaidLabel: prepaidLabelOf(labels.get(r.id)) })),
-    exchangeOptions: inStockExchanges,
-  };
 }
 
 function presentPortalPayload(
@@ -445,10 +449,12 @@ function jsonBodyError(c: Context, status: 400 | 413) {
   return c.json({ error: status === 413 ? "Request body too large" : "body must be JSON" }, status);
 }
 
-export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
+export function returnPortalRoutes(db: Db, deps: CustomerDeps, limiter: LimiterFactory = makeLimiter): Hono {
   const app = new Hono();
   app.use("*", orgScope());
-  const limiter = makeLimiter({ name: "return-portal-lookup", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const lookupLimiter = limiter({ name: "return-portal-lookup", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const badSignedLink = limiter({ name: "return-portal-signed-link", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const sessionReturns = limiter({ name: "customer-account-returns", max: 60, windowMs: 60_000, now: () => deps.now().getTime() });
 
   // ---- 1. Guest lookup HTML portal (/account/returns) ------------------------------------------
   // GUEST_NO_STATUS_LINK: a guest gets no signed order status link, at lookup or after submitting, in HTML or JSON. The status page shows
@@ -473,7 +479,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!deps.secret) return c.html(lookupHtml(deps, { error: "Customer returns portal is not configured." }), 503);
     const client = clientOf(c);
     const rateKey = client && `${orgId}:${client}`;
-    if (rateKey && (await limiter.retryAfterSeconds(rateKey)) > 0) {
+    if (rateKey && (await lookupLimiter.retryAfterSeconds(rateKey)) > 0) {
       return c.html(lookupHtml(deps, { error: "Too many lookup attempts. Please wait a few minutes and try again." }), 429);
     }
     const form = await readReturnForm(c);
@@ -482,7 +488,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     const email = (form.email ?? "").trim().toLowerCase();
     const order = num && email ? await findOrderByNumberAndEmail(db, orgId, num, email) : null;
     if (!order) {
-      if (rateKey) await limiter.fail(rateKey);
+      if (rateKey) await lookupLimiter.fail(rateKey);
       return c.html(lookupHtml(deps, { error: "We could not find an order matching that order number and email.", orderNumber: form.orderNumber, email: form.email, orgId: c.req.query("orgId") }), 404);
     }
     const now = deps.now();
@@ -494,6 +500,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
   app.post("/account/returns/submit", async (c) => {
     pageHeaders(c);
+    if (!fromThisSite(c)) return c.html(lookupHtml(deps, { error: "This form can only be sent from this site." }), 403);
     if (!deps.secret) return c.html(lookupHtml(deps, { error: "Customer returns portal is not configured." }), 503);
     const form = await readReturnForm(c);
     if (form === null) return c.html(lookupHtml(deps, { error: "Request body too large" }), 413);
@@ -550,23 +557,45 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
   app.get("/orders/status/:orgId/:legacyId{[0-9]{1,18}}/return", async (c) => {
     pageHeaders(c);
-    const verified = await verifySignedOrder(c);
-    if (!verified) return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
-    const { orgId, order, sig, exp } = verified;
+    const client = clientOf(c);
+    if (client && (await badSignedLink.retryAfterSeconds(client)) > 0) {
+      return c.html(lookupHtml(deps, { error: "Too many invalid attempts. Please wait a few minutes and try again." }), 429);
+    }
+    const orgId = c.req.param("orgId")?.toLowerCase() ?? "";
+    if (!deps.secret || !UUID.test(orgId)) {
+      if (client) await badSignedLink.fail(client);
+      return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    }
     bindOrg(orgId);
-    const now = deps.now();
-    const ctx = await loadPortalContext(db, orgId, order, now);
-    const qs = `sig=${encodeURIComponent(sig)}&exp=${encodeURIComponent(exp)}`;
-    return c.html(portalFormHtml(deps, order, ctx, {
-      actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`,
-      statusUrl: `/orders/status/${orgId}/${order.legacyId}?${qs}`,
-    }));
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const verified = await verifySignedOrder(c);
+      if (!verified) {
+        if (client) await badSignedLink.fail(client);
+        return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+      }
+      const { order, sig, exp } = verified;
+      const now = deps.now();
+      const ctx = await loadPortalContext(db, orgId, order, now);
+      const qs = `sig=${encodeURIComponent(sig)}&exp=${encodeURIComponent(exp)}`;
+      return c.html(portalFormHtml(deps, order, ctx, {
+        actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`,
+        statusUrl: `/orders/status/${orgId}/${order.legacyId}?${qs}`,
+      }));
+    });
   });
 
   app.post("/orders/status/:orgId/:legacyId{[0-9]{1,18}}/return", async (c) => {
     pageHeaders(c);
+    if (!fromThisSite(c)) return c.html(lookupHtml(deps, { error: "This form can only be sent from this site." }), 403);
+    const client = clientOf(c);
+    if (client && (await badSignedLink.retryAfterSeconds(client)) > 0) {
+      return c.html(lookupHtml(deps, { error: "Too many invalid attempts. Please wait a few minutes and try again." }), 429);
+    }
     const verified = await verifySignedOrder(c);
-    if (!verified) return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    if (!verified) {
+      if (client) await badSignedLink.fail(client);
+      return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    }
     const { orgId, order, sig, exp } = verified;
     bindOrg(orgId);
     const now = deps.now();
@@ -598,7 +627,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!deps.secret) return c.json({ error: deps.problem ?? "Customer accounts are not configured" }, 503);
     const client = clientOf(c);
     const rateKey = client && `${orgId}:${client}`;
-    if (rateKey && (await limiter.retryAfterSeconds(rateKey)) > 0) return c.json({ error: "Too many lookup attempts" }, 429);
+    if (rateKey && (await lookupLimiter.retryAfterSeconds(rateKey)) > 0) return c.json({ error: "Too many lookup attempts" }, 429);
 
     const read = await readJsonBody(c);
     if (!read.ok) return jsonBodyError(c, read.status);
@@ -609,7 +638,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
     const order = await findOrderByNumberAndEmail(db, orgId, num, email);
     if (!order) {
-      if (rateKey) await limiter.fail(rateKey);
+      if (rateKey) await lookupLimiter.fail(rateKey);
       return c.json({ error: "Order not found for that order number and email", userErrors: [{ field: null, message: "Order not found", code: "NOT_FOUND" }] }, 404);
     }
     const now = deps.now();
@@ -654,6 +683,8 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!principal) return { err: c.json({ error: "Unauthorized" }, 401, { "WWW-Authenticate": "Bearer" }) } as const;
     bindOrg(principal.orgId);
     if (!principal.scope.split(" ").includes(ACCOUNT_SCOPE)) return { err: c.json({ error: "Forbidden" }, 403) } as const;
+    const wait = await sessionReturns.consume(`${principal.orgId}:${principal.sessionId}`);
+    if (wait > 0) return { err: throttled(c, wait) } as const;
     return { principal } as const;
   };
 
@@ -664,11 +695,13 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     const { orgId, customerId } = auth.principal;
     const num = parseOrderNumber(c.req.param("orderNumber"));
     if (!num) return c.json({ error: "Invalid order number" }, 400);
-    const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.customerId, customerId), eq(orders.number, num)));
-    if (!order) return c.json({ error: "Order not found" }, 404);
-    const now = deps.now();
-    const ctx = await loadPortalContext(db, orgId, order, now);
-    return c.json(presentPortalPayload(order, ctx, { statusPageUrl: orderStatusLink(deps.publicUrl, deps.secret!, order, now) }));
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.customerId, customerId), eq(orders.number, num)));
+      if (!order) return c.json({ error: "Order not found" }, 404);
+      const now = deps.now();
+      const ctx = await loadPortalContext(db, orgId, order, now);
+      return c.json(presentPortalPayload(order, ctx, { statusPageUrl: orderStatusLink(deps.publicUrl, deps.secret!, order, now) }));
+    });
   });
 
   app.post("/:shopId{[0-9]{1,18}}/account/customer/api/returns", async (c) => {

@@ -1,7 +1,9 @@
 // Content-hashed checkout assets: the pages name /checkout-assets/checkout.<hash>.css and checkout.<hash>.js, served with an immutable cache;
 // the old names keep working with the short cache they had, for pages and proxies that still name them.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { ASSETS, assetUrl, hashedName, PROVIDER_ADAPTERS, providerAdapterUrl } from "./asset-names.ts";
 import { CHECKOUT_PAYMENT_METHODS, providerMethods } from "./payment-methods.ts";
 import { checkoutPage } from "./checkout-page.ts";
@@ -66,7 +68,7 @@ describe("content-hashed checkout assets", () => {
   });
 
   test("a hashed name is served with an immutable cache, the same bytes as the old name", async () => {
-    for (const name of ["checkout.js", "checkout.css", "tip.js", "tip.css", "express-embed.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
+    for (const name of ["checkout.js", "checkout.css", "tip.js", "tip.css", "express-embed.js", "pixels.js", "thanks.js", "pending.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
       const hashed = await app.request(assetUrl(name));
       assert.equal(hashed.status, 200, name);
       assert.equal(hashed.headers.get("cache-control"), IMMUTABLE);
@@ -94,8 +96,32 @@ describe("content-hashed checkout assets", () => {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "public, max-age=300");
     assert.equal(await res.text(), ASSETS["checkout.js"].body, "an unknown bundle hash still gets the generic loader");
-    assert.equal((await app.request("/checkout-assets/thanks.000000000000.js")).status, 404, "thanks.js has no hashed name");
+    assert.equal((await app.request("/checkout-assets/analytics.000000000000.js")).status, 404, "analytics.js has no hashed name");
     assert.equal((await app.request("/checkout-assets/checkout.zz.css")).status, 404);
+  });
+
+  test("checkout assets negotiate brotli and gzip with Vary: Accept-Encoding", async () => {
+    const url = assetUrl("checkout.js");
+    const rawRes = await app.request(url);
+    assert.equal(rawRes.status, 200);
+    assert.equal(rawRes.headers.get("vary"), "Accept-Encoding");
+    assert.equal(rawRes.headers.get("content-encoding"), null);
+    const rawText = await rawRes.text();
+
+    const brRes = await app.request(url, { headers: { "Accept-Encoding": "gzip, deflate, br" } });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.headers.get("vary"), "Accept-Encoding");
+    assert.equal(brRes.headers.get("content-encoding"), "br");
+    const brBytes = Buffer.from(await brRes.arrayBuffer());
+    assert.ok(brBytes.byteLength < Buffer.byteLength(rawText, "utf8"), "brotli payload is smaller than raw");
+    assert.equal(brotliDecompressSync(brBytes).toString("utf8"), rawText);
+
+    const gzRes = await app.request(url, { headers: { "Accept-Encoding": "gzip;q=1.0, br;q=0" } });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers.get("content-encoding"), "gzip");
+    const gzBytes = Buffer.from(await gzRes.arrayBuffer());
+    assert.ok(gzBytes.byteLength < Buffer.byteLength(rawText, "utf8"), "gzip payload is smaller than raw");
+    assert.equal(gunzipSync(gzBytes).toString("utf8"), rawText);
   });
 
   test("the provider adapter has its own hashed name, served immutable, and its bytes are hashed into checkout.js's name too", async () => {
@@ -156,6 +182,75 @@ describe("content-hashed checkout assets", () => {
     // No tenant data in a static asset: the adapter is the same bytes for every shop, with no key, secret or shop-specific URL in it.
     assert.ok(!/pk_(test|live)_|sk_(test|live)_|whsec_|client_secret/.test(ASSETS["providers/stripe.js"].body));
     assert.ok(!/AQE|test_[A-Z0-9]{20,}|live_[A-Z0-9]{20,}|hmac/i.test(ASSETS["providers/adyen.js"].body));
+  });
+
+  test("importing asset-names.ts lazily defers asset reads and SHA-256 hashes until first access", () => {
+    const modUrl = new URL("./asset-names.ts", import.meta.url).href;
+    const out = execFileSync(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `
+        import fs from "node:fs";
+        import crypto from "node:crypto";
+        import { syncBuiltinESMExports } from "node:module";
+
+        const reads = [];
+        let hashes = 0;
+        const origRead = fs.readFileSync;
+        const origHash = crypto.createHash;
+        fs.readFileSync = function (path, ...rest) {
+          const text = String(path);
+          if (text.includes("/checkout/assets/")) reads.push(text.slice(text.indexOf("/checkout/assets/") + "/checkout/assets/".length));
+          return origRead.call(this, path, ...rest);
+        };
+        crypto.createHash = function (...args) {
+          hashes++;
+          return origHash.apply(this, args);
+        };
+        syncBuiltinESMExports();
+
+        const mod = await import(${JSON.stringify(modUrl)});
+        const afterImport = { reads: [...reads], hashes };
+
+        const url1 = mod.assetUrl("checkout.js");
+        const afterFirstAssetUrl = { readCount: reads.length, hashes };
+
+        const url2 = mod.assetUrl("checkout.css");
+        const current = mod.isCurrentHash("checkout.js", url1.slice(mod.ASSET_PATH.length + 1));
+        const compressed = mod.compressedAsset("checkout.css", "br");
+        const afterCachedCalls = { readCount: reads.length, hashes };
+
+        const stripeFile = mod.STRIPE_ENTRY.file;
+        const afterStripeEntry = { readCount: reads.length, hashes };
+
+        console.log(JSON.stringify({
+          afterImport,
+          afterFirstAssetUrl,
+          afterCachedCalls,
+          afterStripeEntry,
+          url1,
+          url2,
+          current,
+          compressedPlain: compressed?.plain,
+          stripeFile,
+          pixelRuntimeLen: mod.PIXEL_RUNTIME.length,
+        }));
+      `,
+    ], { encoding: "utf8" }).trim();
+    const result = JSON.parse(out);
+    assert.equal(result.afterImport.hashes, 0);
+    assert.deepEqual(result.afterImport.reads.filter((f: string) => f !== "pixel-runtime.js"), []);
+    assert.equal(result.afterFirstAssetUrl.readCount - result.afterImport.reads.length, 19);
+    assert.equal(result.afterFirstAssetUrl.hashes, 17);
+    assert.deepEqual(result.afterCachedCalls, result.afterFirstAssetUrl);
+    assert.equal(result.afterStripeEntry.readCount - result.afterCachedCalls.readCount, 1);
+    assert.equal(result.afterStripeEntry.hashes - result.afterCachedCalls.hashes, 1);
+    assert.match(result.url1, /^\/checkout-assets\/checkout\.[0-9a-f]{12}\.js$/);
+    assert.match(result.url2, /^\/checkout-assets\/checkout\.[0-9a-f]{12}\.css$/);
+    assert.equal(result.current, true);
+    assert.equal(result.compressedPlain, "checkout.css");
+    assert.match(result.stripeFile, /^checkout\.[0-9a-f]{12}\.js$/);
+    assert.ok(result.pixelRuntimeLen > 0);
   });
 });
 

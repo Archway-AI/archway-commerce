@@ -22,7 +22,7 @@ import { NativeSelect } from "../../../components/ui/native-select.tsx";
 const BTN = "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 min-h-8 py-1 text-[13px] leading-[18px] font-medium focus-visible:ring-2 focus-visible:ring-focus max-sm:min-h-11 disabled:cursor-not-allowed disabled:opacity-50";
 export const btnPrimary = `${BTN} bg-primary text-on-primary hover:bg-primary-hover`;
 export const btnSecondary = `${BTN} border border-line-strong bg-surface text-fg hover:bg-hover`;
-export const btnDanger = `${BTN} bg-danger text-white hover:opacity-90`;
+export const btnDanger = `${BTN} bg-danger text-bg hover:opacity-90`;
 export const btnLink = "text-sm font-medium text-fg underline underline-offset-4 hover:text-muted disabled:opacity-50";
 
 const inputClass = (invalid: boolean) =>

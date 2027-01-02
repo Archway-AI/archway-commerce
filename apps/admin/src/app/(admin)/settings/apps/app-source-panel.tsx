@@ -22,6 +22,27 @@ export function isSourceUpgradeUnchanged(
   return true;
 }
 
+export function candidateAppSource(
+  source: Pick<AppSourceView, "kind" | "spec" | "repo" | "ref">,
+  refInput: string,
+): string {
+  const ref = refInput.trim() || "HEAD";
+  const spec = source.spec?.trim() ?? "";
+  if (source.kind === "url" || /^https?:\/\//i.test(spec)) {
+    return spec;
+  }
+  if (/^github:/i.test(spec)) {
+    const withoutPrefix = spec.slice("github:".length);
+    const atIdx = withoutPrefix.indexOf("@");
+    const target = (atIdx >= 0 ? withoutPrefix.slice(0, atIdx) : withoutPrefix).trim();
+    if (target) return `github:${target}@${ref}`;
+  }
+  if (source.repo?.trim()) {
+    return `github:${source.repo.trim()}@${ref}`;
+  }
+  return spec;
+}
+
 export function buildSourceUpgradeBody(
   source: string,
   candidate: Pick<AppSourceInspectResponse, "pinnedSha" | "manifestSha256" | "artifactSha256" | "diffHash">,
@@ -48,7 +69,8 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
   if (!source) return null;
 
   const ownedSummary = formatOwnedResources(app.ownedResources);
-  const candidateSource = source.repo ? `${source.repo}@${refInput.trim() || "HEAD"}` : (source.spec ?? "");
+  const isGithubSource = source.kind === "github" || Boolean(source.repo);
+  const candidateSource = candidateAppSource(source, refInput);
 
   async function checkUpdates() {
     setChecking(true);
@@ -92,7 +114,7 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
         <dl className="grid gap-3 sm:grid-cols-2">
           <div>
             <dt className="text-xs text-muted">Source</dt>
-            <dd className="mt-0.5 break-all font-mono text-xs text-fg">{source.repo ?? source.spec ?? "—"}</dd>
+            <dd className="mt-0.5 break-all font-mono text-xs text-fg">{source.spec ?? source.repo ?? "—"}</dd>
           </div>
           <div>
             <dt className="text-xs text-muted">Pinned commit</dt>
@@ -116,7 +138,7 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
 
         {owner && (
           <div className="flex flex-wrap items-end gap-2 border-t border-line pt-3">
-            {source.repo && (
+            {isGithubSource && (
               <div className="min-w-44 flex-1">
                 <label htmlFor="upgrade-ref-input" className="block text-xs text-muted">Branch, tag, or commit SHA</label>
                 <input

@@ -26,7 +26,7 @@ import type { StripeCharge, StripeRefund } from "./lib/stripe-listing.ts";
 type Json = any;
 const root = fileURLToPath(new URL("../", import.meta.url));
 const manifest = join(root, "crates/reconciler/Cargo.toml");
-const hasCargo = spawnSync("cargo", ["--version"], { cwd: join(root, "crates/reconciler") }).status === 0;
+const hasCargo = Boolean(process.env.CI) || spawnSync("cargo", ["--version"], { cwd: join(root, "crates/reconciler") }).status === 0;
 const skip = hasCargo || process.env.CI ? false : "cargo is not installed here; CI runs this check";
 const options = { skip, timeout: 900_000 };
 

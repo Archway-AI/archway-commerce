@@ -30,17 +30,17 @@ In a shell with `ARCHWAY_MCP_URL`, `ARCHWAY_MCP_TOKEN`, and a model provider key
 ```sh
 ARCHWAY_MCP_URL=http://127.0.0.1:4740/mcp \
 ARCHWAY_MCP_TOKEN=<mcp-token> \
-pnpm --filter @archway-ai/operator dev -- --port 4839
+pnpm --filter @archway-ai/operator dev --port 4839
 ```
 
 Verify the server responds on `GET http://127.0.0.1:4839/eve/v1/health`.
 
 ## Build, typecheck, and evals
 
-Run workspace commands from the repository root. The deterministic eval suite (`evals/run.ts`) uses Eve's mock model against a local PostgreSQL database and requires no live model API key. Stop manual servers on ports `4739` and `4740` before running evals.
+Run workspace commands from the repository root. The deterministic eval suite (`evals/run.ts`) uses Eve's mock model against the local `commerce_operator_eval` PostgreSQL database on `127.0.0.1:5432` and requires no live model API key. Stop manual servers on ports `4739` and `4740` before running evals.
 
 ```sh
 pnpm --filter @archway-ai/operator typecheck
 pnpm --filter @archway-ai/operator build
-DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/commerce_dev pnpm --filter @archway-ai/operator eval
+DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/commerce_operator_eval pnpm --filter @archway-ai/operator eval
 ```

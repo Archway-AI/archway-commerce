@@ -26,15 +26,28 @@ describe("zero-total checkout", () => {
     app = testApp(t.db, fakeDeps(stripe, { statusLinkSecret: "zero-total-test-secret-0123456789abcdef" }));
   });
   const visit = (c: { token: string; key: string }, cookie?: string) => app.request(`/checkout/${c.token}?key=${c.key}`, cookie ? { headers: { cookie } } : {});
+  const confirmReview = async (c: { token: string; key: string }) => {
+    const review = await visit(c);
+    assert.equal(review.status, 200);
+    const html = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    assert.ok(action && confirmToken, "expected review confirmation form");
+    return await app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
+  };
   const healthy = async () => { const v = await checkInvariants(t.pool); assert.equal(v.length, 0, formatViolations(v)); };
   const digital = () => t.pool.query("update base.cm__variants set requires_shipping = false where org_id = $1", [shop.orgId]);
   const address = (cartId: string) => t.pool.query(`update base.cm__carts set delivery_address = $2 where org_id = $1 and id = (select id from base.cm__carts where org_id = $1 order by created_at desc limit 1)`,
     [shop.orgId, JSON.stringify({ firstName: "Ada", lastName: "Lovelace", address1: "1 Main St", city: "Toronto", countryCode: "CA", provinceCode: "ON", zip: "M5V 1A1" })]).then(() => cartId);
 
-  test("a code that covers everything places the order at once: no Stripe session, paid, stock committed, code counted, thank-you page works", async () => {
+  test("a code that covers everything reviews on GET and places on POST: no Stripe session, paid, stock committed, code counted, thank-you page works", async () => {
     await digital();
     const cart = await newCart(shop, [{ variant: shop.B, quantity: 2 }], ["FREE"], "Free@Example.com");
-    const res = await visit(cart);
+    const res = await confirmReview(cart);
     assert.equal(res.status, 303);
     assert.equal(stripe.sessions.size, 0, "Stripe was not asked");
     assert.equal(stripe.coupons.length, 0);
@@ -83,7 +96,7 @@ describe("zero-total checkout", () => {
 
     const ok = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], "a@example.com");
     await address(ok.id);
-    assert.equal((await visit(ok)).status, 303);
+    assert.equal((await confirmReview(ok)).status, 303);
     const [order] = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
     assert.deepEqual([order.financialStatus, order.shippingAddress?.city], ["paid", "Toronto"]);
     await healthy();
@@ -92,7 +105,7 @@ describe("zero-total checkout", () => {
   test("a free product with no discount is the same path; a cart with something to pay still goes to Stripe", async () => {
     await digital();
     await t.pool.query("update base.cm__variants set price_minor = 0 where org_id = $1 and id = $2", [shop.orgId, shop.B.id]);
-    assert.equal((await visit(await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], "free@example.com"))).status, 303);
+    assert.equal((await confirmReview(await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], "free@example.com"))).status, 303);
     assert.equal(stripe.sessions.size, 0);
     const paying = await visit(await newCart(shop, [{ variant: shop.A, quantity: 1 }], [], "pay@example.com"));
     assert.equal(paying.status, 200);

@@ -52,7 +52,7 @@ test("one replay batch processes Braintree and Adyen while Stripe reads overlap,
   const read = () => admin.db.select().from(providerEvents);
   const renewals = t.mock.method(app.pool, "query");
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const running = drainProviderEvents(app.db, { stripe }, orgId);
+  const running = drainProviderEvents(app.db, { stripe }, orgId, undefined, 25, undefined, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
   try {
     await t.waitFor(async () => {
       assert.equal(calls.length, 6);

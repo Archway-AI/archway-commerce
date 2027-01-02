@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowRight, Calendar, FileSpreadsheet } from "lucide-react";
+import { ArrowRight, FileSpreadsheet } from "lucide-react";
 import { BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { DeltaBadge, HorizontalBarList, TimeSeriesChart } from "../../../components/analytics-charts.tsx";
 import { Card } from "../../../components/ui.tsx";
 import {
   buildReportQueryString,
-  DATE_PRESETS,
+  todayDateString,
   formatCalendarDate,
   formatPercent,
   resolveCompareOption,
@@ -17,6 +17,9 @@ import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { AnalyticsOverviewResponse } from "../../../lib/engine-types.ts";
 import { formatInt, formatMoney, formatMoneyAxis } from "../../../lib/format.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
+import { DateRangeBar } from "./date-range-bar.tsx";
+import { getShopTimezone } from "../../../lib/shop-timezone.ts";
+import { safeTimeZone } from "../../../lib/relative.ts";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
 
 export const metadata: Metadata = { title: "Analytics" };
@@ -36,12 +39,14 @@ export default async function AnalyticsOverviewPage({
   searchParams: Promise<AnalyticsSearchParams>;
 }) {
   const session = await requireServerSession();
-  const params = await searchParams;
-  const { preset, from, to } = resolveDateRange(params);
+  const [params, shopTimezone] = await Promise.all([searchParams, getShopTimezone(session)]);
+  const timezone = safeTimeZone(shopTimezone);
+  const now = new Date();
+  const { preset, from, to } = resolveDateRange(params, now, timezone);
   const compare = resolveCompareOption(params.compare);
   const interval = resolveIntervalOption(params.interval, from, to);
 
-  const apiQuery = new URLSearchParams({ from, to, compare, interval });
+  const apiQuery = new URLSearchParams({ from, to, compare, interval, timezone });
   const res = await engineOrgFetch<AnalyticsOverviewResponse>(session, `/reports/overview?${apiQuery.toString()}`);
 
   const data = res.ok ? res.data : null;
@@ -75,51 +80,7 @@ export default async function AnalyticsOverviewPage({
       {/* Date range & comparison controls */}
       <section className="rounded-[var(--radius-lg)] border border-line bg-surface p-3.5 sm:p-4">
         <form method="get" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-          <div>
-            <label htmlFor="anl-preset" className="mb-1 flex items-center gap-1 text-xs font-medium text-muted">
-              <Calendar className="size-3.5" aria-hidden="true" />
-              Date range
-            </label>
-            <NativeSelect
-              id="anl-preset"
-              name="preset"
-              defaultValue={preset}
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
-            >
-              {DATE_PRESETS.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
-                </option>
-              ))}
-            </NativeSelect>
-          </div>
-
-          <div>
-            <label htmlFor="anl-from" className="mb-1 block text-xs font-medium text-muted">
-              From
-            </label>
-            <input
-              id="anl-from"
-              name="from"
-              type="date"
-              defaultValue={from}
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="anl-to" className="mb-1 block text-xs font-medium text-muted">
-              To
-            </label>
-            <input
-              id="anl-to"
-              name="to"
-              type="date"
-              defaultValue={to}
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg"
-            />
-          </div>
-
+          <DateRangeBar key={`${preset}:${from}:${to}`} initial={{ preset, from, to }} today={todayDateString(now, timezone)} />
           <div>
             <label htmlFor="anl-compare" className="mb-1 block text-xs font-medium text-muted">
               Compare to

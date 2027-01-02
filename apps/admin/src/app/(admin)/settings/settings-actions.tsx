@@ -1,12 +1,13 @@
 "use client";
 
-import { ArrowDown, ArrowUp, MoreHorizontal } from "lucide-react";
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BUTTON_SECONDARY } from "../../../components/page.tsx";
+import { ArrowDown, ArrowUp, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../components/page.tsx";
 import { SaveBar } from "../../../components/save-bar.tsx";
-import { RadioGroup, SaveNotice, saveSettingsWithAnswer, useSettingsForm } from "../../../components/settings-kit.tsx";
+import { RadioGroup, SaveNotice, SelectInput, saveSettingsWithAnswer, useSettingsForm } from "../../../components/settings-kit.tsx";
 import { SummaryList, SummaryRow } from "../../../components/settings-patterns.tsx";
 import { NoticeBanner, SectionCard } from "../../../components/settings-screen.tsx";
+import { EmptyState } from "../../../components/ui.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
@@ -69,6 +70,94 @@ function TaxServiceDialog({ mode, close }: { mode: TaxMode; close: () => void })
 type FilterRow = { key: string; label: string; enabled: boolean };
 type FilterValues = { filters: FilterRow[] };
 
+export const MAX_STOREFRONT_FILTERS = 25;
+
+export type CustomFilterKind =
+  | "category"
+  | "option"
+  | "metafield"
+  | "variant_metafield"
+  | "availability"
+  | "price"
+  | "product_type"
+  | "vendor"
+  | "tag";
+
+export const FILTER_KIND_OPTIONS: readonly { value: CustomFilterKind; label: string }[] = [
+  { value: "category", label: "Product category" },
+  { value: "option", label: "Product option (option:<name>)" },
+  { value: "metafield", label: "Product metafield (metafield:<ns>.<key>)" },
+  { value: "variant_metafield", label: "Variant metafield (variant_metafield:<ns>.<key>)" },
+  { value: "availability", label: "Availability" },
+  { value: "price", label: "Price" },
+  { value: "product_type", label: "Product type" },
+  { value: "vendor", label: "Vendor / brand" },
+  { value: "tag", label: "Product tag" },
+];
+
+const BUILTIN_DEFAULT_LABELS: Record<Exclude<CustomFilterKind, "option" | "metafield" | "variant_metafield">, string> = {
+  availability: "Availability",
+  price: "Price",
+  product_type: "Product type",
+  vendor: "Brand",
+  tag: "Tag",
+  category: "Category",
+};
+
+const METAFIELD_NS_RE = /^[A-Za-z0-9_-]{2,255}$/;
+const METAFIELD_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function buildCustomFilter(
+  input: {
+    kind: CustomFilterKind;
+    optionName?: string;
+    namespace?: string;
+    metafieldKey?: string;
+    label?: string;
+  },
+  existingKeys: readonly string[],
+): { ok: true; filter: FilterRow } | { ok: false; error: string } {
+  if (existingKeys.length >= MAX_STOREFRONT_FILTERS) {
+    return { ok: false, error: `A store can configure at most ${MAX_STOREFRONT_FILTERS} filters.` };
+  }
+
+  let key: string;
+  let fallbackLabel: string;
+  if (input.kind === "option") {
+    const name = input.optionName?.trim() ?? "";
+    if (!name || name.length > 255) {
+      return { ok: false, error: "Enter a product option name (1 to 255 characters)." };
+    }
+    key = `option:${name}`;
+    fallbackLabel = name;
+  } else if (input.kind === "metafield" || input.kind === "variant_metafield") {
+    const namespace = input.namespace?.trim() ?? "";
+    const metaKey = input.metafieldKey?.trim() ?? "";
+    if (!METAFIELD_NS_RE.test(namespace)) {
+      return { ok: false, error: "Namespace must be 2 to 255 letters, digits, hyphens, or underscores." };
+    }
+    if (!METAFIELD_KEY_RE.test(metaKey)) {
+      return { ok: false, error: "Key must be 1 to 64 letters, digits, hyphens, or underscores." };
+    }
+    key = `${input.kind}:${namespace}.${metaKey}`;
+    fallbackLabel = `${namespace}.${metaKey}`;
+  } else {
+    key = input.kind;
+    fallbackLabel = BUILTIN_DEFAULT_LABELS[input.kind];
+  }
+
+  if (existingKeys.some((existing) => existing.toLowerCase() === key.toLowerCase())) {
+    return { ok: false, error: "That filter is already in the list." };
+  }
+
+  const label = input.label?.trim() || fallbackLabel;
+  if (label.length > 100) {
+    return { ok: false, error: "Filter label must be 100 characters or fewer." };
+  }
+
+  return { ok: true, filter: { key, label, enabled: true } };
+}
+
 /** What a filter lists, from its key. The key itself is never shown. */
 export function filterSource(key: string): string {
   if (key === "availability") return "Whether products are in stock";
@@ -107,7 +196,7 @@ const FilterEdits = createContext<{ dirty: boolean; setDirty: (dirty: boolean) =
   dirty: false, setDirty: () => {}, digest: undefined, setDigest: () => {},
 });
 
-export function FilterEditsProvider({ digest: serverDigest, children }: { digest?: string | undefined; children: ReactNode }) {
+export function FilterEditsProvider({ digest: serverDigest, children }: { digest?: string | undefined; children?: ReactNode }) {
   const [dirty, setDirty] = useState(false);
   const [digest, setDigest] = useState(serverDigest);
   const [seen, setSeen] = useState(serverDigest);
@@ -116,8 +205,7 @@ export function FilterEditsProvider({ digest: serverDigest, children }: { digest
   return <FilterEdits.Provider value={value}>{children}</FilterEdits.Provider>;
 }
 
-/** The filter list: label, what it lists, an Enabled switch and move up and down. The page's save bar saves the order, the labels and the switches. */
-export function FilterList({ filters }: { filters: FilterRow[] }) {
+export function FilterList({ filters, emptyAction }: { filters: FilterRow[]; emptyAction?: ReactNode }) {
   const { setDirty, digest, setDigest } = useContext(FilterEdits);
   const form = useSettingsForm<FilterValues>({ filters }, async (current) => {
     const { outcome, answer } = await saveSettingsWithAnswer("/filters/settings", "PUT", filtersBody(current, digest));
@@ -128,6 +216,15 @@ export function FilterList({ filters }: { filters: FilterRow[] }) {
     setDirty(form.dirty);
     return () => setDirty(false);
   }, [form.dirty, setDirty]);
+
+  const [adding, setAdding] = useState(false);
+  const [newKind, setNewKind] = useState<CustomFilterKind>("category");
+  const [optionName, setOptionName] = useState("");
+  const [namespace, setNamespace] = useState("");
+  const [metafieldKey, setMetafieldKey] = useState("");
+  const [customLabel, setCustomLabel] = useState("");
+  const [addError, setAddError] = useState<string | null>(null);
+
   const list = form.values.filters;
   const update = (next: FilterRow[]) => form.set("filters", next);
   const move = (from: number, to: number) => {
@@ -136,30 +233,161 @@ export function FilterList({ filters }: { filters: FilterRow[] }) {
     next.splice(to, 0, item!);
     update(next);
   };
+  const remove = (index: number) => {
+    update(list.filter((_, j) => j !== index));
+  };
+
+  function submitAdd(e: FormEvent) {
+    e.preventDefault();
+    const built = buildCustomFilter(
+      { kind: newKind, optionName, namespace, metafieldKey, label: customLabel },
+      list.map((row) => row.key),
+    );
+    if (!built.ok) {
+      setAddError(built.error);
+      return;
+    }
+    update([...list, built.filter]);
+    setOptionName("");
+    setNamespace("");
+    setMetafieldKey("");
+    setCustomLabel("");
+    setAddError(null);
+    setAdding(false);
+  }
+
   return (
     <div className="space-y-4">
       <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.filter.configure" />
       <SaveNotice outcome={form.outcome} onReload={form.reload} />
-      <SectionCard id="filters" title="Collection and search filters" description="Choose which filters shoppers see on collection and search pages, and in what order.">
-      <ul className="divide-y divide-line overflow-hidden rounded-[var(--radius-md)] border border-line">
-        {list.map((f, i) => (
-          <li key={f.key} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
-            <div className="min-w-0 basis-full space-y-1 sm:flex-1 sm:basis-48">
-              <input aria-label={`Label for ${filterSource(f.key)}`} className={INPUT} value={f.label} maxLength={100}
-                onChange={(e) => update(list.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
-              <p className="text-xs text-muted">{filterSource(f.key)}</p>
+      <SectionCard
+        id="filters"
+        title="Collection and search filters"
+        description="Choose which filters shoppers see on collection and search pages, and in what order."
+        actions={
+          <button
+            type="button"
+            disabled={list.length >= MAX_STOREFRONT_FILTERS}
+            onClick={() => { setAdding((open) => !open); setAddError(null); }}
+            className={BUTTON_SECONDARY}
+          >
+            <Plus className="size-3.5" aria-hidden />
+            Add filter
+          </button>
+        }
+      >
+        {adding && (
+          <form onSubmit={submitAdd} className="space-y-3 rounded-[var(--radius-md)] border border-line bg-bg p-3" aria-label="Add storefront filter">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="new-filter-kind" className="mb-1 block text-xs font-medium text-fg">Filter type</label>
+                <SelectInput
+                  id="new-filter-kind"
+                  value={newKind}
+                  onChange={(value) => { setNewKind(value as CustomFilterKind); setAddError(null); }}
+                  options={FILTER_KIND_OPTIONS}
+                />
+              </div>
+              <div>
+                <label htmlFor="new-filter-label" className="mb-1 block text-xs font-medium text-fg">Display label (optional)</label>
+                <input
+                  id="new-filter-label"
+                  type="text"
+                  maxLength={100}
+                  value={customLabel}
+                  onChange={(e) => setCustomLabel(e.target.value)}
+                  placeholder="Uses default label when blank"
+                  className={INPUT}
+                />
+              </div>
+              {newKind === "option" && (
+                <div className="sm:col-span-2">
+                  <label htmlFor="new-filter-option" className="mb-1 block text-xs font-medium text-fg">Option name</label>
+                  <input
+                    id="new-filter-option"
+                    type="text"
+                    maxLength={255}
+                    value={optionName}
+                    onChange={(e) => setOptionName(e.target.value)}
+                    placeholder="Color"
+                    className={INPUT}
+                  />
+                </div>
+              )}
+              {(newKind === "metafield" || newKind === "variant_metafield") && (
+                <>
+                  <div>
+                    <label htmlFor="new-filter-namespace" className="mb-1 block text-xs font-medium text-fg">Metafield namespace</label>
+                    <input
+                      id="new-filter-namespace"
+                      type="text"
+                      maxLength={255}
+                      value={namespace}
+                      onChange={(e) => setNamespace(e.target.value)}
+                      placeholder="custom"
+                      className={INPUT}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="new-filter-metafield-key" className="mb-1 block text-xs font-medium text-fg">Metafield key</label>
+                    <input
+                      id="new-filter-metafield-key"
+                      type="text"
+                      maxLength={64}
+                      value={metafieldKey}
+                      onChange={(e) => setMetafieldKey(e.target.value)}
+                      placeholder="fabric"
+                      className={INPUT}
+                    />
+                  </div>
+                </>
+              )}
             </div>
-            <label className="flex items-center gap-2 text-xs text-muted">
-              <Switch checked={f.enabled} aria-label={`${f.label} enabled`} onCheckedChange={(on) => update(list.map((x, j) => (j === i ? { ...x, enabled: on } : x)))} />
-              Enabled
-            </label>
-            <div className="flex items-center">
-              <button type="button" aria-label={`Move ${f.label} up`} disabled={i === 0} onClick={() => move(i, i - 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowUp className="size-4" aria-hidden /></button>
-              <button type="button" aria-label={`Move ${f.label} down`} disabled={i === list.length - 1} onClick={() => move(i, i + 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowDown className="size-4" aria-hidden /></button>
+            {(newKind === "metafield" || newKind === "variant_metafield") && (
+              <p className="text-xs text-muted">
+                Must match an existing {newKind === "metafield" ? "product" : "variant"} metafield definition with a text, boolean, or number type.
+              </p>
+            )}
+            {addError && <p role="alert" className="text-xs text-danger">{addError}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => { setAdding(false); setAddError(null); }} className={BUTTON_SECONDARY}>
+                Cancel
+              </button>
+              <button type="submit" className={BUTTON_PRIMARY}>
+                Add to list
+              </button>
             </div>
-          </li>
-        ))}
-      </ul>
+          </form>
+        )}
+
+        {list.length === 0 ? (
+          <EmptyState
+            title="No filters yet"
+            description="Add the default filters (availability, price, type, vendor, tag) or add a custom filter to let shoppers narrow collection and search pages."
+            action={emptyAction}
+          />
+        ) : (
+          <ul className="divide-y divide-line overflow-hidden rounded-[var(--radius-md)] border border-line">
+            {list.map((f, i) => (
+              <li key={f.key} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+                <div className="min-w-0 basis-full space-y-1 sm:flex-1 sm:basis-48">
+                  <input aria-label={`Label for ${filterSource(f.key)}`} className={INPUT} value={f.label} maxLength={100}
+                    onChange={(e) => update(list.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
+                  <p className="text-xs text-muted">{filterSource(f.key)}</p>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-muted">
+                  <Switch checked={f.enabled} aria-label={`${f.label} enabled`} onCheckedChange={(on) => update(list.map((x, j) => (j === i ? { ...x, enabled: on } : x)))} />
+                  Enabled
+                </label>
+                <div className="flex items-center">
+                  <button type="button" aria-label={`Move ${f.label} up`} disabled={i === 0} onClick={() => move(i, i - 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowUp className="size-4" aria-hidden /></button>
+                  <button type="button" aria-label={`Move ${f.label} down`} disabled={i === list.length - 1} onClick={() => move(i, i + 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowDown className="size-4" aria-hidden /></button>
+                  <button type="button" aria-label={`Delete ${f.label || filterSource(f.key)}`} onClick={() => remove(i)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-danger"><Trash2 className="size-4" aria-hidden /></button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
       </SectionCard>
     </div>
   );

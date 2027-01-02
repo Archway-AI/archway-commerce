@@ -5,6 +5,7 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { POST as signOut } from "../../src/app/api/auth/sign-out/route.ts";
 import { SessionCheckUnavailable, getServerSession, requireServerSession, routeSession } from "../../src/lib/principal.ts";
+import { getShopTimezone } from "../../src/lib/shop-timezone.ts";
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, sealSession, type Principal } from "../../src/lib/session.ts";
 
 const redirectMock = vi.hoisted(() =>
@@ -34,7 +35,7 @@ const PRINCIPAL: Principal = {
 const KEY = "cmk_test_session_revocation_key";
 
 // The fake engine: GET /session answers 204 or 401, POST /session/sign-out records the session id. `down` makes every call fail as a network error.
-const engine = { revoked: new Set<string>(), down: false, calls: [] as string[] };
+const engine = { timezone: "", revoked: new Set<string>(), down: false, calls: [] as string[] };
 const fakeFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   const method = init?.method ?? "GET";
@@ -45,7 +46,12 @@ const fakeFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit
   const sid = headers.get("x-archway-admin-session");
   if (sid !== null && engine.revoked.has(sid)) return Response.json({ error: "session_signed_out" }, { status: 401 });
   const base = `/admin/v1/orgs/${PRINCIPAL.orgId}`;
-  if (url.pathname === `${base}/session` && method === "GET") return new Response(null, { status: sid ? 204 : 400 });
+  if (url.pathname === `${base}/session` && method === "GET") {
+    return new Response(null, {
+      status: sid ? 204 : 400,
+      headers: engine.timezone ? { "X-Archway-Shop-Timezone": engine.timezone } : {},
+    });
+  }
   if (url.pathname === `${base}/session/sign-out` && method === "POST") {
     if (!sid) return new Response(null, { status: 400 });
     engine.revoked.add(sid);
@@ -73,6 +79,7 @@ beforeEach(() => {
   vi.stubEnv("COMMERCE_ENGINE_URL", ENGINE);
   vi.stubGlobal("fetch", fakeFetch);
   engine.revoked.clear();
+  engine.timezone = "";
   engine.down = false;
   engine.calls = [];
   jar.clear();
@@ -81,6 +88,20 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+test.each([
+  ["Asia/Tokyo", "America/Chicago", "Asia/Tokyo"],
+  ["", "America/Chicago", "America/Chicago"],
+  ["   ", "America/Chicago", "America/Chicago"],
+  ["", undefined, "UTC"],
+] as const)("session timezone %j with cookie %j gives %s without a shop request", async (header, timezone, expected) => {
+  useCookie(sealSession({ key: KEY, principal: { ...PRINCIPAL, timezone } }));
+  engine.timezone = header;
+  const session = await requireServerSession();
+  expect(session.principal.timezone).toBe(header.trim() || timezone);
+  expect(await getShopTimezone(session)).toBe(expected);
+  expect(engine.calls).toEqual([`GET /admin/v1/orgs/${PRINCIPAL.orgId}/session`]);
 });
 
 test("a cookie used again after sign-out is refused, while another cookie of the same key stays valid", async () => {
@@ -93,6 +114,7 @@ test("a cookie used again after sign-out is refused, while another cookie of the
   const res = await signOutRequest(copied);
   expect(res.status).toBe(303);
   expect(res.headers.get("location")).toBe("/sign-in?signed_out=1");
+  expect(res.headers.get("cache-control")).toBe("private, no-store");
   expect(clearsCookie(res)).toBe(true);
   expect(engine.revoked.size).toBe(1);
 

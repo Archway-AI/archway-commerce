@@ -250,34 +250,54 @@ function themeTokensCss(plan: ThemePlan): string {
 }
 
 function storefrontLib(plan: ThemePlan, astro = false): string {
-  const readEnv = astro
+  const hydrogen = plan.target === "hydrogen";
+  const header = hydrogen
+    ? "// Storefront GraphQL client for the Archway Commerce engine. Configuration comes from the server environment (or Hydrogen/Oxygen context.env) only."
+    : "// Storefront GraphQL client for the Archway Commerce engine. Configuration comes from the server environment only.";
+  const extraTypes = hydrogen
+    ? "\nexport type StorefrontEnv = Record<string, string | undefined>;\nexport type StorefrontQueryOptions = { env?: StorefrontEnv };"
+    : "";
+  const envParam = hydrogen ? ", env?: StorefrontEnv" : "";
+  const envArg = hydrogen ? ", options.env" : "";
+  const readEnv = hydrogen
     ? [
-      "  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;",
-      "  const processEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;",
+      "  const processEnv = (globalThis as { process?: { env?: StorefrontEnv } }).process?.env;",
       "  const value = env?.[name] ?? processEnv?.[name];",
     ].join("\n")
-    : "  const value = process.env[name];";
-  return `// Storefront GraphQL client for the Archway Commerce engine. Configuration comes from the server environment only.
+    : astro
+      ? [
+        "  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;",
+        "  const processEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;",
+        "  const value = env?.[name] ?? processEnv?.[name];",
+      ].join("\n")
+      : "  const value = process.env[name];";
+  const missingMsg = hydrogen
+    ? "Set ${name} in the server environment or pass { env: context.env }"
+    : "Set ${name} in the server environment";
+  const orgIdSig = hydrogen ? "env?: StorefrontEnv" : "";
+  const orgIdArg = hydrogen ? ", env" : "";
+  const queryOptionsParam = hydrogen ? ", options: StorefrontQueryOptions = {}" : "";
+  return `${header}
 export const API_VERSION = ${tsLiteral(plan.storefront.apiVersion)};
 
-export type StorefrontError = { message: string };
+export type StorefrontError = { message: string };${extraTypes}
 
-function required(name: string): string {
+function required(name: string${envParam}): string {
 ${readEnv}
-  if (!value) throw new Error(\`Set \${name} in the server environment\`);
+  if (!value) throw new Error(\`${missingMsg}\`);
   return value;
 }
 
 /** The Archway shop (org) this storefront serves. The Storefront token alone selects the shop for GraphQL; use this ID for Admin API calls. */
-export function archwayOrgId(): string {
-  return required("ARCHWAY_ORG_ID");
+export function archwayOrgId(${orgIdSig}): string {
+  return required("ARCHWAY_ORG_ID"${orgIdArg});
 }
 
-export async function storefrontQuery<T = unknown>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-  const base = required("ARCHWAY_API_BASE_URL").replace(/\\/+$/, "");
+export async function storefrontQuery<T = unknown>(query: string, variables: Record<string, unknown> = {}${queryOptionsParam}): Promise<T> {
+  const base = required("ARCHWAY_API_BASE_URL"${envArg}).replace(/\\/+$/, "");
   const response = await fetch(\`\${base}/api/\${API_VERSION}/graphql.json\`, {
     method: "POST",
-    headers: { "content-type": "application/json", "X-Shopify-Storefront-Access-Token": required("ARCHWAY_STOREFRONT_TOKEN") },
+    headers: { "content-type": "application/json", "X-Shopify-Storefront-Access-Token": required("ARCHWAY_STOREFRONT_TOKEN"${envArg}) },
     body: JSON.stringify({ query, variables }),
   });
   if (!response.ok) throw new Error(\`Archway Storefront API responded \${response.status}\`);
@@ -381,7 +401,7 @@ function routeFile(plan: ThemePlan, route: RoutePlan): string {
   const serverVars = Object.entries(spec.variables);
   const server = !!route.query && serverVars.every(([, v]) => v.from !== "session");
   const queryImports = server
-    ? [`import { storefrontQuery } from ${tsLiteral(importPath(file, "lib/archway-storefront.ts"))};`,
+    ? [`import { storefrontQuery${plan.target === "hydrogen" ? ", type StorefrontEnv" : ""} } from ${tsLiteral(importPath(file, "lib/archway-storefront.ts"))};`,
       `import { ${route.query} } from ${tsLiteral(importPath(file, "lib/queries.ts"))};`]
     : [];
   const sessionNote = route.query && !server
@@ -424,10 +444,11 @@ function routeFile(plan: ThemePlan, route: RoutePlan): string {
   const lines = ['import { useLoaderData } from "react-router";', 'import type { LoaderFunctionArgs } from "react-router";', ...queryImports, templateImport, ""];
   if (sessionNote) lines.push(sessionNote.trimEnd());
   if (server) {
-    const args = [...(params.length ? ["params"] : []), ...(searches.length ? ["request"] : [])];
-    lines.push(`export async function loader(${args.length ? `{ ${args.join(", ")} }` : "_args"}: LoaderFunctionArgs) {`);
+    const args = [...(params.length ? ["params"] : []), ...(searches.length ? ["request"] : []), "context"];
+    lines.push(`export async function loader({ ${args.join(", ")} }: LoaderFunctionArgs) {`);
     if (searches.length) lines.push("  const search = new URL(request.url).searchParams;");
-    lines.push(`  return { data: await storefrontQuery(${route.query}, { ${vars.join(", ")} }) };`);
+    lines.push("  const env = (context as { env?: StorefrontEnv } | undefined)?.env;");
+    lines.push(`  return { data: await storefrontQuery(${route.query}, { ${vars.join(", ")} }, { env }) };`);
   } else {
     lines.push("export async function loader(_args: LoaderFunctionArgs) {", "  return { data: null as unknown };");
   }

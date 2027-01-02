@@ -2,7 +2,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { TooltipProvider } from "../../src/components/ui/tooltip.tsx";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
@@ -27,7 +26,7 @@ const base: IndexTableProps = {
   empty: { icon: "orders", text: "Your orders will show here.", actionLabel: "Create order", actionHref: "/drafts/new" },
 } as IndexTableProps;
 
-const render = (over: Partial<IndexTableProps>) => renderToStaticMarkup(createElement(TooltipProvider, null, createElement(IndexTable, { ...base, ...over })));
+const render = (over: Partial<IndexTableProps>) => renderToStaticMarkup(createElement(IndexTable, { ...base, ...over }));
 
 describe("the metrics strip's date range is not a filter", () => {
   it("is left out of the filter query, like paging", () => {

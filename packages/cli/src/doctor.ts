@@ -1,0 +1,199 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { API_VERSION } from "./constants.ts";
+
+export type Check = { name: string; status: "ok" | "warn" | "fail" | "skip"; detail: string };
+export type DoctorOptions = {
+  apiUrl?: string; adminUrl?: string; demo?: boolean; cwd: string; env: NodeJS.ProcessEnv; nodeVersion: string; fetch: typeof fetch; timeoutMs?: number;
+  /** The release this checkout is; read from the repository's package.json when unset, null when there is none. */
+  localVersion?: string | null;
+};
+
+export const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
+
+const MODES = [
+  { label: "Docker Compose", names: ["POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD"] },
+  { label: "host Node", names: ["DATABASE_URL"] },
+];
+const RECOMMENDED = ["ARCHWAY_ADMIN_TOKEN", "ARCHWAY_ADMIN_TOKEN_ORG", "ADMIN_SESSION_SECRET"];
+
+export function httpUrl(value: string | undefined, flag: string): string {
+  let url: URL;
+  try { url = new URL(value ?? ""); } catch { throw new Error(`${flag} must be an absolute HTTP or HTTPS URL`); }
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${flag} must be an HTTP or HTTPS URL without credentials, a query or a fragment`);
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+function envValue(raw: string): string {
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    const end = raw.indexOf(quote, 1);
+    if (end > 0 && /^\s*(?:#.*)?$/.test(raw.slice(end + 1))) return raw.slice(1, end);
+  }
+  return raw.replace(/(?:^|\s)#.*$/, "").trim();
+}
+
+export function parseEnv(text: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const value = envValue(m[2]);
+    if (value) values.set(m[1], value);
+    else values.delete(m[1]);
+  }
+  return values;
+}
+
+function nodeCheck(version: string): Check {
+  const major = Number(version.replace(/^v/, "").split(".")[0]);
+  return major >= 26 ? { name: "node", status: "ok", detail: `Node ${version}` } : { name: "node", status: "fail", detail: `Node ${version}; Archway Commerce needs Node 26 or later` };
+}
+
+function envChecks(cwd: string, dotenv: Map<string, string> | null): Check[] {
+  if (!dotenv) return [{ name: ".env", status: "warn", detail: `no .env in ${cwd}; run ./scripts/quickstart.sh to create one and start the stack` }];
+  const found = MODES.filter((m) => m.names.every((n) => dotenv.has(n)));
+  const unset = RECOMMENDED.filter((n) => !dotenv.has(n));
+  const database: Check = found.length
+    ? { name: ".env", status: "ok", detail: found.map((m) => `${m.label} mode: ${m.names.join(" and ")} set`).join("; ") }
+    : { name: ".env", status: "fail", detail: "set POSTGRES_PASSWORD and POSTGRES_APP_PASSWORD for Docker Compose (./scripts/quickstart.sh writes them), or DATABASE_URL to run Node on the host" };
+  return [database, ...(unset.length ? [{ name: ".env recommended", status: "warn" as const, detail: `not set: ${unset.join(", ")}` }] : [])];
+}
+
+function hostPort(value: string | undefined, fallback: string, name: string): string {
+  const port = value ?? fallback;
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`${name} must be a port from 1 to 65535`);
+  return port;
+}
+
+function origins(o: DoctorOptions, setting: (name: string) => string | undefined) {
+  const pick = (flag: string, given: string | undefined, urlName: string, portName: string, port: string) => {
+    if (given !== undefined) return httpUrl(given, flag);
+    if (o.env[urlName]) return httpUrl(o.env[urlName], urlName);
+    return `http://127.0.0.1:${hostPort(setting(portName), port, portName)}`;
+  };
+  return {
+    apiUrl: pick("--api-url", o.apiUrl, "ARCHWAY_API_URL", "COMMERCE_PORT", "4318"),
+    adminUrl: pick("--admin-url", o.adminUrl, "ADMIN_BASE_URL", "ADMIN_PORT", "3713"),
+  };
+}
+
+type Probed = Check & { body?: unknown; code?: number; version?: string | null };
+
+async function probe(o: DoctorOptions, name: string, url: string, init: RequestInit = {}, optional = false): Promise<Probed> {
+  let res: Response;
+  try {
+    res = await o.fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs ?? 5_000) });
+  } catch (e) {
+    return { name, status: "fail", detail: `${url} did not answer (${(e as Error).message})` };
+  }
+  const version = res.headers.get("x-archway-version");
+  if (optional && res.status === 404) return { name, status: "skip", detail: `${url} is not served by this version`, code: 404, version };
+  if (!res.ok) return { name, status: "fail", detail: `${url} answered ${res.status}`, code: res.status, version };
+  const body: unknown = await res.json().catch(() => null);
+  return { name, status: "ok", detail: `${url} answered ${res.status}`, body, code: res.status, version };
+}
+
+const ROOT_PACKAGE = "@archway-ai/commerce";
+
+function repoVersion(): string | null {
+  const url = new URL("../../../package.json", import.meta.url);
+  if (!existsSync(url)) return null;
+  const pkg = JSON.parse(readFileSync(url, "utf8")) as { name?: string; version?: string };
+  return pkg.name === ROOT_PACKAGE && pkg.version ? pkg.version : null;
+}
+
+/** Orders two release versions (1.2.3, 0.1.0-beta.6): negative when a is older. */
+export function compareVersions(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [core, pre] = v.replace(/^v/, "").split("-", 2) as [string, string | undefined];
+    return { core: core.split(".").map(Number), pre: pre?.split(".") ?? [] };
+  };
+  const x = parse(a), y = parse(b);
+  for (let i = 0; i < 3; i++) if ((x.core[i] ?? 0) !== (y.core[i] ?? 0)) return (x.core[i] ?? 0) - (y.core[i] ?? 0);
+  if (!x.pre.length || !y.pre.length) return y.pre.length - x.pre.length;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i], q = y.pre[i];
+    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
+    if (p === q) continue;
+    const numeric = /^\d+$/.test(p) && /^\d+$/.test(q);
+    return numeric ? Number(p) - Number(q) : p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+export const PREBUILT_REMEDIATION = "docker compose -f docker-compose.prebuilt.yml pull && docker compose -f docker-compose.prebuilt.yml up -d";
+
+const SEMVER = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+async function engineVersionCheck(o: DoctorOptions, apiUrl: string, health: Probed, ready: Probed, playground: Probed | null): Promise<Check> {
+  const name = "engine / image version";
+  if (health.status !== "ok") return { name, status: "skip", detail: "engine /health did not answer; start the engine first" };
+  const root = await probe(o, name, `${apiUrl}/`, { headers: { accept: "application/json" } }, true);
+  const local = o.localVersion === undefined ? repoVersion() : o.localVersion;
+  const discovery = root.body && typeof root.body === "object" ? (root.body as { apiVersion?: unknown; version?: unknown }) : {};
+  const reported = [typeof discovery.version === "string" ? discovery.version.trim() : null, root.version?.trim() ?? null, ready.version?.trim() ?? null, health.version?.trim() ?? null]
+    .find((v) => v && v !== "unknown") ?? null;
+  const missing = [ready.code === 404 && "/ready", playground?.code === 404 && "/playground"].filter((p): p is string => Boolean(p));
+  const comparable = Boolean(reported && local && SEMVER.test(reported) && SEMVER.test(local));
+  const problems = [
+    ...(missing.length ? [`it answers /health but not ${missing.join(" or ")}`] : []),
+    ...(typeof discovery.apiVersion === "string" && discovery.apiVersion !== API_VERSION ? [`it serves API ${discovery.apiVersion}, this checkout ${API_VERSION}`] : []),
+    ...(comparable && compareVersions(reported!, local!) < 0 ? [`it reports version ${reported}, older than this checkout's ${local}`] : []),
+  ];
+  const advice = `The engine is older than this checkout, often a stale prebuilt Docker image. Pull the current images: ${PREBUILT_REMEDIATION}. From source, rebuild with docker compose up -d --build`;
+  if (problems.length) return { name, status: "fail", detail: `${problems.join("; ")}. ${advice}` };
+  if (comparable && compareVersions(reported!, local!) > 0) {
+    return { name, status: "warn", detail: `the engine reports version ${reported}, newer than this checkout's ${local}; update the checkout (git pull) so the CLI matches` };
+  }
+  if (!reported) {
+    return { name, status: "warn", detail: `${apiUrl}/ did not report an engine version (missing version in GET / and X-Archway-Version header); if it is an older prebuilt image, run ${PREBUILT_REMEDIATION}` };
+  }
+  const served = ["/ready", ...(playground ? ["/playground"] : [])];
+  return { name, status: "ok", detail: `serves ${served.join(", ")} at API ${API_VERSION}; engine ${reported}${local ? `; checkout ${local}` : ""}` };
+}
+
+async function playgroundCheck(o: DoctorOptions, apiUrl: string, setting: (name: string) => string | undefined): Promise<Probed | null> {
+  if (setting("NODE_ENV") === "production" && setting("ARCHWAY_ENABLE_PLAYGROUND") !== "1") return null;
+  return probe(o, "engine /playground", `${apiUrl}/playground`, { headers: { accept: "text/html" } }, true);
+}
+
+async function storefrontCheck(o: DoctorOptions, apiUrl: string): Promise<Check> {
+  const token = o.demo ? DEMO_STOREFRONT_TOKEN : o.env.ARCHWAY_STOREFRONT_TOKEN;
+  const name = "storefront graphql";
+  if (!token) return { name, status: "skip", detail: "run with --demo to query the seeded demo shop, or set ARCHWAY_STOREFRONT_TOKEN" };
+  const url = `${apiUrl}/api/${API_VERSION}/graphql.json`;
+  const answer = await probe(o, name, url, {
+    method: "POST", headers: { "content-type": "application/json", "x-shopify-storefront-access-token": token }, body: JSON.stringify({ query: "{ shop { name } }" }),
+  });
+  if (answer.status !== "ok") return { name, status: answer.status, detail: answer.detail };
+  const shop = (answer.body as { data?: { shop?: { name?: string } } } | null)?.data?.shop?.name;
+  if (!shop) return { name, status: "fail", detail: `${url} answered without data.shop.name${o.demo ? "; has the demo shop been seeded?" : ""}` };
+  return { name, status: "ok", detail: `shop "${shop}"${o.demo ? " (demo token)" : ""}` };
+}
+
+export async function doctor(o: DoctorOptions): Promise<Check[]> {
+  const path = join(o.cwd, ".env");
+  const dotenv = existsSync(path) ? parseEnv(readFileSync(path, "utf8")) : null;
+  const setting = (name: string) => o.env[name] || dotenv?.get(name);
+  const { apiUrl, adminUrl } = origins(o, setting);
+  const strip = ({ name, status, detail }: Check): Check => ({ name, status, detail });
+  const [health, ready, playground, admin, storefront] = await Promise.all([
+    probe(o, "engine /health", `${apiUrl}/health`),
+    probe(o, "engine /ready", `${apiUrl}/ready`, {}, true),
+    playgroundCheck(o, apiUrl, setting),
+    probe(o, "admin /api/health", `${adminUrl}/api/health`),
+    storefrontCheck(o, apiUrl),
+  ]);
+  const playgroundRow: Check = playground
+    ? strip(playground)
+    : { name: "engine /playground", status: "skip", detail: "NODE_ENV is production; the engine serves it only with ARCHWAY_ENABLE_PLAYGROUND=1" };
+  const version = await engineVersionCheck(o, apiUrl, health, ready, playground);
+  return [nodeCheck(o.nodeVersion), ...envChecks(o.cwd, dotenv), strip(health), strip(ready), playgroundRow, version, strip(admin), storefront];
+}
+
+const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", skip: "skip" } as const;
+
+export const formatChecks = (checks: Check[]) => checks.map((c) => `${MARK[c.status]}  ${c.name.padEnd(22)} ${c.detail}`).join("\n");

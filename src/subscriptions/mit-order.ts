@@ -28,7 +28,7 @@ import { countDiscountedCycle, discountValue, renewalDiscount } from "./discount
 import { contractLineIds } from "./drafts.ts";
 import { loadPlans } from "./plans.ts";
 import { commitStock, renewalTerms } from "./webhooks.ts";
-import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
+import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 
 type Snapshot = typeof paymentSnapshots.$inferSelect;
 type FrozenLine = Omit<SnapshotLine, "attributes"> & { sellingPlanId: string; sellingPlanLegacyId?: string };
@@ -110,9 +110,13 @@ async function snapshotInputs(tx: Tx, contract: ContractRow, tax: TaxProviderPor
   const amounts = lines.map(l => multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)));
   const subtotal = sumMinor(amounts);
   const shippingMinor = contract.deliveryPriceMinor;
-  const codes = await productTaxCodes(tx, orgId, lines.map(l => l.productId));
+  const [codes, nonTaxable] = await Promise.all([
+    productTaxCodes(tx, orgId, lines.map(l => l.productId)),
+    nonTaxableVariantIds(tx, orgId, lines.map(l => l.variantId)),
+  ]);
   const taxable = lines.map((l, i) => ({
-    reference: l.lineId, quantity: l.quantity, amountMinor: subtractMinor(amounts[i], BigInt(l.discountMinor)), ...taxCodeOf(codes.get(l.productId)),
+    reference: l.lineId, quantity: l.quantity, amountMinor: subtractMinor(amounts[i], BigInt(l.discountMinor)),
+    ...taxLineFields({ taxable: !nonTaxable.has(l.variantId), taxCode: codes.get(l.productId) }),
   }));
   if (taxable.some(l => l.amountMinor < 0n)) return null;
 

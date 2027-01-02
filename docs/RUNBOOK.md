@@ -15,8 +15,8 @@ What was proven: on 5 December 2026 sections 0 and 1, and in section 4 the unit 
 
 Rules that apply everywhere:
 
-- Secrets are used by name only. Never print a value, never paste one into a command line, never commit one. Load them into a command's environment from your secret store (for example `doppler run -p <secret-project> -c <env> --`) or a private `.env` file.
-- Local runs, the preview and CI use a Stripe sandbox account (`<stripe-sandbox-account-id>`) and `sk_test_` keys. The server and every script refuse a live key (`sk_live_`, `rk_live_`) unless `ARCHWAY_ALLOW_LIVE_STRIPE=1`, which only the owner sets, only on the production Vercel project and the `prd` secret config, never in dev, preview or CI (`docs/launch/live-money-checklist.md` 1.5). A deployment is live when `VERCEL_ENV` or `NODE_ENV` says production or its key is a live one; a live deployment ignores the dev-only switches, refuses to start without `ARCHWAY_SECRETS_KEY` or `CRON_SECRET` or with an address or customer secret that is set but wrong, and logs at error level what a shop may store instead (6, Start-up check, where a Vercel preview is never live unless its Stripe key is). If a key does not start with `sk_test_` and you were not told it is the live one, stop.
+- Secrets are used by name only. Never print a value, never paste one into a command line, never commit one. Load them into a command's environment from your secret store or a private `.env` file (for example with `node --env-file=.env` or your shell environment).
+- Local runs, the preview and CI use a Stripe sandbox account (`<stripe-sandbox-account-id>`) and `sk_test_` keys. The server and every script refuse a live key (`sk_live_`, `rk_live_`) unless `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` (or the legacy Stripe-only `ARCHWAY_ALLOW_LIVE_STRIPE=1` when `ARCHWAY_ALLOW_LIVE_PAYMENTS` is unset), which only the owner sets, only on the production environment and secret config, never in dev, preview or CI (`docs/launch/live-money-checklist.md` 1.5). A deployment is live when `VERCEL_ENV` or `NODE_ENV` says production or its key is a live one; a live deployment ignores the dev-only switches, refuses to start without `ARCHWAY_SECRETS_KEY` or `CRON_SECRET` or with an address or customer secret that is set but wrong, and logs at error level what a shop may store instead (6, Start-up check, where a Vercel preview is never live unless its Stripe key is). If a key does not start with `sk_test_` and you were not told it is the live one, stop.
 - A person, or the nightly CI job, enters card details on the checkout page. Scripts and agents stop before paying and expire the session instead.
 - Preview deploys and the preview aliases are routine; do them as the sections below say. A production deploy, a production environment variable, the live-key flag, and a merge to `main` of a client-owned repository need the owner's go-ahead. The first live-money steps are in `docs/launch/live-money-checklist.md`.
 
@@ -29,7 +29,7 @@ Install these once. The "tested with" column is what this runbook was last prove
 | Node | 26.8.2 (26.14.0 was also installed) | Both repositories pin `26` in `.nvmrc`; any 26.x works. Use nvm (`nvm install 26`) or fnm. |
 | pnpm | 12.23.0 | Root `package.json` pins it in `packageManager`. The Node 26 build from nvm has no Corepack (its `bin` holds only `node`, `npm` and `npx`), so install pnpm directly: `npm install -g pnpm@12.23.0`. |
 | Docker | 29.10.1 | Docker Desktop or OrbStack. The daemon must be running. |
-| Secret manager CLI (optional) | e.g. Doppler 3.77.1 | Supply environment variables from your secret store (project `<secret-project>`, config `dev`) or a private `.env` file. |
+| Secret manager or `.env` (optional) | any | Supply environment variables from your secret store or a private `.env` file (`chmod 600 .env`). |
 | Stripe CLI | 1.56.0 | Used for the webhook listener and to expire sessions. No `stripe login` is needed: the runbook passes the sandbox key from the environment. |
 | Vercel CLI | 64.5.0 | Only for deploys (Part 4). `vercel login` once, team `<vercel-team>`. |
 | GitHub CLI (optional) | 2.106.1 | Optional (`gh auth login`) for cloning or PR workflows; `Archway-AI/archway-commerce` is public. |
@@ -39,11 +39,11 @@ Check them:
 
 ```sh
 node --version && pnpm --version && docker info --format 'docker {{.ServerVersion}}' && stripe --version && gh auth status 2>&1 | head -3
-# If using Doppler, verify your project/config exposes STRIPE_SECRET_KEY (prints 1, never a value):
-doppler secrets --project <secret-project> --config dev --only-names | grep -c STRIPE_SECRET_KEY
+# Verify your environment or private .env defines STRIPE_SECRET_KEY (prints 1, never a value):
+test -n "${STRIPE_SECRET_KEY:-}" && echo 1 || echo 0
 ```
 
-The last line must print `1`. It prints a count, never a value.
+The last line must print `1` once your secret environment is loaded. It prints a flag, never a value.
 
 ## 1. From a clean machine to the checkout page
 
@@ -102,7 +102,7 @@ The check uses TCP (`-h 127.0.0.1`) on purpose. During first start the image run
 
 ### 1.5 Create the database and seed it
 
-`db:reset` drops and recreates the database named in `DATABASE_URL`, then loads `db/*.sql`. `PG_CONTAINER` tells it which container to use. The seed reads the public mock.shop catalog by default. Set `MOCKSHOP_SNAPSHOT` to the path of a saved `Snapshot` JSON file to seed offline. Use the same snapshot for the test suite and the conformance server. The seed reads the committed Cloudinary image map and can run twice on the same database.
+`db:reset` drops and recreates the database named in `DATABASE_URL`, then loads `db/*.sql`. `PG_CONTAINER` tells it which container to use. The seed reads the public mock.shop catalog by default. Set `MOCKSHOP_SNAPSHOT` to the path of a saved `Snapshot` JSON file to seed offline. Use the same snapshot for the test suite and the conformance server. By default, the seed generates self-hosted SVG demo placeholder URLs under `/media/demo/...svg` (or uses an external image mapping via `CLOUDINARY_MAP_PATH` / `ARCHWAY_ORACLE_DIR`) and can run twice on the same database.
 
 ```sh
 cd "$WORK/commerce"
@@ -114,11 +114,11 @@ The seed creates one org (`$ORG_ID`, "Archway Demo"), the catalog, stock of 25 p
 
 ### 1.6 Start the API
 
-Your secret store (or private `.env`) supplies the Stripe keys, the webhook secret, the admin token and the cron secret. The settings from 1.1 reach the server because they are exported. The `dev` secret config holds none of them, so nothing is overridden. For the names the secret store does hold (`STRIPE_*`, `ARCHWAY_ADMIN_TOKEN`, `CRON_SECRET`, `SHOPIFY_WEBHOOK_SECRET`), `doppler run` wins over a value you set yourself; pass `--preserve-env=NAME` to keep your own for a run.
+Your secret store or private `.env` file supplies the Stripe keys, the webhook secret, the admin token and the cron secret. The settings from 1.1 reach the server because they are exported. Load your private `.env` with `node --env-file=.env` (or wrap the command with your secret manager CLI):
 
 ```sh
 cd "$WORK/commerce"
-nohup doppler run -p <secret-project> -c dev -- env PORT="$API_PORT" node src/server.ts > "$WORK/run/api.log" 2>&1 &
+nohup env PORT="$API_PORT" node --env-file=.env src/server.ts > "$WORK/run/api.log" 2>&1 &
 echo $! > "$WORK/run/api.pid"
 until curl -fsS "$ARCHWAY_PUBLIC_URL/health" >/dev/null 2>&1; do sleep 1; done
 curl -s "$ARCHWAY_PUBLIC_URL/api/2026-10/graphql.json" -H 'content-type: application/json' \
@@ -127,13 +127,16 @@ curl -s "$ARCHWAY_PUBLIC_URL/api/2026-10/graphql.json" -H 'content-type: applica
 
 The last command prints `{"data":{"shop":{"name":"Mock.shop"}}}`. Server logs are one JSON object per line in `$WORK/run/api.log`.
 
+`GET $ARCHWAY_PUBLIC_URL/ready` answers `{"ok":true}` once the engine can query PostgreSQL and `503` when it cannot. `GET $ARCHWAY_PUBLIC_URL/` lists every public endpoint, and `GET $ARCHWAY_PUBLIC_URL/playground` opens a GraphQL explorer outside production. `pnpm doctor --api-url "$ARCHWAY_PUBLIC_URL"` runs these checks together with the admin app's.
+
 ### 1.7 Forward Stripe webhooks
 
-Stripe cannot reach your laptop, so the Stripe CLI listens to the sandbox and posts each event to your server. The key goes in as `STRIPE_API_KEY` (not `--api-key`, which would show in `ps`). Doppler's `STRIPE_WEBHOOK_SECRET` is the signing secret this listener uses, so the server verifies events without further setup.
+Stripe cannot reach your laptop, so the Stripe CLI listens to the sandbox and posts each event to your server. The key goes in as `STRIPE_API_KEY` (not `--api-key`, which would show in `ps`). Keep `STRIPE_WEBHOOK_SECRET` in your `.env` (or secret store) aligned with the listener's signing secret so the server verifies events without further setup.
 
 ```sh
 cd "$WORK"
-nohup doppler run -p <secret-project> -c dev -- sh -c 'case "$STRIPE_SECRET_KEY" in sk_test_*) ;; *) echo "not a sandbox key" >&2; exit 1;; esac
+nohup sh -c 'set -a && . "$WORK/commerce/.env" && set +a
+  case "$STRIPE_SECRET_KEY" in sk_test_*) ;; *) echo "not a sandbox key" >&2; exit 1;; esac
   STRIPE_API_KEY="$STRIPE_SECRET_KEY" exec stripe listen --forward-to "$WEBHOOK_URL" \
   --events checkout.session.completed,checkout.session.expired,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,payment_intent.payment_failed,payment_intent.succeeded,payment_intent.canceled,charge.succeeded,charge.refunded,refund.updated,refund.failed,charge.refund.updated' \
   > "$WORK/run/stripe-listen.log" 2>&1 &
@@ -159,7 +162,7 @@ echo $! > "$WORK/run/shop.pid"
 until curl -fs -o /dev/null "$ARCHWAY_STOREFRONT_URL/"; do sleep 1; done; echo "storefront up"
 ```
 
-The first request compiles the home page, which takes several seconds. Next rewrites the tracked file `AGENTS.md` when it starts. Run `git checkout AGENTS.md` before you commit anything in this clone.
+The first request compiles the home page, which takes several seconds.
 
 ### 1.9 Shop, reach the checkout page, then stop before paying
 
@@ -170,7 +173,7 @@ A person can now pay with the Stripe test card `4242 4242 4242 4242`, any future
 ```sh
 cd "$WORK"
 export SQL="select stripe_session_id from base.cm__checkouts where status = 'open' and stripe_session_id is not null order by created_at"
-doppler run -p <secret-project> -c dev -- sh -c '
+sh -c 'set -a && . "$WORK/commerce/.env" && set +a
   docker exec "$PG_CONTAINER" psql -U postgres -d commerce -At -c "$SQL" | while read -r sid; do
     echo "expiring $sid"
     STRIPE_API_KEY="$STRIPE_SECRET_KEY" stripe checkout sessions expire "$sid" | grep -E "^  \"(id|status)\""
@@ -205,7 +208,7 @@ In `elements` mode the page's only script is `checkout.js` (it imports `analytic
 
 **Address autocomplete (opt-in).** `checkout.addressAutocomplete` (Settings > Payment provider credentials, or `CHECKOUT_ADDRESS_AUTOCOMPLETE=true`) is off by default. On, a page that collects a delivery address gets one more slot above its own Delivery fields, `#address-element`, where `checkout.js` mounts Stripe's shipping Address Element (`createShippingAddressElement`) for its address search. A complete address from it fills the page's own fields; those fields stay, are checked as typed ones are, and are what goes to the Session through `updateShippingAddress`. An element that cannot be made or mounted leaves the fields as the whole form. Only then does the page policy allow `https://maps.googleapis.com` (script-src and connect-src), which the element's autocomplete loads; with the setting off the policy does not name it. Not proven offline: that Stripe's autocomplete shows suggestions on this page, and that the Session accepts `updateShippingAddress` while the element is mounted. Check both in a browser with a test-mode key before turning it on for a shop.
 
-**Vercel toolbar on previews.** Vercel injects its Live feedback script (`https://vercel.live/_next-live/feedback/feedback.js`) into preview deployments. The checkout page policy does not list `vercel.live`, so the browser blocks it and logs a Content-Security-Policy violation in the console. That is expected and harmless to the checkout, and the policy is deliberately not widened for it. `vercel.json` has no option for the toolbar (checked against Vercel's documentation), so to silence it, turn it off in the Vercel dashboard: project `archway-commerce-api`, Settings, General, Vercel Toolbar, set Pre-Production Deployments to Off (or set it for the whole team under Team Settings). This is not done from the repository.
+**Vercel toolbar on previews.** Vercel injects its Live feedback script (`https://vercel.live/_next-live/feedback/feedback.js`) into preview deployments. The checkout page policy does not list `vercel.live`, so the browser blocks it and logs a Content-Security-Policy violation in the console. That is expected and harmless to the checkout, and the policy is deliberately not widened for it. `vercel.json` has no option for the toolbar (checked against Vercel's documentation), so to silence it, turn it off in the Vercel dashboard: open your API project, Settings, General, Vercel Toolbar, set Pre-Production Deployments to Off (or set it for the whole team under Team Settings). This is not done from the repository.
 
 Set it for one run by adding `CHECKOUT_UI=hosted` to the `env` in step 1.6: `... -- env PORT="$API_PORT" CHECKOUT_UI=hosted node src/server.ts`. Without a Stripe key the checkout and webhook routes answer 503 and the Storefront API still works. `CHECKOUT_SHIPPING_COUNTRIES` (a comma list such as `CA,US`) limits where the checkout ships; it defaults to the shop's own country.
 
@@ -245,16 +248,16 @@ All under `/admin/v1/orgs/:orgId`, every write a governed action (`cm.<area>.<ve
 The orders page: open `$ARCHWAY_PUBLIC_URL/admin/orders`, paste an owner's or staff member's key (not the shared token, not an agent's key) into the sign-in form; the page shows that key's own shop and ends the session when the key is revoked, and the page lists orders (50 per page, filter by payment status and date). Press an order number for its lines, payments, refunds and any "needs attention" reason. The page only reads. Five wrong tokens in ten minutes from one address pause sign-in for that address (the answer is 429 with `Retry-After`). Failures from other addresses never refuse a correct token. Copy the token without showing it:
 
 ```sh
-doppler run -p <secret-project> -c dev -- sh -c 'printf %s "$ARCHWAY_ADMIN_TOKEN" | pbcopy'
+(set -a && . "$WORK/commerce/.env" && set +a && printf %s "$ARCHWAY_ADMIN_TOKEN" | pbcopy)
 ```
 
 The same data as JSON, with the token as a bearer header:
 
 ```sh
-doppler run -p <secret-project> -c dev -- sh -c 'curl -s -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" "$ARCHWAY_PUBLIC_URL/admin/v1/orgs/$ORG_ID/orders?limit=5"'
+(set -a && . "$WORK/commerce/.env" && set +a && curl -s -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" "$ARCHWAY_PUBLIC_URL/admin/v1/orgs/$ORG_ID/orders?limit=5")
 ```
 
-The catalog write API (create and update products, collections, pages, variants and stock) is under `/admin/v1/orgs/:orgId/...` with the same bearer token. Updates carry the `expectedVersion` the caller read, and a stale one answers 409. The routes are in `src/admin/routes.ts`. A committed write queues a Shopify-shaped webhook that tells the storefront to refresh its caches. It needs `ARCHWAY_STOREFRONT_WEBHOOK_URL` (the storefront's `/api/webhooks/shopify`) and `SHOPIFY_WEBHOOK_SECRET` (the same value on both sides). Without them the rows wait. Locally the first is `http://127.0.0.1:$SHOP_PORT/api/webhooks/shopify` (add it to the `env` in 1.6), and the secret is `SHOPIFY_WEBHOOK_SECRET` in both places. Write it into the storefront's `.env.local` without showing it: `doppler run -p <secret-project> -c dev -- sh -c 'printf "SHOPIFY_WEBHOOK_SECRET=%s\n" "$SHOPIFY_WEBHOOK_SECRET" >> .env.local'` from `$WORK/shop`. This path was not exercised when the runbook was proven.
+The catalog write API (create and update products, collections, pages, variants and stock) is under `/admin/v1/orgs/:orgId/...` with the same bearer token. Updates carry the `expectedVersion` the caller read, and a stale one answers 409. The routes are in `src/admin/routes.ts`. A committed write queues a Shopify-shaped webhook that tells the storefront to refresh its caches. It needs `ARCHWAY_STOREFRONT_WEBHOOK_URL` (the storefront's `/api/webhooks/shopify`) and `SHOPIFY_WEBHOOK_SECRET` (the same value on both sides). Without them the rows wait. Locally the first is `http://127.0.0.1:$SHOP_PORT/api/webhooks/shopify` (add it to the `env` in 1.6), and the secret is `SHOPIFY_WEBHOOK_SECRET` in both places. Write it into the storefront's `.env.local` without showing it: `(set -a && . "$WORK/commerce/.env" && set +a && printf "SHOPIFY_WEBHOOK_SECRET=%s\n" "$SHOPIFY_WEBHOOK_SECRET" >> .env.local)` from `$WORK/shop`. This path was not exercised when the runbook was proven.
 
 The admin list reads take `?first=N&after=<nextCursor>`, Shopify's names (`limit` and `cursor` work too), at most 100 a page (250 for gift cards), in id order (newest first for gift cards and returns), answered with `pageInfo: { hasNextPage, nextCursor }`. Each filters by the org first and walks the table's primary key. The reads are `GET /products`, `/products/:id`, `/inventory`, `/customers`, `/customers/:id`, `/articles`, `/articles/:id`, `/gift-cards`, `/returns` and `/keys`. A gift card shows the last four characters of its code, never the code. `GET /gift-cards?status=` takes `active`, `disabled` or `expired`: `active` leaves out an enabled card whose `expires_at` is at or before now, the rule redemption uses, and `expired` lists only those. `/keys` is for owners and shows each key's kind, role, status and scopes, never the key (the database keeps only its hash), so a key has no prefix of its own beyond `cmk_`. `GET /products/:id/activity` lists the governance ledger's latest receipt for each request about that product or its variants, newest first, at most 100, for a person's key only (an agent key gets 403).
 
@@ -276,9 +279,9 @@ The mode is read once, at start, and logged (`governance.mode`). Base has not sh
 **Who is calling.** A key from `scripts/gov-keys.ts`, or the shared token. A key is a person (owner or staff) or an agent that acts for one named person. Only its sha256 is stored. It belongs to one org, may expire, and can be revoked (revoking a person revokes the agents that act for them).
 
 ```sh
-doppler run -p <secret-project> -c dev -- node scripts/gov-keys.ts create --org $ORG_ID --kind person --role owner --display "Store Owner"
-doppler run -p <secret-project> -c dev -- node scripts/gov-keys.ts create --org $ORG_ID --kind agent --on-behalf-of <person key id> --display "Pricing bot" --expires-in-days 30
-doppler run -p <secret-project> -c dev -- node scripts/gov-keys.ts list --org $ORG_ID
+node --env-file=.env scripts/gov-keys.ts create --org $ORG_ID --kind person --role owner --display "Store Owner"
+node --env-file=.env scripts/gov-keys.ts create --org $ORG_ID --kind agent --on-behalf-of <person key id> --display "Pricing bot" --expires-in-days 30
+node --env-file=.env scripts/gov-keys.ts list --org $ORG_ID
 ```
 
 The new key is printed once. Send it as `Authorization: Bearer cmk_...`.
@@ -332,11 +335,11 @@ All commands below run in `$WORK/commerce` with Node 26 and the settings from 1.
 
 | Check | Command | What it proves |
 | --- | --- | --- |
-| Unit and integration | `pnpm test` | 16 test files, including the drift test (the SQL against `src/db/schema.ts`), checkout, webhooks, admin, orders, email. |
+| Unit and integration | `pnpm test` | 1,000+ test files across `src/`, `scripts/`, `apps/`, and `packages/`, including the schema drift test (`db/schema.sql` against `src/db/schema.ts`), checkout, webhooks, admin, orders, and email. |
 | Types | `pnpm typecheck` | |
-| Conformance | `pnpm conformance` | Replays every recorded non-cart Storefront request against a running, seeded API and compares each answer with Shopify's. |
-| Events conformance | `pnpm conformance:events` | Replays 111 real Shopify answers (from the dev store) against an engine loaded with the same catalogue. Fails on any difference not listed, with a reason, in `conformance/events/allowances.ts`. |
-| Cart flow | see below | Replays the recorded cart mutations in order on a database of its own. |
+| Conformance | `pnpm conformance` | Replays the recorded non-cart Storefront oracle fixtures against a running, seeded API when `ARCHWAY_ORACLE_DIR` is set. |
+| Events conformance | `pnpm conformance:events` | Replays recorded Shopify event answers (when `ARCHWAY_ORACLE_DIR` is set) against an engine loaded with the same catalogue. Fails on any difference not listed, with a reason, in `conformance/events/allowances.ts`. |
+| Cart flow | see below | Replays the 7 committed cart fixtures (and all 15 `Cart*` fixtures with `ARCHWAY_ORACLE_DIR`) in order on a database of its own. |
 | Pressure | `pnpm pressure` | Money and stock under races, double clicks and replays. |
 | Invariants | `pnpm invariants` | Read-only check of the money and stock rules on a database. |
 | End to end | storefront `pnpm e2e` | A guest journey in a real browser. |
@@ -350,7 +353,7 @@ It copies each database from a template and runs half as many files at once as t
 cd "$WORK/commerce" && pnpm test
 ```
 
-The output is long and noisy. Look at the summary at the end: `pass 204`, `fail 0` (204 tests at the time of writing).
+The output is long and noisy. Look at the summary at the end: `fail 0` across all 1,000+ test files.
 
 ### Conformance
 
@@ -422,16 +425,9 @@ Without `E2E_STRIPE_PAY=1` it reports `36 passed` and `3 skipped`; with it, `39 
 
 Each run opens one Stripe sandbox session and leaves it open. Expire it as in 1.9. Against a protected preview, add `VERCEL_AUTOMATION_BYPASS_SECRET` and `VERCEL_AUTOMATION_BYPASS_SECRET_API` (see section 6). Every run, paid or not, holds two units of the Men's T-shirt (Olive, Medium) for 30 minutes per checkout it opens, and a paid run buys two. The preview runs no cron, so holds end only when their Stripe session expires. The seed has 25 units, so a few runs close together exhaust it: the cart then quietly cuts the quantity to what is left (Shopify's `MERCHANDISE_NOT_ENOUGH_STOCK` warning, which vercel/shop does not show) and the "changes the quantity" step fails. That happened on 6 Dec; the preview variant was restocked to 10,000 with `PUT /admin/v1/orgs/<org>/variants/<id>/stock` (`{"onHand":10000,"reason":"received"}`, `?expectedVersion=<version>`).
 
-### Browser checks by an agent
+### Automated browser verification
 
-Use `agent-browser` with a session of your own on every command, and close it at the end:
-
-```sh
-S=$(agent-browser session id --scope worktree --prefix myname)
-agent-browser --session "$S" open "$ARCHWAY_STOREFRONT_URL/"
-agent-browser --session "$S" snapshot -i
-agent-browser --session "$S" close
-```
+Use Playwright (`pnpm e2e` in your storefront or `scripts/verify-hydrogen` against a local engine) for repeatable headless browser checks, and always close browser contexts after the run.
 
 ## 5. Reconcile
 
@@ -439,7 +435,7 @@ agent-browser --session "$S" close
 
 ```sh
 cd "$WORK/commerce"
-doppler run -p <secret-project> -c dev -- node scripts/reconcile-stripe.ts --org "$ORG_ID" --since 2026-12-05
+node --env-file=.env scripts/reconcile-stripe.ts --org "$ORG_ID" --since 2026-12-05
 ```
 
 The sandbox is shared by every deployment, so each Checkout Session and payment carries two tags in its Stripe metadata: `archway_env` (`local`, `preview`, `production`, or the value of `ARCHWAY_ENV`) and `archway_host` (the host of that server's `ARCHWAY_PUBLIC_URL`). Reconcile compares only objects tagged for its own environment, and says how many it left out. The environment defaults to `local`, so for a preview database pass it:
@@ -462,7 +458,7 @@ What a run compares, for each shop this deployment serves, over the last 48 hour
 
 - Stripe's complete sessions and its succeeded charges, tagged for this deployment's environment and host: a payment no order owns is a finding.
 - Stripe's refunds and disputes created in the window, whatever the age of the payment: each is mapped to its order (by payment intent, an order edit's payment intent, or charge) and the order is compared. That is how a refund or dispute made in the Stripe Dashboard today on last month's order, or one whose webhook was lost, is seen. A refund that names no payment intent and whose charge belongs to an order edit's payment is not mapped from the list (the order is compared when it changes or holds a finding).
-- Each order placed or changed in the window, each order the refunds and disputes above point at, and each order that still has an open finding. Only orders Stripe can hold a payment for: a Checkout session or invoice, or a succeeded Stripe sale (an order edit's payment; such an order has no session to find, so a missing session is not a difference for it). Before a difference is kept the order is read from Commerce once more: a webhook that booked the refund while Stripe was being read leaves no finding. Stripe is read for that order only, through the Stripe port: its session, its charges, each charge's refunds, its disputes, its invoice and its Stripe Tax transactions. It compares the captured amount, every refund (its amount and its status), the refunded total, disputes, and the tax: the order's tax against Stripe Tax, and each refund's tax reversal and correction. The amount of a reversal is compared only for a flat refund (no order lines, and no gift card refund on the order); until the tax lane (#39) joins, any other refund's reversal is checked for existing, not for its amount.
+- Each order placed or changed in the window, each order the refunds and disputes above point at, and each order that still has an open finding. Only orders Stripe can hold a payment for: a Checkout session or invoice, or a succeeded Stripe sale (an order edit's payment; such an order has no session to find, so a missing session is not a difference for it). Before a difference is kept the order is read from Commerce once more: a webhook that booked the refund while Stripe was being read leaves no finding. Stripe is read for that order only, through the Stripe port: its session, its charges, each charge's refunds, its disputes, its invoice and its Stripe Tax transactions. It compares the captured amount, every refund (its amount and its status), the refunded total, disputes, and the tax: the order's tax against Stripe Tax, and each refund's tax reversal and correction. The amount of a reversal is compared only for a flat refund (no order lines, and no gift card refund on the order); other refunds check that the reversal exists.
 - Stripe lists no tax transactions, so a reversal made at Stripe that Commerce has no id for cannot be found from here.
 
 Each difference is a finding in `cm__reconcile_findings`: its kind, the order, the Stripe object id, Commerce's figure and Stripe's figure, first seen, last seen. The first run that sees it opens it, each later run that still sees it moves `last_seen_at`, and the first later run that read the order and found the two sides equal sets `resolved_at`. Rows are never deleted; the same difference coming back is a new row. An order with an open finding carries a "Payments check: N differences with Stripe" segment in its review flag (`attention_reason`), removed when the last one resolves. A payment Stripe has already paid back in full is not a finding, because no order is owed for money the shopper has again. A finding for a payment no order owns is resolved when a later run lists that session and finds an order, or when an order now holds that session or charge id, or its payment intent (its own, or an order edit's payment booked in `cm__payment_transactions`); a finding whose session has left the 48 hour window and has no order stays open.
@@ -511,13 +507,13 @@ The poller also alerts if `lastReconcileAt` is `null` or more than 36 hours old.
 
 The script exits 0 when healthy, 1 with one line per breached rule, and 2 for a failed request, a non-2xx response, or invalid input or response data. It prints statuses and rule results without printing secrets or the response body.
 
-The **Preview health poll** workflow runs every five minutes and on manual dispatch against `vars.PREVIEW_API_URL`. Set the repository secret `PREVIEW_CRON_SECRET` to the preview API's cron bearer. The workflow uses the preview bypass secret when available. Set repository variables `PREVIEW_HEALTH_ATTENTION_BASELINE` and `PREVIEW_HEALTH_DECLINE_THRESHOLD` to configure the alert limits. A failed run means a rule was breached or the poll failed. See the launch checklist for production monitoring and paging. [Monitoring and alerting](launch/live-money-checklist.md#7-monitoring-and-alerting-b4)
+The **Preview health poll** workflow (`.github/workflows/health-poll.yml`) runs on manual `workflow_dispatch` only against `vars.PREVIEW_API_URL` (scheduled runs are disabled on the public repository). Set the repository secret `PREVIEW_CRON_SECRET` (or `CRON_SECRET`) to the preview API's cron bearer. The workflow uses `secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API` when available. Set repository variables `PREVIEW_HEALTH_ATTENTION_BASELINE` and `PREVIEW_HEALTH_DECLINE_THRESHOLD` to configure the alert limits. A failed run means a rule was breached or the poll failed. See the launch checklist for production monitoring and paging. [Monitoring and alerting](launch/live-money-checklist.md#7-monitoring-and-alerting-b4)
 
 **A kept event.** The webhook keeps an event it could not process (`cm__provider_events`, `processed_at` empty, the reason in `last_error`). List them, then replay them oldest first through the webhook's own code:
 
 ```sh
-doppler run -p <secret-project> -c dev -- node scripts/replay-stripe-events.ts --dry-run
-doppler run -p <secret-project> -c dev -- node scripts/replay-stripe-events.ts [--org "$ORG_ID"] [--limit 100]
+node --env-file=.env scripts/replay-stripe-events.ts --dry-run
+node --env-file=.env scripts/replay-stripe-events.ts [--org "$ORG_ID"] [--limit 100]
 ```
 
 An event that fails again stays kept, with the new reason on its line, and the run goes on. Exit code 1 means at least one failed. `--event <evt_id>` (repeatable) runs exactly those events and ignores `--limit`, the cooldown and the attempt limit. Without it, an event that failed a replay less than `--cooldown-minutes` ago (default 15) or has failed `--max-attempts` replays (default 5) is printed as skipped, so events that keep failing cannot hold back the ones behind them.
@@ -525,7 +521,7 @@ An event that fails again stays kept, with the new reason on its line, and the r
 **Paid, but no order.** The sweep reports a session Stripe shows as paid but with no order as `paid` (the cron route) or `PAID WITHOUT AN ORDER` (the script), by session id, and keeps its hold. Make the order from Stripe's own record of the session. Nothing is made unless Stripe says the session is complete and paid and names that checkout.
 
 ```sh
-doppler run -p <secret-project> -c dev -- node scripts/recover-checkout.ts --org "$ORG_ID" cs_test_...
+node --env-file=.env scripts/recover-checkout.ts --org "$ORG_ID" cs_test_...
 curl -s -X POST -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" "$ARCHWAY_PUBLIC_URL/admin/v1/orgs/$ORG_ID/checkouts/cs_test_.../recover"
 ```
 
@@ -575,7 +571,7 @@ The sweep ends the Stripe sessions of checkouts that a payment marked for closur
 
 ### Upgrading a database that ran round-one code
 
-Skip this on the preview: it never had round-one sessions in flight (the review accepted that, N4). It matters for any database that served round-one code to real shoppers before it gets the round-two code. Round one could mark a sibling checkout expired in the database before Stripe ended its session. If the upgrade lands in that gap, the round-two sweep does not look at a checkout that is already `expired` and unmarked, so its Stripe session stays payable until Stripe's own expiry, 31 minutes after it was created.
+Skip this on a preview with no round-one sessions in flight. It matters for any database that served round-one code to real shoppers before it gets the round-two code. Round one could mark a sibling checkout expired in the database before Stripe ended its session. If the upgrade lands in that gap, the round-two sweep does not look at a checkout that is already `expired` and unmarked, so its Stripe session stays payable until Stripe's own expiry, 31 minutes after it was created.
 
 Drain those sessions before you upgrade. Stop sending shoppers to checkout (or wait 31 minutes after the last round-one checkout was created), then list the sessions that are expired in the database but may still be open at Stripe, and expire each one that Stripe reports `open`:
 
@@ -588,10 +584,10 @@ An empty list, or a list where Stripe reports every session `expired` or `comple
 
 ### Deployment Protection and the bypass secrets
 
-Both previews sit behind Vercel Deployment Protection. Each project has a "Protection Bypass for Automation" secret. Store them in your `dev` secret config as `VERCEL_AUTOMATION_BYPASS_SECRET_API` and `VERCEL_AUTOMATION_BYPASS_SECRET_SHOP`. A request gets through with the header `x-vercel-protection-bypass: <secret>` for that project's host. Send a secret only to its own host. For a browser, send the bypass header together with `x-vercel-set-bypass-cookie: true` on the first request: that sets a cookie (`_vercel_jwt`) for the rest of the session. In agent-browser: `agent-browser --session "$S" open <url> --headers '{"x-vercel-protection-bypass":"<secret>","x-vercel-set-bypass-cookie":"true"}'`. A saved browser state that holds the cookie is a credential. Do not paste a secret into a shared transcript.
+Both previews sit behind Vercel Deployment Protection. Each project has a "Protection Bypass for Automation" secret. Store them in your secret store or private `.env` as `VERCEL_AUTOMATION_BYPASS_SECRET_API` and `VERCEL_AUTOMATION_BYPASS_SECRET_SHOP`. A request gets through with the header `x-vercel-protection-bypass: <secret>` for that project's host. Send a secret only to its own host. For a browser, send the bypass header together with `x-vercel-set-bypass-cookie: true` on the first request: that sets a cookie (`_vercel_jwt`) for the rest of the session. A saved browser state that holds the cookie is a credential. Do not paste a secret into a shared transcript.
 
 ```sh
-doppler run -p <secret-project> -c dev -- sh -c 'curl -s -o /dev/null -w "%{http_code}\n" -H "x-vercel-protection-bypass: $VERCEL_AUTOMATION_BYPASS_SECRET_API" https://<api-preview-host>/health'
+(set -a && . "$WORK/commerce/.env" && set +a && curl -s -o /dev/null -w "%{http_code}\n" -H "x-vercel-protection-bypass: $VERCEL_AUTOMATION_BYPASS_SECRET_API" https://<api-preview-host>/health)
 ```
 
 It prints `200`.
@@ -632,7 +628,7 @@ A blank value counts as not set. A loopback host is `localhost` and any `*.local
 
 Set a variable with `vercel env add NAME preview`, giving the value on standard input, never as an argument. List names with `vercel env ls`. Its table also prints values for plain (non-secret) variables, so do not paste its output anywhere shared.
 
-API project (`archway-commerce-api`), environment Preview:
+API project (`<api-project>`), environment Preview:
 
 | Name | Purpose |
 | --- | --- |
@@ -641,7 +637,7 @@ API project (`archway-commerce-api`), environment Preview:
 | `ARCHWAY_PUBLIC_URL` | `https://<api-preview-host>`, used to build checkout and thank-you links and the environment tag's host |
 | `ARCHWAY_STOREFRONT_URL` | the storefront alias, for the checkout page's links back |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY` | Stripe sandbox keys |
-| `STRIPE_WEBHOOK_SECRET` | signing secret of the preview's own Stripe webhook endpoint, not the CLI listener's (the two differ; Doppler `dev` keeps the endpoint's as `STRIPE_WEBHOOK_SECRET_PREVIEW`) |
+| `STRIPE_WEBHOOK_SECRET` | signing secret of the preview's own Stripe webhook endpoint, not the CLI listener's (the two differ; keep the preview endpoint's value separate from your local listener's) |
 | `ARCHWAY_ADMIN_TOKEN` | the shared admin token: reads one shop's admin API (see `ARCHWAY_ADMIN_TOKEN_ORG`, `ARCHWAY_ADMIN_TOKEN_WRITES`) |
 | `CRON_SECRET` | bearer token for the `/internal/...` routes |
 | `ARCHWAY_STOREFRONT_WEBHOOK_URL` | the storefront's `/api/webhooks/shopify` |
@@ -672,15 +668,15 @@ node --env-file=.env.preview.local scripts/db-migrate-remote.ts --expect-db <db 
 rm .env.preview.local
 ```
 
-After a run, the ledger lists every file in `db/`: at the time of this note that is `0000_scratch_core.sql` to `0005_sweep_retry.sql`, six rows, and the preview database is expected to be at `0005` (a file added later, such as `0006`, moves that line; the dry run names what is pending). Check it with the direct connection: `psql "$DATABASE_URL_UNPOOLED" -c "select name, applied_at from base.cm__schema_migrations order by name"`, and compare the names with `ls db/`. The pilot gate needs the ledger through `0005` before a paid test.
+After a run, the ledger lists every numbered migration in `db/`: **289 core migrations** through `0944_rls_org_helper_and_table_comments.sql` (plus installed module migrations such as `examples/loyalty/migrations/`). Check it with the direct connection: `psql "$DATABASE_URL_UNPOOLED" -c "select name, applied_at from base.cm__schema_migrations order by name"`, and compare the names with `ls db/[0-9]*.sql`.
 
 The first run with `--dry-run` prints what it would adopt and apply, and changes nothing. The second prints `target ok`, then one `applied <file>` line per file (`adopted` for the two files of a database that was built before the ledger), then the seed output if you passed `--seed`. There is no `--no-seed` flag: the script does not seed by default, and an unknown flag is an error. Run it with the direct connection only. Never point it at a database you did not create for this app.
 
 #### Tenant row-level security
 
-Forced tenant row-level security is active by default on Docker Compose (`db-init`), local resets, and test templates via `db/activation/tenant_rls.sql`. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below after the core and loyalty migrations.
+Forced tenant row-level security is active by default on Docker Compose (`db-init` runs `scripts/db-bootstrap-runtime.ts`, and `app` boots as `NOSUPERUSER NOBYPASSRLS` `commerce_app` with `ARCHWAY_REQUIRE_TENANT_RLS=1`), local resets, and test templates via `db/activation/tenant_rls.sql`. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below after the core and loyalty migrations.
 
-For a disposable database, set `DATABASE_URL_UNPOOLED` to its direct connection after migrations. Run the activation file in a quiet window. It takes locks with `NOWAIT` and rolls back the whole transaction on failure. This loop reruns the same file on SQLSTATE `55P03`. The file is safe to repeat.
+When activating forced RLS manually on a managed PostgreSQL database after migrations, set `DATABASE_URL_UNPOOLED` to the migration owner's direct connection and run `db/activation/tenant_rls.sql` in a quiet window. It takes locks with `NOWAIT` and rolls back the whole transaction on failure. This loop reruns the same file on SQLSTATE `55P03`. The file is safe to repeat.
 
 ```sh
 for attempt in 1 2 3 4 5; do
@@ -701,12 +697,12 @@ done
 
 After `tenant_rls.sql` succeeds, use the migration role to finish activation in this order.
 
-1. Grant EXECUTE on all fifteen lookups in `0749_rls_lookups.sql`, `0801_catalog_versions.sql`, `0840_preorg_checkout_handle_lookup.sql`, and `0844_shop_myshopify_domain.sql` to **every login the app and its jobs use**. Include all old logins still serving traffic, even those with `BYPASSRLS`, and all new logins. Set `APP_LOGIN` to each login name in turn, in any order. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -v app_role="$APP_LOGIN" -f db/activation/grant_app_role.sql` for each one. This file only adds grants. You can repeat it. If any grant fails, stop and correct it before continuing.
-2. Check the list of logins. **Run the revoke once, last**, after every grant succeeds. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/revoke_public_lookups.sql`. Until this step, PUBLIC retains EXECUTE. The notice lists logins with USAGE on `base` that lack EXECUTE on any lookup after the revoke. It does not pause the commit. If a serving login appears, repeat step 1 for it immediately. A missed login with no inherited grant gets SQLSTATE 42501 on credential lookups.
-3. Run `ALTER ROLE <app login> NOBYPASSRLS` or point the app at a new login that has it.
+1. Grant `EXECUTE` on `base.archway_org_id()`, the helper functions, and all **19 `SECURITY DEFINER` lookups** (`16` `base.cm_preorg_*` pre-org lookups plus `3` system functions: `cm_reconcile_shop_order`, `cm_gov_outcome_claim`, `cm_ops_health`) to **every login the app and its jobs use**. Include all old logins still serving traffic, even those with `BYPASSRLS`, and all new logins. Set `APP_LOGIN` to each login name in turn, in any order. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -v app_role="$APP_LOGIN" -f db/activation/grant_app_role.sql` for each one. This file is safe to repeat. If any grant fails, stop and correct it before continuing.
+2. Check the list of logins. **Run the revoke once, last**, after every grant succeeds. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/revoke_public_lookups.sql`. Until this step, `PUBLIC` retains `EXECUTE` on the 14 originally-public lookups (while the 5 restricted pre-org lookups already require direct grants). The notice lists logins with `USAGE` on `base` that lack `EXECUTE` on any lookup after the revoke. It does not pause the commit. If a serving login appears, repeat step 1 for it immediately. A missed login with no inherited grant gets SQLSTATE `42501` on credential lookups.
+3. Run `ALTER ROLE <app login> NOBYPASSRLS` or point the app at a dedicated `NOSUPERUSER NOBYPASSRLS` runtime login (and set `ARCHWAY_REQUIRE_TENANT_RLS=1` so startup refuses any login that bypasses RLS).
 4. Redeploy or restart every instance. The app caches each login's bypass status in `src/db/org-scope.ts`. An instance started before step 3 can send statements with no shop bound and see no tenant rows.
 
-To roll back, run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/rollback_tenant_rls.sql`. It drops the tenant policies, disables row-level security, and restores EXECUTE on fourteen lookups (all but `cm_preorg_console_binding` and `cm_preorg_domain_owner`) to PUBLIC in one transaction. It keeps the grants from step 1. It also releases `cm__reconcile_schedule` and `cm__shop_cron_schedule` if an earlier version of `tenant_rls.sql` put a policy on them. Otherwise it takes no lock on those two tables. If a lock fails, use the same retry loop with the rollback file.
+To roll back activation, run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/rollback_tenant_rls.sql`. It drops the tenant policies, disables row-level security, and restores `EXECUTE` on the 14 originally-public lookups (keeping `cm_preorg_console_binding`, `cm_preorg_domain_owner`, and the newer payment/shipping pre-org lookups restricted from `PUBLIC`) in one transaction. It keeps the grants from step 1. It also releases `cm__reconcile_schedule` and `cm__shop_cron_schedule` if an earlier version of `tenant_rls.sql` put a policy on them. Otherwise it takes no lock on those two tables. If a lock fails, use the same retry loop with the rollback file.
 
 #### Deploy migrations `0480` through `0500` in ledger order
 
@@ -720,11 +716,11 @@ After a deploy, with the bypass header from the earlier example: `GET /health` o
 
 ## 7. Demo catalogue images
 
-The seeds store one URL for each demo image and never fetch or upload one. `scripts/lib/cloudinary-map.ts` picks the URL. With no setup it is a placeholder under `https://media.archway.example/demo/`, which does not load in a browser.
+The seeds store one URL for each demo image and never fetch or upload external images. `scripts/lib/cloudinary-map.ts` picks the URL. With `ARCHWAY_PUBLIC_URL` set (including the Docker Compose quickstart), every demo image uses a self-hosted SVG placeholder served directly by the engine at `<ARCHWAY_PUBLIC_URL>/media/demo/<folder>/<slug>.svg` so images render cleanly offline in browsers. Without a public URL or mapping file, it falls back to `https://media.archway.example/demo/...`.
 
 To store hosted images instead, give the seeds an image mapping, a JSON file from each source URL to its hosted asset. They read the file named by `CLOUDINARY_MAP_PATH`. If that is unset, they read the mapping under `mockshop/` in the private oracle checkout named by `ARCHWAY_ORACLE_DIR`. When a mapping is in use, `scripts/seed-mockshop.ts` stops with an error on an image it does not list, so a stale mapping is noticed. The pilot store and events seeds pick images by product or kind and still use a placeholder where the mapping has none.
 
-## 7a. Doors for apps and agents (sprint A11)
+## 7a. Doors for apps and agents
 
 Migration `db/0017_doors.sql` adds `cm__webhook_subscriptions` and `cm__webhook_deliveries`; run it before the code that reads them is deployed.
 
@@ -737,7 +733,7 @@ The deployment dispatcher runs the webhook cron handler once per active shop. It
 | Deliveries | cron `/internal/webhooks/deliver` (every minute) and right after an admin write | `X-Shopify-Hmac-Sha256` is base64 HMAC-SHA256 of the body with the shop signing secret or the app's client secret; Shopify's retry schedule: the first try and 8 retries over 4 hours (1, 5, 15, 35, 65, 110, 170 and 240 minutes after the first failure; a try gets 5 seconds to answer); when the last try fails and nothing has got through since the schedule began (`failing_since`, `db/0025_webhook_failing_since.sql`), the subscription is deleted, as Shopify's is after repeated failure; a delivery that ran out of tries shows as `failed`; a 410 ends the subscription at once; the storefront revalidation outbox keeps its own, separate backoff (`src/webhooks/outbox.ts`); no redirect is followed; an address must be https and not name a private host (`ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` for a local receiver). A new subscription gets events queued after it, never history |
 | Action and operator manifests | `GET .../manifest/actions`, `GET .../manifest/operator` | every governed action with params schema, default level, `moves_money` and route; the operator manifest cuts it to tools an agent may call |
 | Product feed | `GET /feeds/{google,meta}/products.{csv,json}?token=<storefront access token>` | one row per variant of an active, non-gift-card product |
-| Hydrogen routes | `GET /cart/<variant_id>:<qty>[,…]`, `GET /checkout`, `GET /.well-known/apple-developer-merchantid-domain-association`, `POST /.well-known/shopify/fec/produce` | Hydrogen 2026.10 forwards these to the API host. They carry no token, so the shop is `ARCHWAY_SHOP_ORG_ID` or the only shop in the database. The Apple file is `APPLE_PAY_DOMAIN_ASSOCIATION` and 404s until A12 sets it |
+| Hydrogen routes | `GET /cart/<variant_id>:<qty>[,…]`, `GET /checkout`, `GET /.well-known/apple-developer-merchantid-domain-association`, `POST /.well-known/shopify/fec/produce` | Hydrogen 2026.10 forwards these to the API host. They carry no token, so the shop is `ARCHWAY_SHOP_ORG_ID` or the only shop in the database. The Apple file is `APPLE_PAY_DOMAIN_ASSOCIATION` and answers 404 until configured |
 
 **The legacy Online Store AJAX cart API is not served** (by design): `/cart.js`, `/cart/add.js`, `/cart/update.js`, `/cart/change.js` and `/cart/clear.js` answer 404 and stay that way. The Storefront API cart covers cart features; do not add these paths.
 
@@ -756,19 +752,17 @@ The deployment dispatcher runs the webhook cron handler once per active shop. It
 | `pnpm seed` hangs or fails on the network | The seed reads mock.shop over HTTPS. Check your connection and retry; the seed is safe to run again. |
 | A cart answers `out_of_stock` for an item that should have stock | Another open checkout holds it. A hold lasts until its Stripe session ends plus 5 minutes (a session lasts 31 minutes, so 36 minutes in all). Expire the session (1.9) with the listener running, or run `node scripts/sweep-checkouts.ts` with `DATABASE_URL` set, which releases holds whose session has ended. Reseeding also resets stock. |
 | The e2e suite or a manual test left sessions open | Each opens a sandbox Checkout Session that holds stock. Expire them as in 1.9, or sweep. |
-| Webhook answers `400 invalid signature` | The listener's signing secret differs from the server's `STRIPE_WEBHOOK_SECRET`. Compare without printing: `doppler run -p <secret-project> -c dev -- sh -c 'a=$(STRIPE_API_KEY=$STRIPE_SECRET_KEY stripe listen --print-secret); case "$a" in "$STRIPE_WEBHOOK_SECRET") echo same;; *) echo different;; esac'`. If different, update `STRIPE_WEBHOOK_SECRET` in your `dev` secret config. |
+| Webhook answers `400 invalid signature` | The listener's signing secret differs from the server's `STRIPE_WEBHOOK_SECRET`. Compare without printing: `(set -a && . "$WORK/commerce/.env" && set +a && a=$(STRIPE_API_KEY=$STRIPE_SECRET_KEY stripe listen --print-secret); case "$a" in "$STRIPE_WEBHOOK_SECRET") echo same;; *) echo different;; esac)`. If different, update `STRIPE_WEBHOOK_SECRET` in your `.env` or secret config. |
 | Webhook answers 200 with `"receipt":"ignored"` and the log says `event of environment ...` or `host ...` | Working as designed. The Stripe sandbox is shared, so your listener also receives events made by other people's servers and by the preview. Every Checkout Session carries `archway_env` and `archway_host`, and a server ignores events that name another one. If your own events are ignored, check `ARCHWAY_PUBLIC_URL` did not change between creating the session and receiving the event. |
 | Reconcile shows many sessions "of another environment" | The same sharing. Use `--env` and `--host` to choose whose objects to compare. |
-| Webhook answers 503 "webhooks are not configured" | `STRIPE_WEBHOOK_SECRET` is not set. Start the API under `doppler run`. |
-| Checkout page says "Checkout is not configured" (503) | No Stripe key, or `elements` mode without `STRIPE_PUBLISHABLE_KEY`. Start the API under `doppler run`. |
+| Webhook answers 503 "webhooks are not configured" | `STRIPE_WEBHOOK_SECRET` is not set. Load your `.env` (`node --env-file=.env`) or secret store before starting the API. |
+| Checkout page says "Checkout is not configured" (503) | No Stripe key, or `elements` mode without `STRIPE_PUBLISHABLE_KEY`. Load your `.env` or secret store before starting the API. |
 | The orders page refuses a key | It takes an active owner or staff key, not the shared token and not an agent's key. |
 | A storefront deploy shows an old layout | A restored build cache. Redeploy with `vercel deploy --force`. |
 | A preview answers with Vercel's sign-in page | Deployment Protection. Send the bypass header for that project (section 6). |
 | `db-migrate-remote` says "Refusing to run" | The flags do not match the connection string. Re-run the `node -e` line in section 6 and copy its output. |
-| Add to Cart does nothing, or the cart drawer never opens, after you reset or reseed the database | The browser still holds the id of a cart the new database does not have. Clear the site's cookies for the storefront host (in agent-browser: `agent-browser --session "$S" cookies clear`). |
+| Add to Cart does nothing, or the cart drawer never opens, after you reset or reseed the database | The browser still holds the id of a cart the new database does not have. Clear the site's cookies for the storefront host. |
 | `nvm` says it is not compatible with `NPM_CONFIG_PREFIX` | That variable is set in your shell. Run `unset NPM_CONFIG_PREFIX`, then `nvm use 26`. |
-| `git status` in the storefront shows `AGENTS.md` changed | Next rewrites it on start. `git checkout AGENTS.md`. |
-| `doppler` asks you to log in or to pick a project | Run `doppler login`. Always pass `-p <secret-project> -c dev`. |
 
 ### Known limit: a shop with more than one market needs an enabled primary market
 
@@ -787,20 +781,20 @@ To run the same checks by hand, use section 4.
 
 ### The preview scheduler
 
-`.github/workflows/preview-cron.yml` runs every 30 minutes (each run bills at least one Actions minute; every 5 minutes would be about 4,000 to 9,000 minutes a month), and on demand with **Run workflow**. It runs `.github/scripts/preview-cron.sh`, which calls every route in the table below on the preview API with `Authorization: Bearer $CRON_SECRET` and `x-vercel-protection-bypass: $VERCEL_AUTOMATION_BYPASS_SECRET_API`. Vercel Cron does not run on preview deployments, and the API has no production deployment, so nothing else calls these routes. Scheduled runs need the repository variable `PREVIEW_CRON_ENABLED=true`; without it only a manual run calls the routes. The separate health poll (`health-poll.yml`) runs only when `PREVIEW_API_URL` is also set as a repository variable, in addition to the secret of the same name below.
+Both `.github/workflows/preview-cron.yml` and `.github/workflows/health-poll.yml` are **`workflow_dispatch`-only** on the public repository (scheduled triggers are disabled). Trigger `.github/workflows/preview-cron.yml` manually with **Run workflow** when targeting a configured preview deployment. It runs `.github/scripts/preview-cron.sh`, which calls every route in `vercel.json` on the preview API with `Authorization: Bearer $CRON_SECRET` and `x-vercel-protection-bypass: $VERCEL_AUTOMATION_BYPASS_SECRET_API`.
 
 | Queue | Route | Production (`vercel.json`) | Preview (`preview-cron.sh`) |
 | --- | --- | --- | --- |
-| Hold sweeper (checkout stock holds, Stripe sessions) | `/internal/cron/sweep-checkouts` | every 5 minutes | every 30 minutes |
-| Stripe Tax catch-up (gift card sales, refund reversals) | `/internal/cron/sweep-tax` | every 15 minutes | every 30 minutes |
-| Stripe reconcile (see section 5) | `/internal/cron/reconcile-stripe` | hourly, at :17 | every 30 minutes; compares each shop at most once in 20 hours (a check still running is carried on by each call) |
-| Scheduled publishing (storefront revalidation when an item goes live) | `/internal/cron/publish-scheduled` | every minute | every 30 minutes |
-| Scheduled store backups (one snapshot per due daily or weekly schedule; expired snapshots pruned) | `/internal/cron/store-backups` | hourly, at :43 | every 30 minutes; the schedule row is the claim, so extra calls make nothing |
-| Outbox delivery (storefront revalidation webhooks) | `/internal/outbox/deliver` | every minute | every 30 minutes |
-| Email delivery and its retries | `/internal/email/deliver` | every minute | every 30 minutes |
-| Webhook delivery to apps (retries, removal) | `/internal/webhooks/deliver` | every minute | every 30 minutes; a 503 (no `ARCHWAY_WEBHOOK_KEY`) is a warning |
-| Server events dispatcher (paid, refund, fulfilment to ad platforms) | `/internal/serverevents/dispatch` | every minute | every 30 minutes |
-| Abandoned-checkout reminders (queues rows; the email route sends them) | `/internal/abandoned/queue` | every 15 minutes | every 30 minutes |
+| Hold sweeper (checkout stock holds, Stripe sessions) | `/internal/cron/sweep-checkouts` | every 5 minutes | on manual dispatch |
+| Stripe Tax catch-up (gift card sales, refund reversals) | `/internal/cron/sweep-tax` | every 15 minutes | on manual dispatch |
+| Stripe reconcile (see section 5) | `/internal/cron/reconcile-stripe` | hourly, at :17 | on manual dispatch; compares each shop at most once in 20 hours (a check still running is carried on by each call) |
+| Scheduled publishing (storefront revalidation when an item goes live) | `/internal/cron/publish-scheduled` | every minute | on manual dispatch |
+| Scheduled store backups (one snapshot per due daily or weekly schedule; expired snapshots pruned) | `/internal/cron/store-backups` | hourly, at :43 | on manual dispatch; the schedule row is the claim, so extra calls make nothing |
+| Outbox delivery (storefront revalidation webhooks) | `/internal/outbox/deliver` | every minute | on manual dispatch |
+| Email delivery and its retries | `/internal/email/deliver` | every minute | on manual dispatch |
+| Webhook delivery to apps (retries, removal) | `/internal/webhooks/deliver` | every minute | on manual dispatch; a 503 (no `ARCHWAY_WEBHOOK_KEY`) is a warning |
+| Server events dispatcher (paid, refund, fulfilment to ad platforms) | `/internal/serverevents/dispatch` | every minute | on manual dispatch |
+| Abandoned-checkout reminders (queues rows; the email route sends them) | `/internal/abandoned/queue` | every 15 minutes | on manual dispatch |
 
 `src/ops/cron-coverage.test.ts` checks that every queue route the server registers is in both `vercel.json` and `preview-cron.sh`. It lists `/internal/ops/health` as a monitor. The separate **Preview health poll** workflow calls it. The server-events route answers `configured: 0` until a platform is configured. See `src/serverevents/adapters.ts`.
 
@@ -810,15 +804,19 @@ To run the same checks by hand, use section 4.
 
 The run fails when a call is not 2xx, when the sweep lists a paid checkout that has no order (`paid` is not empty), when it could not settle a checkout (`unresolved` is more than 0), when the tax sweep's `failed` is above 0, when the reconcile reports `differences` or `failed` above 0, when scheduled publishing reports `failed` above 0, or when `/internal/outbox/deliver`, `/internal/email/deliver`, `/internal/serverevents/dispatch` or `/internal/webhooks/deliver` answers with `failed` above 0 (those routes answer 200 even then). A failed run is the alert. The log shows only each route, its HTTP status and counts (`paid=1`, never the session ids, because anyone who has a session id can open that order's thank-you page), and never a response body. To see which checkout is paid without an order, run `scripts/sweep-checkouts.ts` or section 5 against the database. A paid checkout with no order needs a person: check the Stripe session and the order tables, as in section 5.
 
-It needs three GitHub secrets in `Archway-AI/archway-commerce`: `PREVIEW_API_URL` (an https origin, with no path), `CRON_SECRET` and `VERCEL_AUTOMATION_BYPASS_SECRET_API`. The last two must equal the values on the Vercel project `archway-commerce-api`. `PREVIEW_API_URL` must be only a scheme, host and optional port: the script refuses a path, query, fragment or user in it, so the secrets go to that host and nowhere else. It does not follow redirects. It gives curl both headers in a mode 600 temporary file that it deletes on exit, so no secret is in a process argument, and it prints no secret. A secret with a quote, a backslash or a line break is refused. No new GitHub secret is needed.
+It needs three GitHub inputs (aligned with `health-poll.yml`): `PREVIEW_API_URL` (a well-formed `https://` origin with no path, supplied as a secret or repository variable), `CRON_SECRET` (or `PREVIEW_CRON_SECRET`), and `VERCEL_AUTOMATION_BYPASS_SECRET_API` (plus optional `vars.PREVIEW_API_ALLOWED_ORIGIN` to pin `PREVIEW_API_URL` to one exact origin). The cron and bypass secrets must match your API preview deployment. `PREVIEW_API_URL` must be only a scheme, host and optional port: the script refuses loopback hosts, paths, queries, fragments, credentials, or whitespace, so secrets go to that host and nowhere else. It does not follow redirects. It gives curl both headers in a mode 600 temporary file that it deletes on exit, so no secret is in a process argument, and it prints no secret. A secret with a quote, a backslash or a line break is refused.
 
 The health route (`/internal/ops/health`, bearer `CRON_SECRET`) also counts `cancelledOrdersWithRefundOwed`: cancelled orders whose captured amount is more than the refunds that went through. Alert when it is above 0. An order's attention note is never cleared, so it cannot show a new failed refund on an order that already had one; this count can. To find the orders: `select number, captured_minor, refunded_minor from base.cm__orders where status = 'cancelled' and captured_minor > refunded_minor`.
 
 ### Live mode
 
-This service runs in Stripe test mode. The server, `scripts/sweep-checkouts.ts`, `scripts/reconcile-stripe.ts`, `scripts/recover-checkout.ts` and `scripts/replay-stripe-events.ts` all refuse an `sk_live_` or `rk_live_` key unless `ARCHWAY_ALLOW_LIVE_STRIPE=1`. The Stripe webhook also checks each signed event's `livemode` against the key's mode and answers 400 on a mismatch (a missing `livemode` counts as a mismatch). It logs `webhook.stripe.livemode_mismatch` at warn level and stores nothing, so a live endpoint wired to this database cannot put live events into it. Stripe retries a refused event for a few days; fix the endpoint and the retries stop.
+This service runs in Stripe test mode. The server, `scripts/sweep-checkouts.ts`, `scripts/reconcile-stripe.ts`, `scripts/recover-checkout.ts` and `scripts/replay-stripe-events.ts` all refuse an `sk_live_` or `rk_live_` key unless `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` (or legacy `ARCHWAY_ALLOW_LIVE_STRIPE=1` when unset). The Stripe webhook also checks each signed event's `livemode` against the key's mode and answers 400 on a mismatch (a missing `livemode` counts as a mismatch). It logs `webhook.stripe.livemode_mismatch` at warn level and stores nothing, so a live endpoint wired to this database cannot put live events into it. Stripe retries a refused event for a few days; fix the endpoint and the retries stop.
 
-GitHub starts a scheduled workflow only from the default branch, so it runs after this file reaches `main`, and it may start a few minutes late or skip a run when GitHub is busy. Before it is on `main`, run it by hand with the same names: `doppler run -p <secret-project> -c dev -- sh -c 'PREVIEW_API_URL=https://<api-preview-host> .github/scripts/preview-cron.sh'` (your secret config must hold the two secrets).
+To run the preview scheduler locally by hand, export `CRON_SECRET` and `VERCEL_AUTOMATION_BYPASS_SECRET_API` from your secret store or private `.env`, then run:
+
+```sh
+PREVIEW_API_URL="https://<api-preview-host>" .github/scripts/preview-cron.sh
+```
 
 ## 10. Returns, gift cards and abandoned-checkout reminders
 
@@ -830,7 +828,7 @@ GitHub starts a scheduled workflow only from the default branch, so it runs afte
 
 ## 11. Agents: the operator MCP and UCP
 
-* Operator MCP (an agent runs the shop under governance): `packages/mcp`, see its README. It needs an agent key from `scripts/gov-keys.ts`. `GET /admin/v1/orgs/:orgId/{products,inventory,customers,policies}` are its read routes. Any admin call may send `X-Archway-Approval: required` to make a person approve what policy would let run.
+* Operator MCP (an agent runs the shop under governance): `packages/mcp`, see its README. It needs an agent key from `scripts/gov-keys.ts`. Start it with `--toolsets core` for Claude, Cursor and OpenAI clients (fewer than 45 tools instead of about 360). On the Docker Compose stack, `./scripts/quickstart.sh --mcp` mints the key and prints the client config. `GET /admin/v1/orgs/:orgId/{products,inventory,customers,policies}` are its read routes. Any admin call may send `X-Archway-Approval: required` to make a person approve what policy would let run.
 * Shopper MCP (UCP 2026-08-25): `POST /api/ucp/mcp` and `GET /.well-known/ucp`, see `docs/ucp.md`. Check it with `UCP_URL=… UCP_QUERY=hoodie node conformance/ucp/run.ts`.
 
 ## 12. Privacy: what a data request holds and what an erasure removes

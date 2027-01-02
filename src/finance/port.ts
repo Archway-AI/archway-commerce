@@ -5,8 +5,8 @@
 //   FakeFinance (fake.ts)     answers from lists a test or the admin's Playwright engine fills in
 // Stripe's objects are parsed into the types below here, at the boundary: money is bigint minor units, times are Dates, and the ids of the charge,
 // payment intent, refund and dispute behind a transaction are read from its expanded `source`.
-import Stripe from "stripe";
-import { stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
+import type Stripe from "stripe";
+import { loadStripe, stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
 import type { CallOptions } from "../checkout/stripe.ts";
 import { isLiveStripeKey } from "../shop/payments.ts";
 import { PAYOUT_STATUS } from "./mapping.ts";
@@ -104,9 +104,9 @@ export function balanceTxnFromStripe(t: Pick<Stripe.BalanceTransaction, "id" | "
 const amounts = (list: { amount: number; currency: string }[]): Amount[] => list.map((a) => ({ amountMinor: BigInt(a.amount), currency: a.currency.toUpperCase() }));
 
 /** stripe-node's errors, and anything this file cannot parse, leave as FinanceError. */
-async function* guarded<T, R>(list: AsyncIterable<T>, parse: (item: T) => R): AsyncIterable<R> {
+async function* guarded<T, R>(getStripe: () => Promise<Stripe>, list: (stripe: Stripe) => AsyncIterable<T>, parse: (item: T) => R): AsyncIterable<R> {
   try {
-    for await (const item of list) yield parse(item);
+    for await (const item of list(await getStripe())) yield parse(item);
   } catch (error) {
     throw error instanceof FinanceError ? error : new FinanceError(error instanceof Error ? error.message : "Stripe could not be reached");
   }
@@ -115,21 +115,22 @@ async function* guarded<T, R>(list: AsyncIterable<T>, parse: (item: T) => R): As
 /** `overrides` is for tests that point the client at a server of their own. */
 export function stripeFinance(secretKey: string, overrides: StripePortOptions = {}): FinancePort {
   const { config, request } = stripeOptions(overrides);
-  const stripe = new Stripe(secretKey, config);
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => new StripeCtor(secretKey, config));
   const created = (gte?: Date) => (gte ? { created: { gte: Math.floor(gte.getTime() / 1000) } } : {});
   const livemode = isLiveStripeKey(secretKey);
   return {
     livemode,
     async getBalance(o) {
       try {
-        const b = await stripe.balance.retrieve(undefined, request(o));
+        const b = await (await getStripe()).balance.retrieve(undefined, request(o));
         return { available: amounts(b.available), pending: amounts(b.pending) };
       } catch (error) {
         throw new FinanceError(error instanceof Error ? error.message : "Stripe could not be reached");
       }
     },
-    listPayouts: (p, o) => guarded(stripe.payouts.list({ limit: p.limit, ...created(p.createdGte) }, request(o)), payoutFromStripe),
-    listBalanceTransactions: (p, o) => guarded(stripe.balanceTransactions.list(
+    listPayouts: (p, o) => guarded(getStripe, (stripe) => stripe.payouts.list({ limit: p.limit, ...created(p.createdGte) }, request(o)), payoutFromStripe),
+    listBalanceTransactions: (p, o) => guarded(getStripe, (stripe) => stripe.balanceTransactions.list(
       { limit: p.limit, expand: ["data.source"], ...(p.payout ? { payout: p.payout } : {}), ...created(p.createdGte) }, request(o),
     ), (t) => balanceTxnFromStripe(t as Parameters<typeof balanceTxnFromStripe>[0], livemode)),
   };

@@ -33,6 +33,9 @@ vi.mock("../../src/lib/reads.ts", () => ({
 
 vi.mock("../../src/lib/views.ts", () => ({ savedViewsFor: vi.fn(async () => []) }));
 
+vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: vi.fn(async () => ({ ok: true, data: { collections: [] } })) }));
+
+import { engineOrgFetch } from "../../src/lib/engine.ts";
 import ProductsPage from "../../src/app/(admin)/products/page.tsx";
 
 async function render() {
@@ -41,6 +44,13 @@ async function render() {
 }
 
 describe("products list inventory and category", () => {
+  it("renders without placeholder metrics or an eager collection lookup", async () => {
+    const html = await render();
+    expect(engineOrgFetch).not.toHaveBeenCalled();
+    expect(html).not.toContain("No data");
+    expect(html).not.toContain("90 days");
+  });
+
   it("counts what is available, not what is on hand", async () => {
     productExtras = {};
     variants = [variant("v1", 25, 2, 1, 22), variant("v2", 10, 10, 0, 0)];

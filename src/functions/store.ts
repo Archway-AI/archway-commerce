@@ -360,6 +360,28 @@ async function changeEnabled(tx: Tx, orgId: string, id: string, enabled: boolean
   return functionView(row);
 }
 
+export async function deleteFunction(tx: Tx, orgId: string, id: string, expectedVersion?: number) {
+  const key = and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, id));
+  const [current] = await tx.select(FUNCTION_PUBLIC_COLUMNS).from(shopFunctions).where(key).for("no key update");
+  if (!current) {
+    throw userError(404, ["id"], "Function not found", "NOT_FOUND");
+  }
+  if (current.appId !== null) {
+    throw userError(
+      409,
+      ["id"],
+      "App-owned functions cannot be deleted directly. Uninstall or upgrade the owning app instead.",
+      "APP_OWNED_FUNCTION",
+    );
+  }
+  if (expectedVersion !== undefined) {
+    requireVersion(expectedVersion, current.version);
+  }
+  await tx.delete(shopFunctions).where(key);
+  await queueFunctionUpdate(tx, orgId, { ...current, enabled: false, updatedAt: new Date() });
+  return { deletedFunctionId: current.id, userErrors: [] };
+}
+
 export async function listFunctions(db: Db, orgId: string) {
   const rows = await db
     .select(FUNCTION_PUBLIC_COLUMNS)

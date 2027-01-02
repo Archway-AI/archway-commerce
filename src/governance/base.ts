@@ -11,7 +11,7 @@
 // in fake-base.ts are what the real one will be checked against.
 //
 // Fail closed. When Base cannot answer (refused connection, timeout, a 401, a 429, a 5xx, a reply that is not JSON or not what was asked for) nothing is
-// allowed and nothing is stored: there is no fallback to the standalone rules. Mike decides later whether there should be one. When Base answers and says no
+// allowed and nothing is stored: there is no fallback to the standalone rules unless explicitly enabled in a future policy change. When Base answers and says no
 // (400, 403, 404, 409, 422) that is not an outage: see `classify` for how each status is read.
 import { paramsDigest } from "./canonical.ts";
 import { ACTIONS, isAction, isOwnerOnly } from "./actions.ts";

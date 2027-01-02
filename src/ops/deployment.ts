@@ -83,7 +83,7 @@ export function checkMediaStorage(env: NodeJS.ProcessEnv, kind: string, opts: { 
 }
 
 /**
- * ARCHWAY_DEV_ASSUME_CONSENT=1 (Mike, 6 Dec 2026: test without a consent banner until consent itself is under test): the checkout tracker, the
+ * ARCHWAY_DEV_ASSUME_CONSENT=1 (non-live testing override when no consent banner is mounted): the checkout tracker, the
  * pixel and the collector treat analytics and marketing consent as granted when no consent signal exists. A real signal still decides, a denial
  * included. On a live deployment the flag is ignored, with a warning when `warn` is set (start-up passes it).
  */

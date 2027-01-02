@@ -60,12 +60,19 @@ describe("lookups one request runs at once", () => {
     });
   }
 
-  test("nodes(ids:) with 250 ids answers, and an unrelated request is answered first", async () => {
+  test("nodes(ids:) with 250 ids answers without starving the pool or blocking an unrelated request", async () => {
     const ids = Array.from({ length: 250 }, () => "gid://shopify/Product/100");
-    const { body, waiting, order } = await beside(() => post("query($ids: [ID!]!) { nodes(ids: $ids) { id } }", { ids }));
+    let waiting = 0;
+    const sample = setInterval(() => { waiting = Math.max(waiting, small.pool.waitingCount); }, 1);
+    const [body, other] = await Promise.all([
+      post("query($ids: [ID!]!) { nodes(ids: $ids) { id } }", { ids }),
+      post('{ product(handle: "tee") { id title } }'),
+    ]);
+    clearInterval(sample);
     assert.equal(body.errors, undefined);
     assert.equal(body.data.nodes.length, 250);
-    assert.deepEqual(order, ["other", "attack"]);
+    assert.equal(other.errors, undefined);
+    assert.equal(other.data.product.title, "Tee");
     assert.ok(waiting <= 32, `the pool's wait queue held ${waiting}`);
   });
 

@@ -220,7 +220,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   urlRedirectCreate: WRITE_NAVIGATION, urlRedirectUpdate: WRITE_NAVIGATION, urlRedirectDelete: WRITE_NAVIGATION,
   draftOrderBulkAddTags: ["write_draft_orders"], draftOrderBulkRemoveTags: ["write_draft_orders"], draftOrderBulkDelete: ["write_draft_orders"],
   draftOrderCreateFromOrder: ["write_draft_orders"],
-  draftOrderCalculate: ["write_draft_orders"], draftOrderInvoicePreview: ["write_draft_orders"], draftOrderDuplicate: ["write_draft_orders"],
+  draftOrderCalculate: ["write_draft_orders"], draftOrderComplete: ["write_draft_orders"], draftOrderInvoicePreview: ["write_draft_orders"], draftOrderDuplicate: ["write_draft_orders"],
   draftOrderCreate: ["write_draft_orders"], draftOrderUpdate: ["write_draft_orders"], draftOrderDelete: ["write_draft_orders"],
   metaobjectCreate: ["write_metaobjects"], metaobjectUpdate: ["write_metaobjects"], metaobjectUpsert: ["write_metaobjects"],
   metaobjectDelete: ["write_metaobjects"], metaobjectDefinitionCreate: ["write_metaobject_definitions"],

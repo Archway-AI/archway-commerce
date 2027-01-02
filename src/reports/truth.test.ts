@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
+import { withPgQuerySpy } from "../db/rls-test-support.ts";
 import { world } from "../bundles/test-support.ts";
 import type { World } from "../bundles/test-support.ts";
 import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
@@ -497,5 +498,36 @@ describe("analytics & reports truth test", () => {
     } finally {
       await w.t.pool.query("update base.cm__shops set iana_timezone = null where org_id = $1", [w.shop.orgId]);
     }
+  });
+
+  test("report routes load shopMeta at most once per request without duplicate cm__shops queries", async () => {
+    const countShopQueries = async (path: string) => {
+      let shopQueries = 0;
+      await withPgQuerySpy(
+        (text) => { if (/\bfrom\s+base\.cm__shops\b/i.test(text)) shopQueries++; },
+        () => getJson(path),
+      );
+      return shopQueries;
+    };
+
+    const q = "?from=2026-12-01&to=2026-12-07";
+    for (const path of [
+      `/overview${q}&compare=none`,
+      `/sales${q}`,
+      `/sales-over-time${q}`,
+      `/sales-by-product${q}`,
+      `/sales-by-variant${q}`,
+      `/sales-by-discount${q}`,
+      `/sales-by-channel${q}`,
+      `/average-order-value${q}`,
+      `/customer-cohorts${q}`,
+      `/profit-by-product${q}`,
+      `/inventory-sell-through${q}`,
+    ]) {
+      assert.equal(await countShopQueries(path), 1, `${path} should query base.cm__shops once`);
+    }
+
+    assert.equal(await countShopQueries(`/orders${q}&timezone=UTC`), 0, "orders with explicit timezone skips shopMeta");
+    assert.equal(await countShopQueries(`/sessions${q}&timezone=UTC`), 0, "sessions with explicit timezone skips shopMeta");
   });
 });

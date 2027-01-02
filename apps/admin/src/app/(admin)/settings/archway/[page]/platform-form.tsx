@@ -16,6 +16,8 @@ import {
   visibleSections,
 } from "../../../../../lib/platform-settings.ts";
 import type { SettingsPageView, SettingsSection } from "../../../../../lib/settings-types.ts";
+import { validatePaymentConfiguration } from "../../payments/capabilities.ts";
+import { CompatibilityIssueList } from "../../payments/capabilities.tsx";
 
 type Field = SettingsSection["fields"][number];
 const idOf = (name: string) => `setting-${name.replace(".", "-")}`;
@@ -33,7 +35,30 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
   const [replacement, setReplacement] = useState<{ key: string; name: string; value: string; destination: unknown } | null>(null);
   const [separate, setSeparate] = useState<SeparateCredentialSave | null>(null);
   const [credentialApproval, setCredentialApproval] = useState<SaveOutcome | null>(null);
+  const [compatibilityAck, setCompatibilityAck] = useState(false);
+  const isPaymentProvider = view.id === "payment-provider";
   const form = useSettingsForm<Record<string, string>>(opened, async (current, changed) => {
+    if (isPaymentProvider) {
+      const check = validatePaymentConfiguration({
+        primaryProvider: current["payments.primary"],
+        enabledProviders: current["payments.wallet"] === "braintree" ? ["braintree"] : [],
+        taxMode: current["tax.provider"],
+      });
+      if (check.hasBlockingConflicts) {
+        return {
+          kind: "error",
+          message: check.issues.find((i) => i.severity === "block")?.message ?? "Incompatible payment and tax combination.",
+          fields: {},
+        };
+      }
+      if (check.requiresAcknowledgment && !compatibilityAck) {
+        return {
+          kind: "error",
+          message: "Acknowledge the provider limitations before saving.",
+          fields: {},
+        };
+      }
+    }
     if (!replacement?.value.trim()) return saveSettings("/settings", "PATCH", settingsPatchBody(current, changed));
     const { name, destination, value } = replacement;
     const fields = view.destinationFields[name]!;
@@ -59,18 +84,55 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
     if (result.kind === "error") return { ...result, applied: changed.filter(key => fields.includes(key)) };
     return result;
   });
-  const isPaymentProvider = view.id === "payment-provider";
   const experimentalEnabled = isExperimentalAdaptersEnabled(view.status);
   const visible = visibleSections(view.sections, form.values);
   const sections = isPaymentProvider
     ? filterPaymentProviderSections(visible, form.values, experimentalEnabled)
     : visible;
+  const paymentValidation = isPaymentProvider
+    ? validatePaymentConfiguration({
+        primaryProvider: form.values["payments.primary"],
+        enabledProviders: form.values["payments.wallet"] === "braintree" ? ["braintree"] : [],
+        taxMode: form.values["tax.provider"],
+      })
+    : null;
+  const routingFieldsDirty = form.changed.some((field) =>
+    field === "payments.primary" || field === "payments.wallet" || field === "tax.provider",
+  );
+  const needsAck = Boolean(paymentValidation?.requiresAcknowledgment && routingFieldsDirty);
+  const saveBlocked = Boolean(
+    paymentValidation?.hasBlockingConflicts || (needsAck && !compatibilityAck),
+  );
 
   return (
     <div className="space-y-3">
-      <SaveBar dirty={form.dirty || !!replacement?.value.trim()} saving={form.busy} onSave={form.submit} onDiscard={() => { form.discard(); setReplacement(null); setSeparate(null); }} action="cm.shop.settings_update" />
+      <SaveBar
+        dirty={form.dirty || !!replacement?.value.trim()}
+        saving={form.busy}
+        saveDisabled={saveBlocked}
+        onSave={form.submit}
+        onDiscard={() => { form.discard(); setReplacement(null); setSeparate(null); setCompatibilityAck(false); }}
+        action="cm.shop.settings_update"
+      />
       <SaveNotice outcome={credentialApproval} onReload={form.reload} />
       <SaveNotice outcome={form.outcome} onReload={form.reload} />
+      {paymentValidation && paymentValidation.issues.length > 0 && (
+        <div className="space-y-2" data-testid="payment-provider-compatibility-alerts">
+          <CompatibilityIssueList issues={paymentValidation.issues} testId="payment-provider-conflicts" />
+          {needsAck && (
+            <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-line bg-surface px-3 py-2 text-xs text-fg">
+              <input
+                type="checkbox"
+                checked={compatibilityAck}
+                data-testid="payment-provider-compatibility-ack"
+                onChange={(e) => setCompatibilityAck(e.target.checked)}
+                className="mt-0.5 size-4"
+              />
+              <span>I understand these checkout limitations and want to save this provider configuration.</span>
+            </label>
+          )}
+        </div>
+      )}
       {separate && <p role="status" className="text-sm text-muted">The replacement is held on this page. After the destination is saved and approved, choose Save to finish.</p>}
       {sections.map((section) => (
         <SectionCard key={section.title} title={section.title} description={section.description}>
@@ -83,6 +145,7 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
               } : undefined} />
               : <SettingField key={field.name} field={field} value={form.values[field.name] ?? ""} error={form.fieldErrors[field.name]} notInUse={view.ignored?.[field.name]} isPaymentProvider={isPaymentProvider} experimentalEnabled={experimentalEnabled} onChange={(v) => {
                   form.set(field.name, v);
+                  setCompatibilityAck(false);
                   setReplacement(draft => draft ? { ...draft, key: crypto.randomUUID() } : null);
                 }} />)}
           </fieldset>

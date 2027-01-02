@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { shops } from "../db/schema.ts";
 import { adminDepsFromEnv } from "./routes.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
@@ -166,5 +167,19 @@ describe("Admin session sign-out", () => {
       await holder.query("rollback");
       holder.release();
     }
+  });
+
+  test("GET /session returns 204 with X-Archway-Shop-Timezone defaulting to UTC and following shops.ianaTimezone", async () => {
+    const { shop, person, call, org } = await setup();
+    const s = sid();
+
+    const defaultRes = await call(person.key, `${org}/session`, s);
+    assert.equal(defaultRes.status, 204);
+    assert.equal(defaultRes.headers.get("x-archway-shop-timezone"), "UTC");
+
+    await t.db.update(shops).set({ ianaTimezone: "America/Toronto" }).where(eq(shops.orgId, shop.orgId));
+    const updatedRes = await call(person.key, `${org}/session`, s);
+    assert.equal(updatedRes.status, 204);
+    assert.equal(updatedRes.headers.get("x-archway-shop-timezone"), "America/Toronto");
   });
 });

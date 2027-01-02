@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { BREAK, Kind, TypeInfo, visit, visitWithTypeInfo } from "graphql";
 import type { DocumentNode, GraphQLSchema } from "graphql";
 import type { Ctx } from "../context.ts";
+import { compressBuffer, MIN_COMPRESS_BYTES } from "./compression.ts";
 import { derived } from "./derived.ts";
 
 const CATALOG = 1, INVENTORY = 2, CONTENT = 4, SHOP_PRICING = 8;
@@ -156,7 +157,7 @@ export function catalogKey(schema: GraphQLSchema, document: DocumentNode, ctx: P
   return createHash("sha256").update(JSON.stringify([ctx.orgId, token, ctx.language, ctx.country, raw])).digest("hex");
 }
 
-type Entry = { json: string; expires: number; bytes: number };
+type Entry = { json: string; expires: number; bytes: number; br?: Uint8Array; gzip?: Uint8Array };
 
 export class CatalogCache {
   readonly #entries = new Map<string, Entry>();
@@ -169,7 +170,7 @@ export class CatalogCache {
     this.#maxBytes = maxBytes;
   }
 
-  get(key: string, now = performance.now()) {
+  #getEntry(key: string, now: number): Entry | undefined {
     const entry = this.#entries.get(key);
     if (!entry) return;
     this.#entries.delete(key);
@@ -178,7 +179,64 @@ export class CatalogCache {
       return;
     }
     this.#entries.set(key, entry);
-    return entry.json;
+    return entry;
+  }
+
+  get(key: string, now = performance.now()) {
+    return this.#getEntry(key, now)?.json;
+  }
+
+  async #encodeEntry(
+    key: string,
+    entry: Entry | undefined,
+    json: string,
+    encoding: "br" | "gzip" | undefined,
+  ): Promise<{ body: string | Uint8Array; encoding?: "br" | "gzip" }> {
+    if (!entry || !encoding || Buffer.byteLength(json, "utf8") < MIN_COMPRESS_BYTES) {
+      return { body: json };
+    }
+    const cached = entry[encoding];
+    if (cached) return { body: cached, encoding };
+    const raw = Buffer.from(json, "utf8");
+    const compressed = await compressBuffer(raw, encoding);
+    if (compressed.byteLength >= raw.byteLength) return { body: json };
+    if (this.#entries.get(key) === entry && !entry[encoding] && entry.bytes + compressed.byteLength <= this.#maxBytes) {
+      entry[encoding] = compressed;
+      entry.bytes += compressed.byteLength;
+      this.#bytes += compressed.byteLength;
+      for (const [oldest, victim] of this.#entries) {
+        if (this.#entries.size <= this.#maxEntries && this.#bytes <= this.#maxBytes) break;
+        if (oldest === key) continue;
+        this.#entries.delete(oldest);
+        this.#bytes -= victim.bytes;
+      }
+    }
+    return { body: compressed, encoding };
+  }
+
+  /**
+   * Returns a cached response payload, lazily compressing and caching br/gzip bytes on the entry
+   * so repeated hits avoid repeated compression CPU.
+   */
+  async getEncoded(
+    key: string,
+    encoding: "br" | "gzip" | undefined,
+    now = performance.now(),
+  ): Promise<{ body: string | Uint8Array; encoding?: "br" | "gzip" } | undefined> {
+    const json = this.get(key, now);
+    if (json === undefined) return;
+    return this.#encodeEntry(key, this.#entries.get(key), json, encoding);
+  }
+
+  /** Stores a response payload and encodes it for the caller without counting a cache lookup. */
+  async setEncoded(
+    key: string,
+    json: string,
+    encoding: "br" | "gzip" | undefined,
+    now = performance.now(),
+  ): Promise<{ body: string | Uint8Array; encoding?: "br" | "gzip" }> {
+    this.set(key, json, now);
+    return this.#encodeEntry(key, this.#entries.get(key), json, encoding);
   }
 
   set(key: string, json: string, now = performance.now()) {

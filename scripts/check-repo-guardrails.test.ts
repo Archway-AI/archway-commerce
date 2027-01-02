@@ -58,6 +58,21 @@ describe("check-repo-guardrails", () => {
     assert.ok(findings.every(f => f.rule === "test-import"));
   });
 
+  test("catches test imports through nested generic require calls", () => {
+    for (const source of [
+      'const mod = require<Record<string, unknown>>("./a.test.ts");',
+      'const mod = require<\n  Map<string, Record<string, unknown>>\n>("./a.test.ts");',
+      'const mod = \\u0072equire<Record<string, unknown>>("./a.test.ts");',
+    ]) {
+      const findings = scanSourceText("src/checkout/generic-require.test.ts", source);
+      assert.deepEqual(findings.map(f => [f.line, f.rule]), [[1, "test-import"]], source);
+    }
+    assert.deepEqual(
+      scanSourceText("src/checkout/generic-require.test.ts", 'const mod = require<Record<string, unknown>>("./helper.ts");'),
+      [],
+    );
+  });
+
   test("fails on real past mistakes: raw new URL(req.url).origin in checkout and server handlers", () => {
     const blockSubmitMistake = `
       if (c.req.header("Origin") !== new URL(c.req.url).origin) return deny();

@@ -9,6 +9,7 @@ import type { Schema } from "../events/schema.ts";
 import { ACTIONS, isAction } from "./actions.ts";
 import { credentialOf } from "./auth.ts";
 import { isFixedSentence } from "./failure.ts";
+import { sanitizeOutcomeSummary } from "./http.ts";
 import type { Credential } from "./auth.ts";
 
 /** Fields that identify or locate a person, as the admin API names them (Shopify's camelCase, and the snake_case of imported and webhook shapes). */
@@ -184,13 +185,15 @@ export function redactGovernedParams(action: string, params: unknown): unknown {
 
 /**
  * A request's outcome for a credential that may not read personal data. The personal-name pass runs over the whole object first. What a new failure stores is a code and a fixed
- * sentence written in src/governance/failure.ts: neither is personal, so both show. The raw message an older row holds (a driver's, with the query's params) is hidden, and so is any other key.
+ * sentence written in src/governance/failure.ts: neither is personal, so both show. A succeeded request's strictly allowlisted summary (closed enums, booleans, integers, ISO timestamps)
+ * survives sanitization so non-PII agents can verify execution outcomes without leaking raw strings, notes, or secrets. The raw message an older row holds is hidden, and so is any other key.
  */
 export function redactOutcome(outcome: unknown): unknown {
   if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) return outcome;
   const named = redactPersonal(outcome, "outcome") as Record<string, unknown>;
   return Object.fromEntries(Object.entries(named).map(([key, v]) => {
     if (key === "ok" || key === "unknown") return [key, v];
+    if (key === "summary" && named.ok === true) return [key, sanitizeOutcomeSummary(v) ?? null];
     if (key === "code") return [key, typeof v === "string" && /^[A-Za-z][A-Za-z0-9_]{1,39}$/.test(v) ? v : null];
     if (key === "error" || key === "reason") return [key, isFixedSentence(v) ? v : null];
     return [key, null];

@@ -84,7 +84,10 @@ export async function confirmHostedCard(db: Db, gateway: PaymentGatewayPort, che
     { timeoutMs: 9000, retries: 0 });
   if (!result.ok) {
     const { error } = result;
-    if ((error.kind === "retryable" && error.outcome === "unknown") || (error.kind === "provider" && error.unknown)) return "pending";
+    if ((error.kind === "retryable" && error.outcome === "unknown")
+      || (error.kind === "provider" && (error.unknown || error.reason === "shipping_address_mismatch_after_capture"))) {
+      return "pending";
+    }
     await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, { stripeSessionId: sessionId, route: checkout, paypalRefused: gateway.route.paymentProvider === "paypal" }));
     return "refused";
   }

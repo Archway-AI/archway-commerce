@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
-import { adminDepsFromEnv } from "./routes.ts";
+import { adminDepsFromEnv, adminRoutes } from "./routes.ts";
+import { restrictedTestDatabase, trackClientOverlaps } from "../db/rls-test-support.ts";
 import { orgs, shops } from "../db/schema.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
 import { createKey, revokeKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
-import { createApp } from "../server.ts";
+import { createApp, createShopApp } from "../server.ts";
 import { outboxDepsFromEnv } from "../webhooks/outbox.ts";
 
 const TOKEN = "me-endpoint-admin-token-for-tests";
@@ -42,6 +43,8 @@ describe("GET /admin/v1/me", () => {
     // Owner key
     const ownerRes = await app.request("/admin/v1/me", { headers: { authorization: `Bearer ${owner.key}` } });
     assert.equal(ownerRes.status, 200);
+    assert.equal(ownerRes.headers.get("cache-control"), "no-store");
+    assert.equal(ownerRes.headers.get("x-content-type-options"), "nosniff");
     const ownerBody = (await ownerRes.json()) as Record<string, unknown>;
     assert.equal(ownerBody.id, owner.id);
     assert.equal(ownerBody.name, "Olive Owner");
@@ -136,5 +139,89 @@ describe("GET /admin/v1/me", () => {
     const me = async (key: string) => (await (await app.request("/admin/v1/me", { headers: { authorization: `Bearer ${key}` } })).json()) as Record<string, unknown>;
     assert.equal((await me(short.key)).expiresAt, expiresAt.toISOString());
     assert.equal((await me(lasting.key)).expiresAt, null);
+  });
+
+  test("throttles repeated failed bearer auth attempts per socket IP even when TRUST_PROXY is unset", async () => {
+    const shop = await seedShop(t.db, { stockA: 1 });
+    const owner = await createKey(t.db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Limit Owner" });
+
+    for (const [label, app] of [
+      ["createApp", await createApp(t.db, fakeDeps(new FakeStripe()), { admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}) })],
+      ["createShopApp", await createShopApp(t.db, { env: {} })],
+    ] as const) {
+      const attackerIp = label === "createApp" ? "203.0.113.10" : "203.0.113.11";
+      const bystanderIp = label === "createApp" ? "203.0.113.20" : "203.0.113.21";
+      const probe = (ip: string, key: string) => app.request("/admin/v1/me", {
+        headers: { authorization: `Bearer ${key}` },
+      }, { incoming: { socket: { remoteAddress: ip } } });
+
+      for (let i = 0; i < 30; i++) {
+        const res = await probe(attackerIp, `cmk_${"z".repeat(43)}`);
+        assert.equal(res.status, 401, `${label} attempt ${i + 1}`);
+      }
+      const blocked = await probe(attackerIp, `cmk_${"z".repeat(43)}`);
+      assert.equal(blocked.status, 429, `${label} 31st attempt must throttle`);
+      assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+      assert.equal(blocked.headers.get("cache-control"), "no-store");
+
+      // Another client IP with a valid owner key is unaffected and receives Cache-Control: no-store.
+      const ok = await probe(bystanderIp, owner.key);
+      assert.equal(ok.status, 200, `${label} bystander`);
+      assert.equal(ok.headers.get("cache-control"), "no-store");
+    }
+  });
+
+  test("counts and throttles HEAD /admin/v1/me failed auth probes identically to GET", async () => {
+    const shop = await seedShop(t.db, { stockA: 1 });
+    const owner = await createKey(t.db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Head Limit Owner" });
+
+    for (const [label, app] of [
+      ["createApp", await createApp(t.db, fakeDeps(new FakeStripe()), { admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}) })],
+      ["createShopApp", await createShopApp(t.db, { env: {} })],
+    ] as const) {
+      const attackerIp = label === "createApp" ? "203.0.113.30" : "203.0.113.31";
+      const bystanderIp = label === "createApp" ? "203.0.113.40" : "203.0.113.41";
+      const probe = (method: "HEAD" | "GET", ip: string, key: string) => app.request("/admin/v1/me", {
+        method,
+        headers: { authorization: `Bearer ${key}` },
+      }, { incoming: { socket: { remoteAddress: ip } } });
+
+      for (let i = 0; i < 30; i++) {
+        const res = await probe("HEAD", attackerIp, `cmk_${"y".repeat(43)}`);
+        assert.equal(res.status, 401, `${label} HEAD attempt ${i + 1}`);
+      }
+      const blockedHead = await probe("HEAD", attackerIp, `cmk_${"y".repeat(43)}`);
+      assert.equal(blockedHead.status, 429, `${label} 31st HEAD attempt must throttle`);
+      assert.ok(Number(blockedHead.headers.get("retry-after")) >= 1);
+      assert.equal(blockedHead.headers.get("cache-control"), "no-store");
+
+      const blockedGet = await probe("GET", attackerIp, owner.key);
+      assert.equal(blockedGet.status, 429, `${label} GET from throttled IP must share the same bucket`);
+      assert.ok(Number(blockedGet.headers.get("retry-after")) >= 1);
+
+      const ok = await probe("GET", bystanderIp, owner.key);
+      assert.equal(ok.status, 200, `${label} bystander`);
+    }
+  });
+
+  test("batches shops, orgs, and key expiry in one read-only transaction under forced tenant RLS with zero client overlap", async (ctx) => {
+    const { admin, app: restricted } = await restrictedTestDatabase(ctx, "me_ro_tx");
+    const rShop = await seedShop(admin.db, { stockA: 1 });
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    const owner = await createKey(admin.db, { orgId: rShop.orgId, kind: "person", role: "owner", display: "RO Me Owner", expiresAt });
+    const rApp = adminRoutes(restricted.db, {});
+
+    const { result: res, overlaps, readOnlyBegins } = await trackClientOverlaps(() =>
+      rApp.request("/admin/v1/me", { headers: { authorization: `Bearer ${owner.key}` } }),
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { org: { id: string; name: string; shopName: string; timezone: string }; expiresAt: string };
+    assert.equal(body.org.id, rShop.orgId);
+    assert.equal(body.org.name, "Test org");
+    assert.equal(body.org.shopName, "Test shop");
+    assert.equal(body.org.timezone, "UTC");
+    assert.equal(body.expiresAt, expiresAt.toISOString());
+    assert.equal(overlaps, 0);
+    assert.equal(readOnlyBegins, 1);
   });
 });

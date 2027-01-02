@@ -53,10 +53,11 @@ test("an active account binds one sealed credential and explicit environment, in
     const readShop = async () => (await db.select().from(shops).where(eq(shops.orgId, orgId)))[0];
     assert.equal((await readShop()).landedCostAccountId, account.id);
     assert.equal(account.accountRef, zonosAccountRef(token));
-    const resolve = (live: boolean) => getLandedCostPort(db, orgId, live, account.accountRef);
+    const resolve = (live: boolean) => getLandedCostPort(db, orgId, live, account.accountRef, experimentalEnv);
+    await assert.rejects(getLandedCostPort(db, orgId, false, account.accountRef, {}), /ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS/);
     assert.equal((await resolve(false)).live, false);
     await assert.rejects(resolve(true), /configuration/);
-    await assert.rejects(getLandedCostPort(db, orgId, false, "wrong-account"), /mismatch/);
+    await assert.rejects(getLandedCostPort(db, orgId, false, "wrong-account", experimentalEnv), /mismatch/);
     const settings = await currentShopSettings(db, orgId);
     for (const environment of [undefined, "production"]) {
       await assert.rejects(withShopSettings(orgId, { ...settings, zonos: { ...settings.zonos, environment } }, () => resolve(false)), /configuration/);

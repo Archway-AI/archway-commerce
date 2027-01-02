@@ -18,14 +18,14 @@ type Money = { shopMoney: { amount: string } };
 type Made = { refund: { totalRefundedSet: Money } | null;
   userErrors: { field: string[]; message: string }[] };
 
-const MUTATION = `mutation($input: RefundInput!) { refundCreate(input: $input) {
+const MUTATION = `mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) {
   refund { totalRefundedSet { shopMoney { amount } } }
   userErrors { field message } } }`;
 
 async function refundCreate(input: Record<string, unknown>): Promise<Made> {
   const r = await w.app.request("/admin/api/2026-10/graphql.json", { method: "POST",
-    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": crypto.randomUUID() },
-    body: JSON.stringify({ query: MUTATION, variables: { input } }) });
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: MUTATION, variables: { input, key: crypto.randomUUID() } }) });
   return ((await r.json()) as { data: { refundCreate: Made } }).data.refundCreate;
 }
 

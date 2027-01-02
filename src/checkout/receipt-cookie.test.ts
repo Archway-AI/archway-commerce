@@ -107,9 +107,18 @@ describe("the completed-checkout cookie on the shopper's pages", () => {
     const again = await app.request(link(paid.cart));
     assert.deepEqual(again.headers.getSetCookie(), [], "a paid cart's link");
     const free = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], "free@example.com");
-    const placed = await app.request(link(free));
+    const review = await app.request(link(free));
+    assert.equal(review.status, 200);
+    assert.deepEqual(review.headers.getSetCookie(), [], "the GET review of a free cart never sets the cookie");
+    const reviewHtml = await review.text();
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)![1];
+    const placed = await app.request(`/checkouts/cn/${free.token}/complete?key=${encodeURIComponent(free.key)}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
     assert.equal(placed.status, 303);
-    assert.deepEqual(placed.headers.getSetCookie(), [], "the visit that places a free order");
+    assert.ok(cookieOf(placed, free.id), "the POST confirmation sets the cart's cookie");
     assert.ok(cookieOf(await app.request(new URL(placed.headers.get("location")!).pathname + new URL(placed.headers.get("location")!).search), free.id), "its thank-you page does");
   });
 
@@ -209,7 +218,14 @@ describe("the completed-checkout cookie on the shopper's pages", () => {
   test("a free cart: the shopper who placed it keeps the receipt; a later visit without the cookie is the paid card", async () => {
     const email = "freerevisit@example.com";
     const free = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], email);
-    const placed = await visit(free);
+    const review = await visit(free);
+    assert.equal(review.status, 200);
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(await review.text())![1];
+    const placed = await app.request(`/checkouts/cn/${free.token}/complete?key=${encodeURIComponent(free.key)}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
     assert.equal(placed.status, 303);
     const where = new URL(placed.headers.get("location")!);
     const sessionId = where.searchParams.get("session_id")!;

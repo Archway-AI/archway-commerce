@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { brotliDecompressSync } from "node:zlib";
 import { mockShop } from "../content/test-support.ts";
 import type { MockShop } from "../content/test-support.ts";
 import { toCsv, toJson } from "./feed.ts";
@@ -167,5 +168,31 @@ describe("product feed", () => {
     const json = JSON.parse(await (await fetchFeed("acp/products.json")).text());
     const jpyVariant = json.products.flatMap((p: Json) => p.variants).find((v: Json) => v.price.currency === "JPY");
     assert.equal(jpyVariant.price.amount, 2000);
+  });
+
+  test("returns deterministic ETag, 304 on If-None-Match, and br compression via middleware", async () => {
+    for (const file of ["google/products.csv", "meta/products.json", "acp/products.jsonl"]) {
+      const first = await fetchFeed(file);
+      assert.equal(first.status, 200, file);
+      const etag = first.headers.get("etag");
+      assert.match(etag ?? "", /^"[a-f0-9]{32}"$/, `${file} ETag`);
+      assert.match(first.headers.get("vary") ?? "", /\bAccept-Encoding\b/i, `${file} Vary`);
+      const body = await first.text();
+
+      const notMod = await fetchFeed(file, { "X-Shopify-Storefront-Access-Token": TOKEN, "If-None-Match": etag! });
+      assert.equal(notMod.status, 304, `${file} 304`);
+      assert.equal(await notMod.text(), "");
+
+      if (Buffer.byteLength(body, "utf8") >= 1024) {
+        const br = await fetchFeed(file, { "X-Shopify-Storefront-Access-Token": TOKEN, "Accept-Encoding": "br" });
+        assert.equal(br.status, 200, `${file} br`);
+        assert.equal(br.headers.get("content-encoding"), "br", `${file} content-encoding`);
+        const brEtag = br.headers.get("etag");
+        assert.ok(brEtag, `${file} br etag`);
+        assert.equal(brotliDecompressSync(Buffer.from(await br.arrayBuffer())).toString("utf8"), body);
+        const brNotMod = await fetchFeed(file, { "X-Shopify-Storefront-Access-Token": TOKEN, "Accept-Encoding": "br", "If-None-Match": brEtag! });
+        assert.equal(brNotMod.status, 304, `${file} br 304`);
+      }
+    }
   });
 });

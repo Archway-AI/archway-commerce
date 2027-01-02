@@ -50,9 +50,12 @@ it("omits exchange replacements that the refund API cannot refund", () => {
 });
 
 describe("refund page cards", () => {
-  it("groups lines by fulfillment status and offers only what is still refundable", () => {
+  it("groups lines by fulfillment status, splitting partially fulfilled lines across both cards", () => {
     const cards = refundCards([line({ id: "u" }), line({ id: "f", fulfilledQuantity: 2 }), line({ id: "done", refundedQuantity: 3 })]);
-    expect(cards.map((c) => [c.status, c.lines.map((l) => [l.id, l.max])])).toEqual([["unfulfilled", [["u", 3]]], ["fulfilled", [["f", 3]]]]);
+    expect(cards.map((c) => [c.status, c.lines.map((l) => [l.id, l.max])])).toEqual([
+      ["unfulfilled", [["u", 3], ["f", 1]]],
+      ["fulfilled", [["f", 2]]],
+    ]);
   });
 });
 

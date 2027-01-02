@@ -62,7 +62,7 @@ function present(deps: CartDeps, s: CartSnapshot, warnings: { code: string; mess
       quantity: line.quantity,
       totals: [
         { type: "subtotal", amount: Number(priced.subtotalMinor) },
-        { type: "items_discount", amount: -Number(discount) },
+        ...(discount > 0n ? [{ type: "items_discount", amount: -Number(discount) }] : []),
         { type: "total", amount: Number(priced.totalMinor) },
       ],
     };
@@ -76,7 +76,7 @@ function present(deps: CartDeps, s: CartSnapshot, warnings: { code: string; mess
     // Estimates, as UCP says of a cart: shipping and tax are settled at checkout.
     totals: [
       { type: "subtotal", amount: Number(pricing.subtotalMinor) },
-      { type: "items_discount", amount: -Number(itemsDiscount) },
+      ...(itemsDiscount > 0n ? [{ type: "items_discount", amount: -Number(itemsDiscount) }] : []),
       { type: "total", amount: Number(pricing.totalMinor) },
     ],
     messages: [...warnings.map((w) => message(w, lineIds)), ...extra],
@@ -189,14 +189,22 @@ const failed = (errors: { code: string; message: string; field: string[] }[], pa
 
 const codesOf = (cart: Json): string[] => (Array.isArray(cart.discounts?.codes) ? cart.discounts.codes.filter((c: unknown) => typeof c === "string") : []);
 
+const buyerIdentityOf = (cart: Json): { email?: string; countryCode?: string } | undefined => {
+  const email = typeof cart.buyer?.email === "string" ? cart.buyer.email : undefined;
+  const countryCode = typeof cart.context?.address_country === "string" ? cart.context.address_country.toUpperCase() : undefined;
+  if (email === undefined && countryCode === undefined) return undefined;
+  return { ...(email !== undefined ? { email } : {}), ...(countryCode !== undefined ? { countryCode } : {}) };
+};
+
 export async function createCart(deps: CartDeps, args: Json) {
   const cart = cartInput(args);
   const refused = await refusals(deps, cart.line_items);
   if (refused.length) return errorResult(CAP.cart, refused);
   const profile = typeof args.meta?.["ucp-agent"]?.profile === "string" ? args.meta["ucp-agent"].profile : undefined;
+  const buyerIdentity = buyerIdentityOf(cart);
   const made = await writeCart(deps.ctx, { kind: "create", input: {
     lines: cart.line_items.map((l: Json) => ({ merchandiseId: l.item.id, quantity: l.quantity })),
-    ...(typeof cart.buyer?.email === "string" ? { buyerIdentity: { email: cart.buyer.email, ...(typeof cart.context?.address_country === "string" ? { countryCode: cart.context.address_country.toUpperCase() } : {}) } } : {}),
+    ...(buyerIdentity ? { buyerIdentity } : {}),
     ...(codesOf(cart).length ? { discountCodes: codesOf(cart) } : {}),
     ...(profile ? { attributes: [{ key: "sales_channel", value: "ucp" }, { key: "ucp_agent_profile", value: profile }] } : {}),
   } });
@@ -257,7 +265,8 @@ export async function updateCart(deps: CartDeps, args: Json) {
   if (changed.length) steps.push({ kind: "update", lines: changed.map(([lineId, quantity]) => ({ id: lineGid(snap.cart.token, lineId), quantity })) });
   if (add.length) steps.push({ kind: "add", lines: add });
   if (codesOf(cart).length || snap.cart.discountCodes.length) steps.push({ kind: "discount", discountCodes: codesOf(cart) });
-  if (typeof cart.buyer?.email === "string") steps.push({ kind: "buyer", buyerIdentity: { email: cart.buyer.email, ...(typeof cart.context?.address_country === "string" ? { countryCode: cart.context.address_country.toUpperCase() } : {}) } });
+  const buyerIdentity = buyerIdentityOf(cart);
+  if (buyerIdentity) steps.push({ kind: "buyer", buyerIdentity });
   for (const step of steps) {
     const errors = await apply(step);
     if (errors) return failed(errors);

@@ -22,32 +22,36 @@ import { commandLine, freePort, Runner, tail, type Context, type Need, type Step
 import { envFileLiveKeys, liveKeyVariables, redact, stripeTestKeyProblem, type Env } from "./safety.ts";
 import { scenarioIds } from "./chaos/scenarios.ts";
 import { RELEASE, SUITES, SUITE_NAMES } from "./suites/index.ts";
+import { resolveDefaultBase, tryResolveDefaultBase } from "./suites/steps.ts";
 import { TOXIPROXY_BIN } from "./suites/chaos.ts";
 import { exitCodeOf, overallOf, renderReport, type StepResult, type Verdict } from "./verdict.ts";
 
+export { resolveDefaultBase, tryResolveDefaultBase };
+
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 
-export type Options = { suite: string; out?: string; dryRun: boolean; keepDb: boolean; only?: string; verbose: boolean; baseRef: string; chromium: string };
+export type Options = { suite: string; out?: string; dryRun: boolean; keepDb: boolean; only?: string; verbose: boolean; baseRef: string; chromium: string; strictOracle: boolean };
 export type Command = { kind: "help" } | { kind: "list" } | ({ kind: "run" } & Options);
 
 export class UsageError extends Error {}
 
 export const USAGE = `Usage: pnpm verify --list
-       pnpm verify <${SUITE_NAMES.join("|")}> [--out <dir>] [--dry-run] [--keep-db] [--only "<step name>"] [--verbose] [--base-ref <ref>] [--chromium <path>]
+       pnpm verify <${SUITE_NAMES.join("|")}> [--out <dir>] [--dry-run] [--keep-db] [--only "<step name>"] [--verbose] [--base <ref>|--base-ref <ref>] [--chromium <path>] [--strict-oracle]
        pnpm verify anonymize --in <raw-dir> --out <anon-dir> [--salt-file <file>] [--renumber]
        pnpm verify oracle --money|--analytics|--catalog|--customers [--fixtures <anon-dir>] [--shop-tz <iana>] [--out <dir>] [--keep-db]
        pnpm verify oracle --self-test [--out <dir>]
        pnpm verify chaos [--scenario <id>]`;
 
 /** Parses the arguments after `pnpm verify`. Throws UsageError on anything it does not know. */
-export function parseCli(argv: string[], env: Env = {}): Command {
+export function parseCli(argv: string[], env: Env = {}, repo = REPO): Command {
   let parsed;
   try {
     parsed = parseArgs({
       args: argv, allowPositionals: true, strict: true,
       options: {
         list: { type: "boolean" }, help: { type: "boolean", short: "h" }, out: { type: "string" }, "dry-run": { type: "boolean" }, "keep-db": { type: "boolean" },
-        only: { type: "string" }, scenario: { type: "string" }, verbose: { type: "boolean" }, "base-ref": { type: "string" }, chromium: { type: "string" },
+        only: { type: "string" }, scenario: { type: "string" }, verbose: { type: "boolean" }, base: { type: "string" }, "base-ref": { type: "string" }, chromium: { type: "string" },
+        "strict-oracle": { type: "boolean" },
       },
     });
   } catch (error) {
@@ -63,15 +67,25 @@ export function parseCli(argv: string[], env: Env = {}): Command {
   const suite = positionals[0];
   if (!SUITE_NAMES.includes(suite)) throw new UsageError(`unknown suite ${suite}; suites: ${SUITE_NAMES.join(", ")}`);
   if (values.only !== undefined && !values.only.trim()) throw new UsageError("--only needs a step name");
+  if (values.base !== undefined && !values.base.trim()) throw new UsageError("--base needs a git ref");
+  if (values["base-ref"] !== undefined && !values["base-ref"].trim()) throw new UsageError("--base-ref needs a git ref");
+  if (values.base !== undefined && values["base-ref"] !== undefined && values.base.trim() !== values["base-ref"].trim()) {
+    throw new UsageError("pass either --base or --base-ref, not both with different values");
+  }
   if (values.scenario !== undefined) {
     if (suite !== "chaos") throw new UsageError("--scenario is for the chaos suite");
     if (!scenarioIds().includes(values.scenario)) throw new UsageError(`unknown scenario ${values.scenario}; scenarios: ${scenarioIds().join(", ")}`);
     if (values.only !== undefined) throw new UsageError("--scenario and --only name one step each: pass one");
     values.only = `scenario ${values.scenario}`;
   }
+  const explicitBase = values.base?.trim() || values["base-ref"]?.trim() || env.VERIFY_BASE?.trim() || undefined;
+  const baseRef = explicitBase ?? (() => {
+    const resolved = tryResolveDefaultBase(repo);
+    return resolved.ok ? resolved.ref : "";
+  })();
   return {
     kind: "run", suite, out: values.out, dryRun: !!values["dry-run"], keepDb: !!values["keep-db"], only: values.only, verbose: !!values.verbose,
-    baseRef: values["base-ref"] ?? "origin/m1/v1", chromium: values.chromium ?? env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+    baseRef, chromium: values.chromium ?? env.CHROMIUM_PATH ?? "/usr/bin/chromium", strictOracle: !!values["strict-oracle"],
   };
 }
 
@@ -148,7 +162,7 @@ const selected = (steps: Step[], only?: string) => (only ? steps.filter((s) => s
 
 function contextFor(suite: Suite, runid: string, out: string, opts: Options, env: Env, created: Set<string>): Context {
   return {
-    repo: REPO, out, runid, suite: suite.name, env, options: { baseRef: opts.baseRef, chromium: opts.chromium }, port: freePort,
+    repo: REPO, out, runid, suite: suite.name, env, options: { baseRef: opts.baseRef, chromium: opts.chromium, strictOracle: opts.strictOracle }, port: freePort,
     db: (part) => {
       const name = databaseName(suite.name, runid, part);
       const target = checkTarget(env.DATABASE_URL, name);
@@ -171,7 +185,7 @@ async function printPlan(opts: Options, runid: string, env: Env) {
     console.log(`   needs: ${suite.needs.length ? suite.needs.map((n) => NEED_TEXT[n]).join("; ") : "nothing"}; estimate ${suite.estimate}`);
     console.log(problems.length ? `   a real run here would SKIP this suite: ${problems.join("; ")}` : "   a real run here can run this suite");
     const steps = selected(await suite.plan(contextFor(suite, runid, "<out>", opts, env, new Set())), opts.only);
-    steps.forEach((s, i) => console.log(`   ${String(i + 1).padStart(2)}. ${s.kind === "service" ? "[service] " : ""}${s.name}${s.skip ? `  (skipped: ${s.skip})` : ""}\n       ${commandLine(s)}`));
+    steps.forEach((s, i) => console.log(`   ${String(i + 1).padStart(2)}. ${s.kind === "service" ? "[service] " : ""}${s.name}${s.skip ? `  (skipped: ${s.skip})` : ""}${s.fail ? `  (would fail: ${s.fail})` : ""}\n       ${commandLine(s)}`));
   }
 }
 

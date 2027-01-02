@@ -1,9 +1,34 @@
 {
   "name": "@archway/commerce-cli",
   "version": "0.1.0",
-  "description": "Offline CLI for adapting Shopify apps and planning Shopify Liquid theme migrations to Archway Commerce.",
-  "private": true,
+  "description": "Archway Commerce CLI: adapt Shopify apps, plan Shopify Liquid theme migrations, check a local install, inspect app sources, and manage payment reconciliation.",
   "license": "Apache-2.0",
   "type": "module",
-  "bin": { "archway": "./src/cli.ts" }
+  "publishConfig": { "access": "public" },
+  "repository": { "type": "git", "url": "https://github.com/Archway-AI/archway-commerce.git", "directory": "packages/cli" },
+  "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/packages/cli#readme",
+  "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
+  "engines": { "node": ">=26" },
+  "bin": { "archway": "./dist/cli.js" },
+  "exports": {
+    ".": "./dist/cli.js",
+    "./doctor": "./dist/doctor.js",
+    "./mcp-config": "./dist/mcp-config.js",
+    "./reconciliation": "./dist/reconciliation.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "dependencies": {
+    "@babel/parser": "^8.1.9",
+    "graphql": "17.0.2",
+    "liquidjs": "10.31.0",
+    "smol-toml": "^1.9.1"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "prepack": "node scripts/build.ts",
+    "test": "node --test \"src/**/*.test.ts\""
+  }
 }

@@ -2,13 +2,15 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
-import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
+import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from "lucide-react";
+import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../../components/governed-notice.tsx";
 import { EmptyState, StatusBadge } from "../../../../../components/ui.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
+import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
 import { formatDateTime, formatInt } from "../../../../../lib/format.ts";
 import {
+  canDeleteStandaloneFunction,
   canToggleFunctionDirectly,
   formatFuelUsage,
   formatFunctionSchedule,
@@ -26,11 +28,13 @@ function FunctionRow({
   appLink,
   canWrite,
   timeZone,
+  onDeleted,
 }: {
   fn: ShopFunctionView;
   appLink?: AppLinkSummary | undefined;
   canWrite: boolean;
   timeZone?: string | undefined;
+  onDeleted: (id: string, title: string) => void;
 }) {
   const [fn, setFn] = useState(initialFn);
   const [seenKey, setSeenKey] = useState(`${initialFn.id}:${initialFn.version}:${initialFn.enabled}`);
@@ -44,6 +48,7 @@ function FunctionRow({
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [runs, setRuns] = useState<FunctionRunView[] | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const toggleAction = fn.enabled ? "disable" : "enable";
   const actionName = fn.enabled ? "cm.function.disable" : "cm.function.enable";
@@ -51,11 +56,32 @@ function FunctionRow({
   const { busy, feedback, run, startOver } = useGovernedAction([
     { keyPrefix: `ui-function-enable-${fn.id}`, subject: `enabling ${fn.title}` },
     { keyPrefix: `ui-function-disable-${fn.id}`, subject: `disabling ${fn.title}` },
+    { keyPrefix: `ui-function-delete-${fn.id}`, subject: `deleting ${fn.title}` },
   ]);
 
   const directToggle = canToggleFunctionDirectly(fn.target);
+  const canDelete = canWrite && canDeleteStandaloneFunction(fn);
   const hint = registrationManagementHint(fn.target);
   const schedule = formatFunctionSchedule(fn.startsAt, fn.endsAt, timeZone);
+
+  async function handleDelete() {
+    setConfirmDelete(false);
+    const result = await run({
+      keyPrefix: `ui-function-delete-${fn.id}`,
+      fingerprint: JSON.stringify({ id: fn.id, action: "delete", version: fn.version }),
+      subject: `deleting ${fn.title}`,
+      noun: "function",
+      call: (key) =>
+        callAdminApi(`/functions/${encodeURIComponent(fn.id)}?expectedVersion=${fn.version}`, {
+          method: "DELETE",
+          idempotencyKey: key,
+        }),
+      ok: `${fn.title} deleted.`,
+    });
+    if (result?.outcome.kind === "done") {
+      onDeleted(fn.id, fn.title);
+    }
+  }
 
   async function handleToggle() {
     const body = { expectedVersion: fn.version };
@@ -163,8 +189,36 @@ function FunctionRow({
               {busy ? (fn.enabled ? "Disabling…" : "Enabling…") : fn.enabled ? "Disable" : "Enable"}
             </Button>
           )}
+          {canDelete && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              aria-label={`Delete ${fn.title}`}
+              data-archway-action="cm.function.delete"
+              className="text-danger hover:bg-danger/10 hover:text-danger"
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 className="size-3.5" aria-hidden />
+              Delete
+            </Button>
+          )}
         </div>
       </div>
+
+      {canDelete && (
+        <ConfirmDialog
+          open={confirmDelete}
+          onOpenChange={setConfirmDelete}
+          title={`Delete ${fn.title}?`}
+          description="This permanently deletes this standalone Wasm function and stops it from running at checkout. This cannot be undone."
+          confirmLabel="Delete function"
+          danger
+          busy={busy}
+          onConfirm={() => void handleDelete()}
+        />
+      )}
 
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
 
@@ -244,21 +298,34 @@ export function FunctionsManager({
   emptyTitle?: string | undefined;
   emptyDescription?: string | undefined;
 }) {
-  if (functions.length === 0) {
-    return <EmptyState title={emptyTitle} description={emptyDescription} />;
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
+  const [notice, setNotice] = useState<ActionFeedback | null>(null);
+  const visible = functions.filter((fn) => !deletedIds.includes(fn.id));
+
+  function handleDeleted(id: string, title: string) {
+    setDeletedIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setNotice({ kind: "ok", message: `${title} deleted.` });
   }
 
   return (
-    <ul aria-label="Installed Wasm functions" className="divide-y divide-line overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-      {functions.map((fn) => (
-        <FunctionRow
-          key={fn.id}
-          fn={fn}
-          appLink={fn.appId ? appLinks[fn.appId] : undefined}
-          canWrite={canWrite}
-          timeZone={timeZone}
-        />
-      ))}
-    </ul>
+    <div className="space-y-3">
+      <GovernedFeedback feedback={notice} />
+      {visible.length === 0 ? (
+        <EmptyState title={emptyTitle} description={emptyDescription} />
+      ) : (
+        <ul aria-label="Installed Wasm functions" className="divide-y divide-line overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+          {visible.map((fn) => (
+            <FunctionRow
+              key={fn.id}
+              fn={fn}
+              appLink={fn.appId ? appLinks[fn.appId] : undefined}
+              canWrite={canWrite}
+              timeZone={timeZone}
+              onDeleted={handleDeleted}
+            />
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

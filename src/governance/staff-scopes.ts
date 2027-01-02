@@ -49,6 +49,7 @@ const PERSON_ACTIONS: Readonly<Record<string, readonly Scope[]>> = {
   "cm.approval.release_refund_reservation": ["write_orders"],
   "cm.customers.data_request": ["write_customers"],
   "cm.gift_card.import": ["write_discounts"],
+  "cm.payment.reconciliation_resolve": ["write_settings"],
 };
 const PERSON_AREAS: Readonly<Record<string, readonly Scope[]>> = {
   saved_search: ["write_settings"],
@@ -126,7 +127,7 @@ export const READ_SCOPES: Readonly<Record<string, Scope | null>> = {
   "local-delivery": "read_settings", markets: "read_settings", "backup-region": "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
   policies: "read_settings", shipping: "read_settings", "shipping-profiles": "read_settings", packages: "read_settings", tax: "read_settings",
   // Owner-only reads (src/shop/billing-admin.ts, src/ops/backups-routes.ts): the scope is the floor, the handler's owner check is the rule.
-  billing: "read_settings", backups: "read_settings",
+  billing: "read_settings", backups: "read_settings", "storefront-token": "read_settings",
   ucp: "read_settings", import: "read_settings", imports: "read_settings", "import-jobs": "read_settings", payments: "read_settings", "return-policy": "read_settings",
   "order-risk-settings": "read_settings", "packing-slip-template": "read_settings", metafields: "read_settings", "metafield-definitions": "read_settings",
   "standard-metafield-definition-templates": "read_settings",

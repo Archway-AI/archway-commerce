@@ -6,13 +6,13 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { UserError, WriteError } from "../admin/input.ts";
 import { prepared } from "../db/prepared.ts";
-import type { Tx } from "../db/client.ts";
+import type { Queryable, Tx } from "../db/client.ts";
 import { orderLines, outbox, orders, products, variants, type Attribute } from "../db/schema.ts";
 import { decimal, fractionDigits, gid } from "../format.ts";
 import { issueCardsForOrder } from "../giftcards/products.ts";
 import { issueDigitalGrants } from "../digital/store.ts";
 import { isQuietTx } from "../importer/quiet.ts";
-import { orderRefMatch } from "./holds.ts";
+import { orderRefMatch, parseOrderRef } from "./holds.ts";
 import { computePaidSnapshotEligibility } from "./fulfillment-eligibility.ts";
 import { processPaidOrder } from "./processing.ts";
 import { buildOrderCancelledSnapshot, buildOrderSnapshot, buildOrderSnapshotFromLines, type OrderSnapshotLineInput } from "../events/archway-v1.ts";
@@ -58,12 +58,44 @@ export async function lockOrder(tx: Tx, orgId: string, ref: string): Promise<Ord
 }
 
 /** The same lookup without the lock, for planners and reads. */
-export async function findOrder(db: Tx | import("../db/client.ts").Db, orgId: string, ref: string): Promise<OrderRow> {
+export async function findOrder(db: Queryable, orgId: string, ref: string): Promise<OrderRow> {
   const match = orderRefMatch(ref);
   if (!match) throw new WriteError(404, "order not found");
   const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), match)).limit(1);
   if (!order) throw new WriteError(404, "order not found");
   return order;
+}
+
+export type OrderIdFilterResult = { empty: true } | { empty: false; orderId?: string };
+
+/** Resolves optional orderId (UUID) and orderRef (number, legacy id, or UUID) query filters into one canonical order UUID or an empty-result signal. */
+export async function resolveOrderIdFilter(
+  q: Queryable,
+  orgId: string,
+  orderId: string | null | undefined,
+  orderRef: string | null | undefined,
+  orderIdField = "orderId",
+): Promise<OrderIdFilterResult> {
+  let resolved = orderId !== null && orderId !== undefined ? uuidOf(orderId, orderIdField) : undefined;
+  const trimmedRef = orderRef?.trim();
+  if (trimmedRef) {
+    const parsed = parseOrderRef(trimmedRef);
+    if (!parsed) return { empty: true };
+    let refOrderId: string;
+    if (parsed.kind === "id") {
+      refOrderId = parsed.value;
+    } else {
+      try {
+        refOrderId = (await findOrder(q, orgId, trimmedRef)).id;
+      } catch (error) {
+        if (error instanceof WriteError && error.status === 404) return { empty: true };
+        throw error;
+      }
+    }
+    if (resolved && resolved !== refOrderId) return { empty: true };
+    resolved = refOrderId;
+  }
+  return { empty: false, orderId: resolved };
 }
 
 export const orderGid = (order: Pick<OrderRow, "legacyId">) => gid("Order", order.legacyId);

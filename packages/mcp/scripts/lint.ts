@@ -12,7 +12,23 @@ for (const f of shipped) {
   where(/from\s+["'](?:\.\.\/)+src\//, "imports the engine's source: the server reaches the engine only over HTTP");
   where(/from\s+["'](?:pg|drizzle-orm[^"']*|postgres)["']/, "imports a database client: the server never touches the database");
   where(/DATABASE_URL|ARCHWAY_ADMIN_TOKEN|STRIPE_SECRET_KEY/, "names a credential the server must not hold");
-  where(/console\.(log|info|debug)\(|process\.stdout\.write/, "writes to stdout, which carries the MCP protocol on stdio");
+  where(/console\.(log|info|debug)\(/, "writes to stdout, which carries the MCP protocol on stdio");
+  if (f !== "cli.ts") {
+    where(/process\.stdout\.write/, "writes to stdout, which carries the MCP protocol on stdio");
+  } else {
+    const startIdx = text.search(/startHttp\(|new StdioServerTransport\(/);
+    const lines = text.split("\n");
+    let offset = 0;
+    for (const line of lines) {
+      if (/process\.stdout\.write/.test(line)) {
+        const earlyExit = /^\s*if\s*\(values\.(?:help|version|check)\)\s*return\s+void\s+process\.stdout\.write\(/.test(line);
+        if (!earlyExit || (startIdx !== -1 && offset >= startIdx)) {
+          problems.push(`${f}: writes to stdout outside an early-exit --help/--version/--check branch`);
+        }
+      }
+      offset += line.length + 1;
+    }
+  }
   where(/:\s*any\b|as any\b/, "uses `any` in shipped code");
 }
 for (const f of files) {

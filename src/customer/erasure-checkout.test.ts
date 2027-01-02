@@ -163,13 +163,22 @@ test("a free order's checkout and the erasure of the buyer, parked: neither is k
     await w.place(line(w), { email: A });
     const a = await custId(w, A);
     const cart = await newCart(w.shop, line(w), ["FREE"], A);
+    const review = await w.app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    assert.equal(review.status, 200);
+    const reviewHtml = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
     const before = await deadlocks(w);
     const erasure = await w.t.pool.connect();
     let killed: unknown, res: Response;
     try {
       await erasure.query("begin");
       await erasure.query("select id from base.cm__customers where org_id = $1 and id = $2 for update", [w.shop.orgId, a]);
-      const visiting = w.app.request(`/checkout/${cart.token}?key=${cart.key}`);
+      const visiting = w.app.request(action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
       await untilWaiting(w, 1);
       // What an erasure does next: the person's carts, then the checkouts of those carts.
       try {

@@ -1,12 +1,12 @@
-// The caller's address for rate limits: forwarded headers are believed only when the deployment sits behind a proxy that sets them (Vercel).
+// The caller's address for rate limits: forwarded headers are believed only when the deployment sits behind a trusted proxy.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Hono } from "hono";
-import { clientOf, trustedProxy, trustedProxyHops } from "./http.ts";
+import { clientOf, preferRealIpHeader, trustedProxy, trustedProxyHops } from "./http.ts";
 
-const ask = async (headers: Record<string, string>, trust: boolean | undefined, socket?: string, hops?: number) => {
+const ask = async (headers: Record<string, string>, trust: boolean | undefined, socket?: string, hops?: number, preferRealIp?: boolean) => {
   const app = new Hono<{ Bindings: { incoming?: { socket: { remoteAddress?: string } } } }>();
-  app.get("/", (c) => c.json({ client: clientOf(c, trust, hops) ?? null }));
+  app.get("/", (c) => c.json({ client: clientOf(c, trust, hops, preferRealIp) ?? null }));
   const res = await app.request("/", { headers }, socket ? { incoming: { socket: { remoteAddress: socket } } } : {});
   return (await res.json() as { client: string | null }).client;
 };
@@ -18,6 +18,19 @@ describe("trustedProxy", () => {
     assert.equal(trustedProxy({ TRUST_PROXY: "true" }), true);
     assert.equal(trustedProxy({ VERCEL: "1", TRUST_PROXY: "false" }), false);
     assert.equal(trustedProxy({ VERCEL: "1", TRUST_PROXY: "0" }), false);
+  });
+});
+
+describe("preferRealIpHeader", () => {
+  test("only prefers x-real-ip on Vercel when TRUST_PROXY is unset", () => {
+    assert.equal(preferRealIpHeader({}), false);
+    assert.equal(preferRealIpHeader({ VERCEL: "1" }), true);
+    assert.equal(preferRealIpHeader({ TRUST_PROXY: "true" }), false);
+    assert.equal(preferRealIpHeader({ TRUST_PROXY: "1" }), false);
+    assert.equal(preferRealIpHeader({ VERCEL: "1", TRUST_PROXY: "true" }), false);
+    assert.equal(preferRealIpHeader({ VERCEL: "1", TRUST_PROXY: "1" }), false);
+    assert.equal(preferRealIpHeader({ VERCEL: "1", TRUST_PROXY: "false" }), false);
+    assert.equal(preferRealIpHeader({ VERCEL: "1", TRUST_PROXY: "0" }), false);
   });
 });
 
@@ -41,11 +54,19 @@ describe("clientOf", () => {
     assert.equal(await ask(forged, false), null, "no socket address and no trust: nothing to count");
   });
 
-  test("behind a trusted proxy, x-real-ip takes precedence over x-forwarded-for", async () => {
-    assert.equal(await ask({ "x-real-ip": "9.9.9.9", "x-forwarded-for": "1.1.1.1, 8.8.8.8" }, true, "10.0.0.1"), "9.9.9.9");
-    assert.equal(await ask({ "x-real-ip": "  9.9.9.9  ", "x-forwarded-for": "8.8.8.8" }, true, "10.0.0.1", 2), "9.9.9.9");
-    assert.equal(await ask({}, true, "10.0.0.1"), null, "a trusted proxy that sent nothing: its own socket is shared by every caller, so it is not a key");
-    assert.equal(await ask({ "x-forwarded-for": " , , " }, true, "10.0.0.1"), null);
+  test("under explicit TRUST_PROXY, x-forwarded-for always wins over attacker-supplied x-real-ip, falling back to x-real-ip only when x-forwarded-for is absent", async () => {
+    assert.equal(await ask({ "x-real-ip": "9.9.9.9", "x-forwarded-for": "1.1.1.1, 8.8.8.8" }, true, "10.0.0.1", 1, false), "8.8.8.8");
+    assert.equal(await ask({ "x-real-ip": "  9.9.9.9  ", "x-forwarded-for": "198.51.100.1, 203.0.113.9, 10.0.0.2" }, true, "10.0.0.1", 2, false), "203.0.113.9");
+    assert.equal(await ask({ "x-real-ip": "  9.9.9.9  " }, true, "10.0.0.1", 1, false), "9.9.9.9");
+    assert.equal(await ask({}, true, "10.0.0.1", 1, false), null, "a trusted proxy that sent nothing: its own socket is shared by every caller, so it is not a key");
+    assert.equal(await ask({ "x-forwarded-for": " , , " }, true, "10.0.0.1", 1, false), null);
+    assert.equal(await ask({ "x-real-ip": "9.9.9.9", "x-forwarded-for": " , , " }, true, "10.0.0.1", 1, false), null);
+  });
+
+  test("on Vercel (preferRealIp=true), x-real-ip takes precedence over x-forwarded-for", async () => {
+    assert.equal(await ask({ "x-real-ip": "9.9.9.9", "x-forwarded-for": "1.1.1.1, 8.8.8.8" }, true, "10.0.0.1", 1, true), "9.9.9.9");
+    assert.equal(await ask({ "x-real-ip": "  9.9.9.9  ", "x-forwarded-for": "8.8.8.8" }, true, "10.0.0.1", 2, true), "9.9.9.9");
+    assert.equal(await ask({ "x-forwarded-for": "1.1.1.1, 8.8.8.8" }, true, "10.0.0.1", 1, true), "8.8.8.8");
   });
 
   test("behind a trusted proxy, counts hops from the right of x-forwarded-for so spoofed leftmost entries cannot bypass rate limits", async () => {

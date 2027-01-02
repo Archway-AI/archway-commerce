@@ -109,14 +109,18 @@ export type OrderDetailResponse = {
     imageUrl?: string | null;
     sku: string | null;
     quantity: number;
-    /** Units shipped and units refunded so far (the engine's order detail). */
+    /** Units shipped, refunded, and eligible for CANCEL/RETURN restock (the engine's order detail). */
     fulfilledQuantity?: number;
     refundedQuantity?: number;
+    refundableQuantity?: number;
+    cancellableQuantity?: number;
+    returnableQuantity?: number;
     unitPriceMinor: string;
     discountMinor: string;
     editDiscountMinor?: string;
     taxMinor: string;
     requiresShipping: boolean;
+    addedByEdit?: string | null;
     addedByReturn?: string | null;
     attributes: { key: string; value: string }[];
   }[];
@@ -148,8 +152,32 @@ export type OrderDetailResponse = {
     taxMinor: string;
     reason: string | null;
     stripeRefundId: string | null;
+    providerRefundId?: string | null;
+    giftTransactionId?: string | null;
     status: string;
     created: string;
+    refundLineItems?: {
+      lineItemId: string;
+      quantity: number;
+      amountMinor: string;
+      subtotalMinor: string;
+      taxMinor: string;
+      restock: boolean;
+      restockType: "CANCEL" | "RETURN" | "NO_RESTOCK";
+      locationId: string | null;
+    }[];
+  }[];
+  refundPlans?: {
+    requestId: string;
+    refundIds: string[];
+    legs: {
+      refundId: string;
+      provider: string;
+      status: string;
+      amountMinor: string;
+    }[];
+    replacementGiftCardId: string | null;
+    createdAt: string;
   }[];
   edits?: OrderEditView[];
   /** The engine's fence (src/orders/fence.ts): the plain refusal for item refunds and returns, and for edits, or null when they are open. */
@@ -877,6 +905,7 @@ export type VariantDetail = {
   available?: number | null;
   inventoryLevels?: VariantLocationLevel[];
   barcode?: string | null;
+  taxable?: boolean;
   inventoryTracked?: boolean;
   requiresShipping?: boolean;
   location?: string | null;
@@ -910,6 +939,8 @@ export type ProductDetail = Omit<ProductSummary, "variants"> & {
   categoryId?: string | null;
   seoTitle?: string | null;
   seoDescription?: string | null;
+  isGiftCard?: boolean;
+  taxCode?: string | null;
   media?: ProductMediaItem[];
   options?: ProductOptionDetail[];
   collections?: { id: string; title: string }[];
@@ -980,6 +1011,7 @@ export type OrderRisk = {
   riskLevel: "LOW" | "MEDIUM" | "HIGH";
   provider: string;
   createdAt: string;
+  assessmentState?: "complete" | "pending" | "pending_provider" | "not_applicable";
   facts: { description: string; sentiment: "NEGATIVE" | "NEUTRAL" | "POSITIVE"; signal: string }[];
 };
 
@@ -1783,6 +1815,18 @@ export type AppWriteResponse = {
   clientSecret?: string;
   accessToken?: string;
   created?: boolean;
+};
+
+export type StorefrontTokenStatusResponse = {
+  configured: boolean;
+  endpointUrl: string | null;
+  apiVersion: string;
+};
+
+export type StorefrontTokenRotateResponse = {
+  token?: string;
+  endpointUrl: string | null;
+  apiVersion: string;
 };
 
 export type AbandonedCheckoutRecoveryStatus = "not_recovered" | "recovered";

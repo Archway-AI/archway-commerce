@@ -48,6 +48,8 @@ it("requires the primary account and keeps fallbacks optional and labelled", () 
       { merchantAccountId: "example-A", paymentProvider: "Provider", providerAccountId: "synthetic-1", name: "A", live: false },
       { merchantAccountId: "example-B", paymentProvider: "Provider", providerAccountId: "synthetic-2", name: "B", live: true },
     ],
+    draft: { primary: "", first: "", second: "", shippingCountry: "" },
+    onDraftChange: () => {},
   }));
   const fields = dropdowns(html);
   expect(fields.map((field) => field.match(/ name="([^"]+)"/)?.[1])).toEqual(["primary", "first", "second", "onInactiveTarget"]);

@@ -57,7 +57,7 @@ function cart(functions: EnabledDiscountFunction[], overrides: PriceContext = {}
       id, legacyId: String(position + 1), productId: id, title: "Variant", sku: id, priceMinor: "500", compareAtMinor: null,
       currency: "USD", inventoryTracked: false, inventoryPolicy: "deny" as const, status: "active" as const,
       product: { id: gid("Product", position + 1), legacyId: String(position + 1), title: "Tee", handle: "tee", vendor: "Test", productType: "Shirt" },
-      requiresShipping: true, weightGrams: 100, isGiftCard: false, discountable: true,
+      taxable: true, requiresShipping: true, weightGrams: 100, isGiftCard: false, discountable: true,
       collectionIds: id === "A" ? [gid("Collection", 17)] : [], scheduled: [],
     },
   }));

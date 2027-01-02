@@ -33,6 +33,7 @@ vi.mock("../../src/components/ui/button.tsx", () => ({
   Button: ({ children }: { children: ReactNode }) => createElement("button", null, children),
 }));
 vi.mock("../../src/components/ui/tooltip.tsx", () => ({
+  TooltipProvider: ({ children }: { children: ReactNode }) => children,
   SimpleTooltip: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock("../../src/components/ui/dropdown-menu.tsx", () => {

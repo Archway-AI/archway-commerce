@@ -12,6 +12,6 @@
     "types": ["node"],
     "typeRoots": ["./node_modules/@types"]
   },
-  "include": ["src", "scripts", "conformance", "packages", "load"],
+  "include": ["src", "scripts", "conformance", "packages", "load", "examples"],
   "exclude": ["conformance/fixtures", "node_modules", "scripts/bench/lighthouse.ts", "packages/mcp"]
 }

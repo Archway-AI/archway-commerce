@@ -8,7 +8,7 @@ export const EXPERIMENTAL_LANDED_COST_ADAPTERS: ReadonlySet<string> = new Set(["
 export const EXPERIMENTAL_FRAUD_ADAPTERS: ReadonlySet<string> = new Set(["signifyd", "nofraud"]);
 
 export const EXPERIMENTAL_ADAPTERS_NOTE =
-  "Phase 1 supports Stripe, Stripe Tax, PayPal, and Braintree. Experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) are hidden by default. Set ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1 to opt in for sandbox testing.";
+  "Built-in providers include Stripe, Stripe Tax, PayPal, and Braintree. Experimental providers (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) are hidden by default. Set ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1 to opt in for sandbox testing.";
 
 export function isExperimentalAdaptersEnabled(status: unknown): boolean {
   return (

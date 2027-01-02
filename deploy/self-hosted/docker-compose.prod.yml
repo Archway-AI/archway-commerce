@@ -8,10 +8,15 @@
 # durable object storage (ARCHWAY_MEDIA_STORAGE=s3|cloudinary|vercel_blob) for media uploads.
 services:
   app:
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       NODE_ENV: "production"
       ARCHWAY_ENV: "production"
       TRUST_PROXY: "${TRUST_PROXY:-1}"
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-}"
       ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:?Set canonical HTTPS ARCHWAY_PUBLIC_URL in .env}"
       ARCHWAY_STOREFRONT_URL: "${ARCHWAY_STOREFRONT_URL:-}"
       STOREFRONT_ORIGIN: "${STOREFRONT_ORIGIN:-}"
@@ -19,16 +24,42 @@ services:
       ARCHWAY_WEBHOOK_KEY: "${ARCHWAY_WEBHOOK_KEY:?Set ARCHWAY_WEBHOOK_KEY in .env}"
       ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:?Set 32+ char ARCHWAY_CUSTOMER_SECRET in .env}"
       CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET in .env}"
+      ARCHWAY_ALLOW_LIVE_PAYMENTS: "${ARCHWAY_ALLOW_LIVE_PAYMENTS:-0}"
+      ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "${ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS:-0}"
+      ARCHWAY_ENABLE_PLAYGROUND: "0"
+      ARCHWAY_MEDIA_ORIGINS: "${ARCHWAY_MEDIA_ORIGINS:-}"
+      BLOB_READ_WRITE_TOKEN: "${BLOB_READ_WRITE_TOKEN:-}"
+      ARCHWAY_MEDIA_CLOUDINARY_CLOUD_NAME: "${ARCHWAY_MEDIA_CLOUDINARY_CLOUD_NAME:-}"
+      ARCHWAY_MEDIA_CLOUDINARY_API_KEY: "${ARCHWAY_MEDIA_CLOUDINARY_API_KEY:-}"
+      ARCHWAY_MEDIA_CLOUDINARY_API_SECRET: "${ARCHWAY_MEDIA_CLOUDINARY_API_SECRET:-}"
+      ARCHWAY_MEDIA_CLOUDINARY_FOLDER: "${ARCHWAY_MEDIA_CLOUDINARY_FOLDER:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-}"
+      SMTP_SECURITY: "${SMTP_SECURITY:-${SMTP_SECURE:-}}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-${SMTP_PASS:-}}"
 
   admin:
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       NODE_ENV: "production"
       TRUST_PROXY: "${TRUST_PROXY:-1}"
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-}"
       ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:?Set ADMIN_SESSION_SECRET in .env}"
       ADMIN_COOKIE_INSECURE: "0"
       ADMIN_BASE_URL: "${ADMIN_BASE_URL:?Set canonical HTTPS ADMIN_BASE_URL in .env}"
+      ARCHWAY_MEDIA_ORIGINS: "${ARCHWAY_MEDIA_ORIGINS:-}"
 
   cron:
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       NODE_ENV: "production"
       CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET in .env}"

@@ -13,10 +13,11 @@ vi.mock("radix-ui", async (original) => {
 });
 
 test("an open confirmation identifies its warning and title and keeps the destructive action disabled while busy", () => {
-  const html = renderToStaticMarkup(h(ConfirmDialog, {
+  const render = (busy: boolean) => renderToStaticMarkup(h(ConfirmDialog, {
     open: true, onOpenChange: vi.fn(), title: "Delete draft?", description: "This cannot be undone.",
-    confirmLabel: "Delete", danger: true, busy: true, onConfirm: vi.fn(),
+    confirmLabel: "Delete", danger: true, busy, onConfirm: vi.fn(),
   }));
+  const html = render(true);
   expect(html).toContain('role="dialog"');
   // Radix registers aria-labelledby and aria-describedby in layout effects after this server render.
   const title = html.match(/<h2[^>]* id="([^"]+)"[^>]*>Delete draft[?]<\/h2>/)?.[1];
@@ -29,7 +30,8 @@ test("an open confirmation identifies its warning and title and keeps the destru
   expect(html).toMatch(/bg-(?:ds-)?danger/);
   expect(html).toContain("Working...");
   expect(html.match(/<button[^>]* disabled/g)).toHaveLength(2);
-  expect(html).toMatch(/<button[^>]*aria-label="Close"[^>]*size-11/);
+  expect(html).not.toContain('aria-label="Close"');
+  expect(render(false)).toMatch(/<button[^>]*aria-label="Close"[^>]*size-11/);
 });
 
 test("a padded form retains its width, footer offsets, help reference and hidden close control", () => {

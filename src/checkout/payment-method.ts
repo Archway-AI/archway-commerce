@@ -107,16 +107,16 @@ function remember(key: string, method: PaymentMethod | null): PaymentMethod | nu
   return method;
 }
 
-/**
- * The method a paid order was paid with: the stored charge, else one read of Stripe. A subscription's first order has no payment intent of its
- * own (Stripe takes its payment through the first invoice), so its intent is the invoice's paid payment's. Null when Stripe does not answer in
- * time, has no succeeded charge, or its charge names another org: the page then shows the amount alone.
- */
 export async function orderPaymentMethod(db: Db, stripe: StripePort | undefined, order:
   Pick<OrderRow, "id" | "orgId" | "stripePaymentIntentId" | "stripeInvoiceId"> &
   Partial<Pick<OrderRow, "paymentProvider" | "providerAccountId" | "merchantAccountId" | "providerPaymentId" | "providerInvoiceId">>,
 ): Promise<PaymentMethod | null> {
-  if (order.paymentProvider && order.paymentProvider !== "stripe") return null;
+  if (order.paymentProvider && order.paymentProvider !== "stripe") {
+    if (!order.providerPaymentId) return null;
+    if (order.paymentProvider === "paypal") return { type: "paypal" };
+    if (order.paymentProvider === "braintree") return { type: "braintree" };
+    return null;
+  }
   // Legacy billing can attach an invoice after placement while clearing the original intent.
   const stripePaymentIntentId = !order.paymentProvider && order.stripeInvoiceId && !order.providerInvoiceId
     ? order.stripePaymentIntentId : order.providerPaymentId ?? order.stripePaymentIntentId;
@@ -174,13 +174,13 @@ async function invoiceIntent(stripe: StripePort, budget: Budget, invoice: string
   return payment ? intentOf(payment) : null;
 }
 
-const BRANDS: Record<string, string> = { visa: "Visa", mastercard: "Mastercard", amex: "American Express", discover: "Discover", diners: "Diners Club", jcb: "JCB", unionpay: "UnionPay", cartes_bancaires: "Cartes Bancaires", eftpos_au: "EFTPOS" };
+const BRANDS: Record<string, string> = { visa: "Visa", mastercard: "Mastercard", amex: "American Express", american_express: "American Express", discover: "Discover", diners: "Diners Club", jcb: "JCB", unionpay: "UnionPay", cartes_bancaires: "Cartes Bancaires", eftpos_au: "EFTPOS" };
 /** Stripe's `card.wallet.type` values (docs.stripe.com/api/charges/object#charge_object-payment_method_details-card-wallet-type). */
 const WALLETS: Record<string, string> = { apple_pay: "Apple Pay", google_pay: "Google Pay", link: "Link", samsung_pay: "Samsung Pay", amex_express_checkout: "Amex Express Checkout", masterpass: "Masterpass", visa_checkout: "Visa Checkout" };
 /** Stripe's payment method types, as the method's own brand writes its name. */
 const TYPES: Record<string, string> = {
   us_bank_account: "US bank account", acss_debit: "Pre-authorized debit", sepa_debit: "SEPA Direct Debit", bacs_debit: "Bacs Direct Debit", au_becs_debit: "BECS Direct Debit",
-  paypal: "PayPal", klarna: "Klarna", afterpay_clearpay: "Afterpay", affirm: "Affirm", zip: "Zip", link: "Link", cashapp: "Cash App Pay", amazon_pay: "Amazon Pay",
+  paypal: "PayPal", braintree: "Braintree", venmo: "Venmo", klarna: "Klarna", afterpay_clearpay: "Afterpay", affirm: "Affirm", zip: "Zip", link: "Link", cashapp: "Cash App Pay", amazon_pay: "Amazon Pay",
   revolut_pay: "Revolut Pay", mobilepay: "MobilePay", twint: "TWINT", swish: "Swish", alipay: "Alipay", wechat_pay: "WeChat Pay", grabpay: "GrabPay",
   ideal: "iDEAL", bancontact: "Bancontact", eps: "EPS", p24: "Przelewy24", blik: "BLIK", multibanco: "Multibanco",
   pix: "Pix", boleto: "Boleto", oxxo: "OXXO", konbini: "Konbini", promptpay: "PromptPay", paynow: "PayNow", fpx: "FPX",
@@ -193,7 +193,8 @@ const words = (value: string) => value.replace(/_/g, " ").replace(/^./, (c) => c
  */
 export function describePaymentMethod(method: PaymentMethod): string {
   if (method.type === "card") {
-    const brand = method.brand && method.brand !== "unknown" ? (BRANDS[method.brand] ?? words(method.brand)) : "Card";
+    const normalized = method.brand?.replace(/\s+/g, "_");
+    const brand = normalized && normalized !== "unknown" ? (BRANDS[normalized] ?? words(method.brand!)) : "Card";
     const card = method.last4 ? `${brand} ending in ${method.last4}` : brand;
     return method.wallet ? `${WALLETS[method.wallet] ?? words(method.wallet)} (${card})` : card;
   }

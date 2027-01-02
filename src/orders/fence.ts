@@ -85,6 +85,7 @@ export const MONEY_ACTION_FENCE: Record<string, { fenced: string } | { exempt: s
   "cm.orders.capture": { exempt: "settles the authorized balance without editing the order or returning funds" },
   "cm.orders.void": { exempt: "releases an uncaptured authorization without a refund" },
   "cm.payment.refund": { fenced: "src/orders/refund.ts" },
+  "cm.payment.reconciliation_resolve": { exempt: "resolves a stuck or ambiguous provider operation by confirming, binding, or reversing the original payment amount; it never edits an order or refunds by item" },
   "cm.order_edit.commit": { fenced: "src/orders/edit-session.ts" },
   "cm.return.settle_exchange": { fenced: "src/returns/exchange.ts" },
   "cm.order.mark_as_paid": { exempt: "collects the balance of an unpaid order; pays nothing out and edits nothing" },

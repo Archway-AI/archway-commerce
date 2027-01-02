@@ -1,3 +1,4 @@
+import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { DetailLayout } from "../../../../components/detail.tsx";
@@ -66,10 +67,18 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
     engineOrgFetch<{ definitions: CustomerMetafieldDefinition[] }>(session, "/metafield-definitions?ownerType=CUSTOMER"),
     engineOrgFetch<{ metafields: CustomerMetafieldItem[] }>(session, `/metafields?ownerType=CUSTOMER&ownerId=${encodeURIComponent(id)}`),
   ]);
+  if (!detailRes.ok) {
+    if (detailRes.status === 404) notFound();
+    return (
+      <Page title="Customer" breadcrumb={[{ label: "Customers", href: "/customers" }]}>
+        <div role="alert" className="banner banner-err">Could not load this customer. Reload the page to try again.</div>
+      </Page>
+    );
+  }
   const customerMetafieldDefs = mfDefsRes.ok ? mfDefsRes.data.definitions : [];
   const customerMetafieldVals = mfValsRes.ok ? mfValsRes.data.metafields : [];
   const timeZone = safeTimeZone(rawTimeZone);
-  const rawCustomer = detailRes.ok ? detailRes.data : null;
+  const rawCustomer = detailRes.data;
   const redacted = Boolean(rawCustomer && "redacted" in rawCustomer && rawCustomer.redacted);
   const customer: EngineCustomer | null = rawCustomer && !redacted ? (rawCustomer as EngineCustomer) : null;
   const depth = asCustomerRecord(rawCustomer);

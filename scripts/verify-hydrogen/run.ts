@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { API_VERSION } from "../../src/http/api-version.ts";
+import { findSystemBrowser } from "./browser.mjs";
 import { startRecordingProxy } from "./proxy.ts";
 import type { GraphqlTraceEntry, RecordingProxy } from "./proxy.ts";
 import { buildVerificationReport, formatReportMarkdown } from "./report.ts";
@@ -510,7 +511,10 @@ async function main(): Promise<void> {
     }
 
     // 6. Run Playwright suite.
-    logStep("Running Playwright E2E suite");
+    const systemBrowser = findSystemBrowser();
+    logStep(systemBrowser
+      ? `Running Playwright E2E suite with ${systemBrowser}`
+      : "Running Playwright E2E suite with Playwright's installed Chromium (run pnpm exec playwright install chromium if it is missing)");
     await runCommand("pnpm", ["exec", "playwright", "test", "--config", "playwright.config.mjs"], {
       cwd: HARNESS_DIR,
       inherit: true,
@@ -521,7 +525,7 @@ async function main(): Promise<void> {
         CART_STATE_FILE: cartStateFile,
         PLAYWRIGHT_JSON_OUTPUT_NAME: pwJsonPath,
         PLAYWRIGHT_OUTPUT_DIR: pwOutputDir,
-        CHROMIUM_PATH: process.env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+        ...(systemBrowser ? { CHROMIUM_PATH: systemBrowser } : {}),
       },
     });
 

@@ -1,3 +1,4 @@
+import { privateRoute } from "../../../../lib/private-route.ts";
 import { DIGITAL_UPLOAD_LIMIT, readBoundedBody, readProxyJson, UPLOAD_LIMIT } from "../../../../lib/request-body.ts";
 import { NextResponse } from "next/server";
 import { engineOrgFetch, engineOrgRequest } from "../../../../lib/engine.ts";
@@ -5,7 +6,7 @@ import { routeSession } from "../../../../lib/principal.ts";
 import { proxyPathProblem } from "../../../../lib/proxy-prefixes.ts";
 import { isSameOriginRequest } from "../../../../lib/same-origin.ts";
 
-async function handle(
+async function proxy(
   request: Request,
   context: { params: Promise<{ path: string[] }> },
 ) {
@@ -57,7 +58,6 @@ async function handle(
       return new Response(upstream.body, {
         status: upstream.status,
         headers: {
-          "cache-control": "private, no-store",
           "content-type": upstream.headers.get("content-type") ?? "text/csv; charset=utf-8",
           "content-disposition": upstream.headers.get("content-disposition") ?? "attachment",
         },
@@ -100,6 +100,7 @@ async function handle(
   return NextResponse.json(result.data, { status: result.status, headers });
 }
 
+const handle = privateRoute(proxy);
 export const GET = handle;
 export const POST = handle;
 export const PATCH = handle;

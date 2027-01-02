@@ -73,6 +73,7 @@ const coreActions = {
   "cm.shop.create": { movesMoney: false, showsOnce: "owner" },
   "cm.shop.disable": { movesMoney: false },
   "cm.shop.settings_update": { movesMoney: false },
+  "cm.shop.rotate_storefront_token": { movesMoney: false, showsOnce: "owner" },
   "cm.config.apply": { movesMoney: false },
   "cm.shop.secret_set": { movesMoney: false },
   "cm.product.create": { movesMoney: false },
@@ -367,6 +368,7 @@ const coreActions = {
   "cm.webhook.retry_delivery": { movesMoney: false },
   "cm.webhook.replay_deliveries": { movesMoney: false },
   "cm.payment.refund": { movesMoney: true, measure: (p) => num(p.amountMinor), measureUnit: "minor", measured: "the refund's amount in currency minor units", resumable: true, showsOnce: true, safe: ["idOrNumber"] },
+  "cm.payment.reconciliation_resolve": { movesMoney: true, resumable: true, safe: ["operationId", "providerReferenceId"] },
   // Subscriptions (lane S): selling plan groups, and what a customer or staff does to a subscription contract. None of them moves money by itself:
   // cancel, pause and skip stop future charges, resume lets them go on, and every charge is Stripe's own renewal.
   "cm.selling_plan_group.create": { movesMoney: false },
@@ -503,6 +505,7 @@ const coreActions = {
   "cm.function.install": { movesMoney: false, resumable: true },
   "cm.function.enable": { movesMoney: false, resumable: true },
   "cm.function.disable": { movesMoney: false, resumable: true },
+  "cm.function.delete": { movesMoney: false },
   "cm.cart_transform.create": { movesMoney: false, resumable: true },
   "cm.cart_transform.delete": { movesMoney: false, resumable: true },
   "cm.payment_customization.create": { movesMoney: false, resumable: true },

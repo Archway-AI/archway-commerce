@@ -5,6 +5,7 @@ import { fraudAccounts, fraudEvaluations, fraudOperations, orders } from "../db/
 import { fraudPortFor, type FraudAccount } from "../fraud/config.ts";
 import type { ActiveFraudProviderId, FraudProviderPort } from "../fraud/port.ts";
 import { activeAttempt, claimDueOperation, claimQueuedEvaluation, orderSubject, recordSaleOutcome } from "../fraud/service.ts";
+import { areExperimentalAdaptersEnabled } from "../payments/experimental.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { applyFraudReceipt, FRAUD_PROVIDERS, type FraudReceiptOutcome } from "../webhooks/fraud.ts";
 import { logger } from "./log.ts";
@@ -18,9 +19,11 @@ export type FraudWorkerDeps = {
   portFor?: (orgId: string, account: FraudAccount & { id: string }) => FraudProviderPort | null;
   now?: () => Date;
   stopped?: () => boolean;
+  env?: NodeJS.ProcessEnv;
 };
 
-const defaultPort = (orgId: string, account: FraudAccount) => fraudPortFor(shopSettings(orgId) as Parameters<typeof fraudPortFor>[0], account);
+const defaultPort = (env?: NodeJS.ProcessEnv) => (orgId: string, account: FraudAccount) =>
+  fraudPortFor(shopSettings(orgId) as Parameters<typeof fraudPortFor>[0], account, { env });
 
 async function claimSlot(db: Db, orgId: string): Promise<string | null | undefined> {
   const { rows } = await db.execute<{ token: string | null }>(sql`
@@ -67,10 +70,11 @@ async function failReceipt(db: Db, orgId: string, r: Receipt, code: string): Pro
 }
 
 export async function drainFraudWork(db: Db, orgId: string, deps: FraudWorkerDeps = {}, deadline = Date.now() + 8000, limit = 25): Promise<FraudWorkerCounts> {
+  if (!areExperimentalAdaptersEnabled(deps.env)) return empty();
   return withOrg(orgId, async () => {
     const counts = empty();
     const now = deps.now ?? (() => new Date());
-    const portFor = deps.portFor ?? defaultPort;
+    const portFor = deps.portFor ?? defaultPort(deps.env);
     const token = await claimSlot(db, orgId);
     if (!token) return { ...counts, busy: true };
     const stopped = () => Date.now() >= deadline || deps.stopped?.();

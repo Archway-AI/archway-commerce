@@ -10,10 +10,16 @@
 // Base makes that decision and the shared admin token is refused here as everywhere.
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { uuid } from "../admin/input.ts";
+import { uuid, WriteError } from "../admin/input.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { hasBearer } from "../http/bearer.ts";
+import { readBoundedText } from "../http/body.ts";
 import { respondError } from "../http/errors.ts";
+import { MAX_ADMIN_BODY_BYTES } from "../http/query-budget.ts";
+import { isAction } from "./actions.ts";
 import { actorFor, viewOf } from "./http.ts";
+import { expireDue, listRequests } from "./ledger.ts";
+import type { ListRequestsFilter } from "./ledger.ts";
 import { GovernanceError } from "./port.ts";
 import type { RequestStatus } from "./port.ts";
 import { decideAndRun, runApproved, shownBody } from "./run.ts";
@@ -21,6 +27,38 @@ import type { Governed, GovRuntime } from "./run.ts";
 
 const param = (c: Context, name: string) => c.req.param(name) ?? "";
 const STATUSES: readonly string[] = ["pending", "approved", "rejected", "executed", "failed", "expired", "outcome_unknown", "closed"];
+const MAX_FILTER_LEN = 128;
+
+function parseListFilter(c: Context): ListRequestsFilter | null {
+  const rawAction = c.req.query("action");
+  const rawOrderId = c.req.query("orderId");
+  const rawTargetId = c.req.query("targetId");
+  if (rawAction === undefined && rawOrderId === undefined && rawTargetId === undefined) return null;
+
+  const filter: ListRequestsFilter = {};
+  if (rawAction !== undefined) {
+    const trimmed = rawAction.trim();
+    if (!trimmed || trimmed.length > MAX_FILTER_LEN || trimmed.includes("\0") || !isAction(trimmed)) {
+      throw new GovernanceError(400, "bad_action", "action must be a known governed action name");
+    }
+    filter.action = trimmed;
+  }
+  if (rawOrderId !== undefined) {
+    const trimmed = rawOrderId.trim();
+    if (!trimmed || trimmed.length > MAX_FILTER_LEN || trimmed.includes("\0")) {
+      throw new GovernanceError(400, "bad_filter", "orderId must be a non-empty order reference");
+    }
+    filter.orderId = trimmed;
+  }
+  if (rawTargetId !== undefined) {
+    const trimmed = rawTargetId.trim();
+    if (!trimmed || trimmed.length > MAX_FILTER_LEN || trimmed.includes("\0")) {
+      throw new GovernanceError(400, "bad_filter", "targetId must be a non-empty resource reference");
+    }
+    filter.targetId = trimmed;
+  }
+  return Object.keys(filter).length > 0 ? filter : null;
+}
 
 export function governanceRoutes(rt: GovRuntime): Hono {
   const app = new Hono();
@@ -54,7 +92,14 @@ export function governanceRoutes(rt: GovRuntime): Hono {
   app.get(`${org}/approvals`, guarded(async (c, orgId) => {
     const status = c.req.query("status") ?? "pending";
     if (status !== "all" && !STATUSES.includes(status)) throw new GovernanceError(400, "bad_status", `status must be all or one of ${STATUSES.join(", ")}`);
-    const list = await rt.gov.list(orgId, status === "all" ? undefined : (status as RequestStatus));
+    const targetStatus = status === "all" ? undefined : (status as RequestStatus);
+    const filter = parseListFilter(c);
+    const list = filter
+      ? await withOrg(orgId, async () => {
+        await expireDue(rt.db, orgId, rt.gov.mode, new Date());
+        return listRequests(rt.db, orgId, targetStatus, filter);
+      })
+      : await rt.gov.list(orgId, targetStatus);
     return c.json({ approvals: list.map(viewOf) });
   }));
 
@@ -70,7 +115,8 @@ export function governanceRoutes(rt: GovRuntime): Hono {
 
   const decision = (verdict: "approve" | "reject") => guarded(async (c, orgId) => {
     const approver = { ...actorFor(rt, c, true), orgId };
-    const text = await c.req.text();
+    const text = await readBoundedText(c.req.raw, MAX_ADMIN_BODY_BYTES);
+    if (text === null) throw new WriteError(413, `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`);
     let note: string | undefined;
     if (text.trim()) {
       let parsed: unknown;

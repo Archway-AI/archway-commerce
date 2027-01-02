@@ -170,6 +170,8 @@ export function SetupGuideCard({
                       discount: "A code or an automatic offer",
                       page: "Such as shipping times or your story",
                       people: "Staff who help run the store",
+                      "storefront-token": null,
+                      "api-keys": null,
                     }[item.id]}</span>
                   </span>
                   <span aria-hidden>›</span>

@@ -1,0 +1,1292 @@
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { proxyPathProblem } from "../../../../../lib/proxy-prefixes.ts";
+import { unknownOutcomeMessage } from "../../../../../lib/settings-write.ts";
+import {
+  buildResolutionPayload,
+  defaultResolutionFor,
+  filterReconciliationItems,
+  formatReconciliationAmount,
+  isResolutionFullyResolved,
+  kindLabel,
+  normalizeReconciliationCounts,
+  parseResolveReconciliationResponse,
+  providerLabel,
+  recomputeReconciliationCounts,
+  reconcileRefreshedQueue,
+  reconciliationIdempotencyKey,
+  reconciliationResponseContradiction,
+  resolveReconciliationOperation,
+  type ReconciliationCounts,
+  type ReconciliationItem,
+} from "./reconciliation.ts";
+
+const hooks = vi.hoisted(() => {
+  const slots: unknown[] = [];
+  let cursor = 0;
+  return {
+    active: false,
+    begin() { cursor = 0; },
+    reset() { slots.length = 0; cursor = 0; },
+    useState(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === "function" ? (initial as () => unknown)() : initial;
+      return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? (next as (v: unknown) => unknown)(slots[i]) : next; }];
+    },
+    useRef(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: initial };
+      return slots[i] as { current: unknown };
+    },
+  };
+});
+
+vi.mock("react", async (original) => {
+  const actual = await original<typeof import("react")>();
+  return {
+    ...actual,
+    useState: (initial: unknown) => (hooks.active ? hooks.useState(initial) : actual.useState(initial)),
+    useRef: (initial: unknown) => (hooks.active ? hooks.useRef(initial) : actual.useRef(initial)),
+    useMemo: (make: () => unknown, deps: unknown[]) => (hooks.active ? make() : actual.useMemo(make, deps)),
+  };
+});
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }),
+  usePathname: () => "/settings/payments/reconciliation",
+  useSearchParams: () => new URLSearchParams(),
+}));
+
+const sessionMock = vi.hoisted(() => ({
+  role: "owner" as "owner" | "staff" | "agent",
+}));
+
+vi.mock("../../../../../lib/principal.ts", () => ({
+  requireServerSession: async () => ({
+    principal: {
+      id: "user-1",
+      name: "Store owner",
+      kind: sessionMock.role === "agent" ? "agent" : "person",
+      role: sessionMock.role,
+      orgId: "org-1",
+      orgName: "Fieldwork Goods",
+      currency: "USD",
+      timezone: "UTC",
+    },
+    key: "fixture",
+    exp: 1800000000,
+    sid: "fixture-sid",
+  }),
+}));
+
+import { DialogDescription } from "../../../../../components/ui/dialog.tsx";
+import { ReconciliationQueue } from "./reconciliation-queue.tsx";
+import PaymentReconciliationPage from "./page.tsx";
+
+const PAYPAL_MISMATCH: ReconciliationItem = {
+  operationId: "op-pp-1",
+  provider: "paypal",
+  kind: "confirm",
+  state: "needs_manual_resolution",
+  reason: "provider:conflict:shipping_address_mismatch_after_capture",
+  orderId: null,
+  orderNumber: null,
+  checkoutId: "chk-101",
+  providerOperationId: "PP-CAP-9001",
+  amountMinor: "4999",
+  currency: "USD",
+  candidates: [],
+  createdAt: "2026-12-20T10:00:00.000Z",
+  updatedAt: "2026-12-20T10:05:00.000Z",
+};
+
+const BRAINTREE_AMBIGUOUS: ReconciliationItem = {
+  operationId: "op-bt-1",
+  provider: "braintree",
+  kind: "refund",
+  state: "needs_manual_resolution",
+  reason: "braintree_ambiguous_refund",
+  orderId: "ord-202",
+  orderNumber: 1088,
+  checkoutId: null,
+  providerOperationId: null,
+  amountMinor: "2500",
+  currency: "USD",
+  candidates: [
+    { id: "bt_ref_001", amountMinor: "2500", currency: "USD", status: "settled", createdAt: null, correlationTag: "rf_1088_a" },
+    { id: "bt_ref_002", amountMinor: "2500", currency: "USD", status: "submitted_for_settlement", createdAt: "2026-12-20T11:02:00.000Z", correlationTag: null },
+  ],
+  createdAt: "2026-12-20T11:00:00.000Z",
+  updatedAt: "2026-12-20T11:04:00.000Z",
+};
+
+const STRIPE_PENDING: ReconciliationItem = {
+  operationId: "op-st-1",
+  provider: "stripe",
+  kind: "external_refund",
+  state: "reconciling",
+  reason: "pending_refund_settlement",
+  orderId: "ord-303",
+  orderNumber: 1099,
+  checkoutId: null,
+  providerOperationId: "re_3abc",
+  amountMinor: "1200",
+  currency: "EUR",
+  candidates: [],
+  createdAt: "2026-12-20T12:00:00.000Z",
+  updatedAt: "2026-12-20T12:01:00.000Z",
+};
+
+const ADYEN_NULL_AMOUNT: ReconciliationItem = {
+  operationId: "op-ad-1",
+  provider: "adyen",
+  kind: "createSession",
+  state: "unknown",
+  reason: "unknown_outcome",
+  orderId: null,
+  orderNumber: null,
+  checkoutId: "chk-404",
+  providerOperationId: null,
+  amountMinor: null,
+  currency: null,
+  candidates: [],
+  createdAt: "2026-12-20T12:30:00.000Z",
+  updatedAt: "2026-12-20T12:31:00.000Z",
+};
+
+const ALL_ITEMS = [PAYPAL_MISMATCH, BRAINTREE_AMBIGUOUS, STRIPE_PENDING];
+const ALL_COUNTS: ReconciliationCounts = {
+  total: 3,
+  reconciling: 1,
+  needsManualResolution: 2,
+  unknown: 0,
+};
+
+type Props = Record<string, unknown> & { children?: ReactNode };
+
+function elements(node: unknown): ReactElement<Props>[] {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!isValidElement<Props>(node)) return [];
+  return [node, ...Object.values(node.props).flatMap((v) => (Array.isArray(v) || isValidElement(v) ? elements(v) : []))];
+}
+
+const one = (tree: ReactNode, match: (el: ReactElement<Props>) => boolean, what: string) => {
+  const found = elements(tree).filter(match);
+  expect(found, what).toHaveLength(1);
+  return found[0]!.props;
+};
+
+describe("payment reconciliation helpers", () => {
+  it("filters by provider, state, kind, and search query across IDs, order numbers, reasons, and candidates", () => {
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "paypal", state: "all", kind: "all", query: "" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "reconciling", kind: "all", query: "" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "confirm", query: "" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "external_refund", query: "" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "refund", query: "" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "bt_ref_002" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "rf_1088_a" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "#1099" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "address_mismatch" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+  });
+
+  it("formats all backend providers, kinds, unknown future values, and nullable amounts safely", () => {
+    expect(providerLabel("adyen")).toBe("Adyen");
+    expect(providerLabel("nmi")).toBe("NMI");
+    expect(providerLabel("authorizenet")).toBe("Authorize.Net");
+    expect(providerLabel("future_psp")).toBe("future_psp");
+
+    expect(kindLabel("confirm")).toBe("Payment confirmation");
+    expect(kindLabel("external_refund")).toBe("External refund");
+    expect(kindLabel("refund_poll")).toBe("Refund poll");
+    expect(kindLabel("createSession")).toBe("Session creation");
+    expect(kindLabel("chargeMit")).toBe("chargeMit");
+
+    expect(formatReconciliationAmount(null, null)).toBe("—");
+    expect(formatReconciliationAmount(null, "USD")).toBe("—");
+    expect(formatReconciliationAmount("4999", null)).toBe("4999 minor units");
+    expect(formatReconciliationAmount("4999", "USD")).toBe("$49.99");
+  });
+
+  it("picks sensible default resolutions based on candidates and reason", () => {
+    expect(defaultResolutionFor(BRAINTREE_AMBIGUOUS)).toBe("bind_candidate");
+    expect(defaultResolutionFor(PAYPAL_MISMATCH)).toBe("refund_or_void");
+    expect(defaultResolutionFor(STRIPE_PENDING)).toBe("confirm");
+  });
+
+  it("validates audit reason and candidate binding and produces deterministic Idempotency-Keys", () => {
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "   ",
+    })).toEqual({
+      ok: false,
+      error: "Enter an audit reason explaining how this operation was verified.",
+    });
+
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "",
+      reason: "Verified in Braintree portal",
+    })).toEqual({
+      ok: false,
+      error: "Select a matching provider candidate before binding.",
+    });
+
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: undefined,
+      reason: "Verified in Braintree portal",
+    })).toEqual({
+      ok: false,
+      error: "Select a matching provider candidate before binding.",
+    });
+
+    const first = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: " bt_ref_002 ",
+      reason: " Verified transaction timestamp in Braintree portal ",
+    });
+    const second = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Verified transaction timestamp in Braintree portal",
+    });
+    expect(first.ok && second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(first.body).toEqual({
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Verified transaction timestamp in Braintree portal",
+    });
+    expect(first.idempotencyKey).toBe(second.idempotencyKey);
+    expect(first.idempotencyKey).toBe(reconciliationIdempotencyKey("op-bt-1", first.body));
+
+    const differentAction = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "mark_failed",
+      providerReferenceId: "",
+      reason: "Verified no settlement occurred",
+    });
+    expect(differentAction.ok).toBe(true);
+    if (differentAction.ok) {
+      expect(differentAction.body).toEqual({
+        resolution: "mark_failed",
+        reason: "Verified no settlement occurred",
+      });
+      expect(differentAction.idempotencyKey).not.toBe(first.idempotencyKey);
+    }
+  });
+
+  it("recomputes queue counts accurately after removing resolved items", () => {
+    expect(recomputeReconciliationCounts(ALL_ITEMS)).toEqual({
+      ...ALL_COUNTS,
+      unsettledConfirmed: 1,
+    });
+    expect(recomputeReconciliationCounts([PAYPAL_MISMATCH, STRIPE_PENDING])).toEqual({
+      total: 2,
+      reconciling: 1,
+      needsManualResolution: 1,
+      unknown: 0,
+      unsettledConfirmed: 1,
+    });
+  });
+
+  it("maps HTTP 409 in_progress to retryable unknownOutcomeMessage so operators reuse the deterministic key", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ error: "in_progress" }, { status: 409 }),
+    );
+    try {
+      const result = await resolveReconciliationOperation(
+        "op-bt-1",
+        { resolution: "bind_candidate", providerReferenceId: "bt_ref_001", reason: "Verified" },
+        "recon-op-bt-1-bind_candidate-abc",
+      );
+      expect(result).toEqual({
+        kind: "error",
+        message: unknownOutcomeMessage(true),
+        userErrors: [],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("fails closed when POST /resolve returns HTTP 200 with {}, {ok:false}, or missing shared wire contract fields", async () => {
+    const malformedBodies: unknown[] = [
+      {},
+      { ok: false },
+      { ok: false, error: "Ownership check failed." },
+      { ok: true, operationId: "op-bt-1", resolution: "bind_candidate", state: "confirmed" },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        resolutionStatus: "unknown_status",
+        resolved: true,
+        providerStatus: null,
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-different",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+    ];
+
+    for (const payload of malformedBodies) {
+      expect(parseResolveReconciliationResponse(payload, "op-bt-1")).toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-bt-1",
+          { resolution: "bind_candidate", providerReferenceId: "bt_ref_001", reason: "Verified" },
+          "recon-op-bt-1-bind_candidate-abc",
+        );
+        expect(res.kind, JSON.stringify(payload)).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // Contradictory responses (including the exact v5 audit fixture and every field-mismatch combination) MUST fail closed.
+    const contradictoryBodies: unknown[] = [
+      // Exact v5 audit fixture:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      // resolved=true paired with non-terminal states:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "unknown",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "sent",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "pending",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      // resolved=true paired with non-resolved resolutionStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "provider_pending",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "checkout_release_pending",
+        resolved: true,
+        providerStatus: "succeeded",
+        nextDueAt: null,
+      },
+      // resolved=true paired with pending/processing/settling providerStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "processing",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "submitted_for_settlement",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settling",
+        nextDueAt: null,
+      },
+      // resolved=true paired with scheduled nextDueAt:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // resolved=true paired with checkoutReleased=false:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "succeeded",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      // state=confirmed + resolved=true paired with failed providerStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      // resolved=false paired with resolutionStatus=resolved:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // resolved=false paired with terminal state=refused:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "mark_failed",
+        state: "refused",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // checkout_release_pending paired with checkoutReleased=true:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "succeeded",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+        checkoutReleased: true,
+      },
+    ];
+
+    for (const payload of contradictoryBodies) {
+      expect(parseResolveReconciliationResponse(payload, "op-bt-1"), JSON.stringify(payload)).toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-bt-1",
+          { resolution: "confirm", reason: "Verified" },
+          "recon-op-bt-1-confirm-contradictory",
+        );
+        expect(res.kind, JSON.stringify(payload)).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // isResolutionFullyResolved also rejects a manually constructed contradictory object as defense-in-depth.
+    expect(
+      reconciliationResponseContradiction({
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }),
+    ).not.toBeNull();
+    expect(
+      isResolutionFullyResolved({
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }),
+    ).toBe(false);
+
+    // Coherent responses parse cleanly.
+    const validResolved = parseResolveReconciliationResponse(
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      "op-bt-1",
+    );
+    expect(validResolved).not.toBeNull();
+    expect(isResolutionFullyResolved(validResolved!)).toBe(true);
+  });
+
+  it("enforces the canonical server/CLI/MCP reconciliation contract across all resolution, state, providerStatus, and pending-branch invariants (R2 High #2)", () => {
+    const baseResolved = {
+      ok: true as const,
+      operationId: "op-canon-1",
+      resolution: "confirm" as const,
+      state: "confirmed" as const,
+      resolutionStatus: "resolved" as const,
+      resolved: true,
+      providerStatus: "settled" as string | null,
+      nextDueAt: null as string | null,
+    };
+
+    // 1. Unknown/arbitrary resolution values must be rejected in BOTH parser and contradiction checker.
+    for (const badResolution of ["override", "force_resolve", "unknown", ""]) {
+      const payload = { ...baseResolved, resolution: badResolution };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), badResolution).toBeNull();
+      expect(reconciliationResponseContradiction(payload), badResolution).not.toBeNull();
+    }
+
+    // 2. resolution <-> state consistency when resolved === true.
+    const mismatchedResolutionStates: unknown[] = [
+      { ...baseResolved, resolution: "confirm", state: "refused" },
+      { ...baseResolved, resolution: "bind_candidate", state: "refused" },
+      { ...baseResolved, resolution: "refund_or_void", state: "confirmed", providerStatus: "voided" },
+      { ...baseResolved, resolution: "mark_failed", state: "confirmed", providerStatus: "declined" },
+    ];
+    for (const payload of mismatchedResolutionStates) {
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), JSON.stringify(payload)).toBeNull();
+      expect(reconciliationResponseContradiction(payload as Parameters<typeof reconciliationResponseContradiction>[0])).not.toBeNull();
+    }
+
+    // 3. resolved === true rejects providerStatus === null.
+    const nullProviderStatus = { ...baseResolved, providerStatus: null };
+    expect(parseResolveReconciliationResponse(nullProviderStatus, "op-canon-1")).toBeNull();
+    expect(reconciliationResponseContradiction(nullProviderStatus)).not.toBeNull();
+
+    // 4. resolved === true rejects every canonical NON_TERMINAL_PROVIDER_STATUSES value (case-insensitively).
+    const nonTerminalStatuses = [
+      "pending",
+      "processing",
+      "submitted",
+      "submitted_for_settlement",
+      "settling",
+      "settlement_pending",
+      "pendingsettlement",
+      "capturedpendingsettlement",
+      "pending_settlement",
+      "pending_provider",
+      "created",
+      "saved",
+      "approved",
+      "payer_action_required",
+      "authorizing",
+      "action",
+      "open",
+      "requires_action",
+      "requires_capture",
+      "requires_confirmation",
+      "requires_payment_method",
+      "reconciling",
+      "queued",
+      "in_progress",
+      "unknown",
+      "SUBMITTED_FOR_SETTLEMENT",
+      "PendingSettlement",
+      "PAYER_ACTION_REQUIRED",
+    ];
+    for (const status of nonTerminalStatuses) {
+      const payload = { ...baseResolved, providerStatus: status };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), status).toBeNull();
+      expect(reconciliationResponseContradiction(payload), status).not.toBeNull();
+    }
+
+    // 5. resolved === true + state === "confirmed" rejects every CONFIRMED_FAILED_PROVIDER_STATUSES value...
+    const confirmedFailedStatuses = [
+      "failed",
+      "declined",
+      "denied",
+      "error",
+      "refused",
+      "rejected",
+      "expired",
+      "settlement_declined",
+      "processor_declined",
+      "gateway_rejected",
+    ];
+    for (const status of confirmedFailedStatuses) {
+      const payload = { ...baseResolved, state: "confirmed" as const, providerStatus: status };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), status).toBeNull();
+      expect(reconciliationResponseContradiction(payload), status).not.toBeNull();
+    }
+    // ...but ALLOWS "voided" on state === "confirmed" (confirming a void / order_void)!
+    const confirmedVoid = parseResolveReconciliationResponse(
+      { ...baseResolved, resolution: "confirm", state: "confirmed", providerStatus: "voided" },
+      "op-canon-1",
+    );
+    expect(confirmedVoid).not.toBeNull();
+    expect(isResolutionFullyResolved(confirmedVoid!)).toBe(true);
+
+    // Valid resolved refund_or_void and mark_failed responses with state="refused" parse cleanly.
+    for (const validRefused of [
+      { ...baseResolved, resolution: "refund_or_void", state: "refused", providerStatus: "voided", checkoutReleased: true },
+      { ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: "declined" },
+      { ...baseResolved, resolution: "bind_candidate", state: "confirmed", providerStatus: "succeeded" },
+    ]) {
+      const parsed = parseResolveReconciliationResponse(validRefused, "op-canon-1");
+      expect(parsed, JSON.stringify(validRefused)).not.toBeNull();
+      expect(isResolutionFullyResolved(parsed!), JSON.stringify(validRefused)).toBe(true);
+    }
+
+    // 6. resolved === false invariants across all pending resolutionStatus values.
+    const invalidUnresolvedPayloads: unknown[] = [
+      // Terminal state="confirmed" with resolved=false
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // ownership_bound_pending / provider_pending require state="reconciling" AND non-null nextDueAt
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "needs_manual_resolution",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "processing",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "processing",
+        nextDueAt: null,
+      },
+      // checkout_release_pending requires state="reconciling", nextDueAt!==null, AND checkoutReleased===false
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "needs_manual_resolution",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // provider_failed requires state="needs_manual_resolution" AND nextDueAt===null
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // local_settlement_pending forbids reconciling+null nextDueAt and needs_manual_resolution+non-null nextDueAt
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+    ];
+    for (const payload of invalidUnresolvedPayloads) {
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), JSON.stringify(payload)).toBeNull();
+    }
+
+    // Valid unresolved responses across all 5 non-resolved resolutionStatus values parse cleanly.
+    const validUnresolvedPayloads = [
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "submitted_for_settlement",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: null,
+      },
+    ];
+    for (const payload of validUnresolvedPayloads) {
+      const parsed = parseResolveReconciliationResponse(payload, "op-canon-1");
+      expect(parsed, JSON.stringify(payload)).not.toBeNull();
+      expect(isResolutionFullyResolved(parsed!), JSON.stringify(payload)).toBe(false);
+    }
+
+    // normalizeReconciliationCounts and reconcileRefreshedQueue preserve pending settlement items and lift under-reported counts.
+    const pendingItem: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      state: "reconciling",
+      resolutionStatus: "provider_pending",
+      providerStatus: "submitted_for_settlement",
+      nextDueAt: "2026-12-20T17:00:00.000Z",
+    };
+    expect(
+      normalizeReconciliationCounts([pendingItem], { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 }),
+    ).toEqual({
+      total: 1,
+      reconciling: 1,
+      needsManualResolution: 0,
+      unknown: 0,
+    });
+    const reconciled = reconcileRefreshedQueue(
+      {
+        items: [],
+        counts: { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 },
+        nextCursor: null,
+      },
+      {
+        operationId: pendingItem.operationId,
+        resolution: {
+          ok: true,
+          operationId: pendingItem.operationId,
+          resolution: "confirm",
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: "2026-12-20T17:00:00.000Z",
+        },
+        fallbackItem: pendingItem,
+      },
+    );
+    expect(reconciled.items.map((i) => i.operationId)).toEqual([pendingItem.operationId]);
+    expect(reconciled.counts).toEqual({ total: 1, reconciling: 1, needsManualResolution: 0, unknown: 0 });
+
+    // Copilot M4: when Braintree escalates a reconciling row to needs_manual_resolution,
+    // refresh MUST NOT restore stale provider_pending / nextDueAt metadata from an earlier receipt.
+    const escalatedItem: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      state: "needs_manual_resolution",
+      reason: "Braintree settlement declined",
+    };
+    const refreshedEscalated = reconcileRefreshedQueue(
+      {
+        items: [escalatedItem],
+        counts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 },
+        nextCursor: null,
+      },
+      null,
+      [
+        {
+          ok: true,
+          operationId: escalatedItem.operationId,
+          resolution: "confirm",
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: "2026-12-20T17:00:00.000Z",
+        },
+      ],
+    );
+    expect(refreshedEscalated.items[0]?.state).toBe("needs_manual_resolution");
+    expect(refreshedEscalated.items[0]?.resolutionStatus).toBeUndefined();
+    expect(refreshedEscalated.items[0]?.providerStatus).toBeUndefined();
+    expect(refreshedEscalated.items[0]?.nextDueAt).toBeUndefined();
+  });
+
+  it("allows owner and staff reconciliation proxy routes and blocks agent keys", () => {
+    expect(proxyPathProblem(["payments", "reconciliation"], "GET", "owner")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "owner")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "staff")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation"], "GET", "agent")).toMatchObject({ status: 403 });
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "agent")).toMatchObject({ status: 403 });
+  });
+});
+
+describe("ReconciliationQueue component", () => {
+  beforeEach(() => {
+    hooks.active = false;
+    hooks.reset();
+  });
+
+  afterEach(() => {
+    hooks.active = false;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("renders count summary, scrollable table, candidate badges, order links, and no h1", () => {
+    const html = renderToStaticMarkup(
+      createElement(ReconciliationQueue, {
+        initialItems: ALL_ITEMS,
+        initialCounts: ALL_COUNTS,
+        timeZone: "UTC",
+      }),
+    );
+    expect(html).not.toContain("<h1");
+    expect(html).toContain('data-testid="reconciliation-counts"');
+    expect(html).toContain("min-w-0 max-w-full overflow-x-auto");
+    expect(html).toContain("PayPal");
+    expect(html).toContain("Braintree");
+    expect(html).toContain("Stripe");
+    expect(html).toContain("$49.99");
+    expect(html).toContain("$25.00");
+    expect(html).toContain("€12.00");
+    expect(html).toContain("Payment confirmation");
+    expect(html).toContain("External refund");
+    expect(html).toContain("2 candidates");
+    expect(html).toContain("bt_ref_001, bt_ref_002");
+    expect(html).toContain('href="/orders/ord-202"');
+    expect(html).toContain("Order #1088");
+  });
+
+  it("handles J1 live confirm/external_refund payloads, single-candidate auto-bind with null createdAt, nullable amounts, and unknown future kinds without throwing", () => {
+    const singleCandidateOp: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-single",
+      candidates: [
+        { id: "bt_ref_only", status: "settled", amountMinor: "2500", currency: "USD", createdAt: null, correlationTag: "rf_single" },
+      ],
+    };
+    const unknownKindOp: ReconciliationItem = {
+      ...ADYEN_NULL_AMOUNT,
+      operationId: "op-future-1",
+      kind: "chargeMit",
+      amountMinor: "1500",
+      currency: null,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ReconciliationQueue, {
+        initialItems: [PAYPAL_MISMATCH, ADYEN_NULL_AMOUNT, unknownKindOp],
+        initialCounts: { total: 3, reconciling: 0, needsManualResolution: 1, unknown: 2 },
+        timeZone: "UTC",
+      }),
+    );
+    expect(html).toContain("Adyen");
+    expect(html).toContain("Session creation");
+    expect(html).toContain("chargeMit");
+    expect(html).toContain("1500 minor units");
+    expect(html).not.toContain("$15.00");
+
+    hooks.active = true;
+    const render = (items: ReconciliationItem[]) => {
+      hooks.begin();
+      return ReconciliationQueue({
+        initialItems: items,
+        initialCounts: recomputeReconciliationCounts(items),
+        timeZone: "UTC",
+      });
+    };
+
+    // Opening resolve dialog on PayPal kind:"confirm" and future unknown kind never throws on KIND_LABELS[kind].toLowerCase()
+    let tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-pp-1", "open paypal confirm").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    expect(one(tree, (el) => el.type === DialogDescription, "paypal confirm dialog description").children)
+      .toBe("PayPal payment confirmation · $49.99");
+
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-future-1", "open unknown kind").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    expect(one(tree, (el) => el.type === DialogDescription, "unknown kind dialog description").children)
+      .toBe("Adyen chargemit · 1500 minor units");
+
+    // Opening resolve dialog on single-candidate item auto-selects candidate.id (not undefined) and renders correlationTag with null createdAt
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-single", "open single candidate").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    const radio = one(tree, (el) => el.type === "input" && el.props.name === "candidate", "single candidate radio");
+    expect(radio.value).toBe("bt_ref_only");
+    expect(radio.checked).toBe(true);
+    expect(elements(tree).some((el) => el.props.children === "rf_single")).toBe(true);
+    expect(elements(tree).some((el) => el.props.children === "bt_ref_only")).toBe(true);
+  });
+
+  it("submits audited candidate binding with deterministic Idempotency-Key, removes resolved item, and displays receipt", async () => {
+    const calls: { url: string; method: string; idempotencyKey: string | null; body: unknown }[] = [];
+    vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        idempotencyKey: headers.get("idempotency-key"),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      });
+      return Response.json({
+        ok: true,
+        operationId: "op-bt-1",
+        provider: "braintree",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+        providerReferenceId: "bt_ref_002",
+        resolvedBy: "owner@example.com",
+        resolvedAt: "2026-12-20T15:00:00.000Z",
+      });
+    });
+
+    hooks.active = true;
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({ initialItems: ALL_ITEMS, initialCounts: ALL_COUNTS, timeZone: "UTC" });
+    };
+
+    let tree = render();
+    const openBtn = one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open resolve dialog");
+    (openBtn.onClick as () => void)();
+
+    tree = render();
+    const candidateRadios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+    expect(candidateRadios).toHaveLength(2);
+    (candidateRadios[1]!.props.onChange as () => void)();
+
+    tree = render();
+    expect(one(tree, (el) => el.props["data-testid"] === "reconciliation-submit", "submit btn").disabled).toBe(true);
+
+    const reasonInput = one(tree, (el) => el.props.id === "recon-reason", "audit reason textarea");
+    (reasonInput.onChange as (e: unknown) => void)({ target: { value: "Matched bt_ref_002 in Braintree settlement batch" } });
+
+    tree = render();
+    const submitBtn = one(tree, (el) => el.props["data-testid"] === "reconciliation-submit", "submit btn enabled");
+    expect(submitBtn.disabled).toBe(false);
+
+    const form = one(tree, (el) => el.type === "form", "resolve form");
+    await (form.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe("/api/admin/payments/reconciliation/op-bt-1/resolve");
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[0]?.body).toEqual({
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Matched bt_ref_002 in Braintree settlement batch",
+    });
+    expect(calls[0]?.idempotencyKey).toBe(
+      reconciliationIdempotencyKey("op-bt-1", {
+        resolution: "bind_candidate",
+        providerReferenceId: "bt_ref_002",
+        reason: "Matched bt_ref_002 in Braintree settlement batch",
+      }),
+    );
+
+    tree = render();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(false);
+  });
+
+  it("displays an inline error banner and preserves the item when the resolution API rejects", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ error: "Candidate bt_ref_001 is already bound to another refund." }, { status: 409 }),
+    );
+
+    hooks.active = true;
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({ initialItems: [BRAINTREE_AMBIGUOUS], initialCounts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 }, timeZone: "UTC" });
+    };
+
+    let tree = render();
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open").onClick as () => void)();
+    tree = render();
+    const radios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+    (radios[0]!.props.onChange as () => void)();
+    tree = render();
+    (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Binding candidate 1" } });
+    tree = render();
+    await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+    tree = render();
+    const errBanner = one(tree, (el) => el.props["data-testid"] === "reconciliation-dialog-error", "dialog error");
+    expect(errBanner.children).toBe("Candidate bt_ref_001 is already bound to another refund.");
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
+  });
+
+  it("fails closed in the UI and keeps the row visible when HTTP 200 returns {}, {ok: false}, or the v5 contradictory resolution payload", async () => {
+    const contradictoryV5 = {
+      ok: true,
+      operationId: "op-bt-1",
+      resolution: "bind_candidate",
+      state: "reconciling",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "pending",
+      nextDueAt: null,
+      checkoutReleased: false,
+    };
+    for (const payload of [{}, { ok: false }, contradictoryV5]) {
+      hooks.reset();
+      hooks.active = true;
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+
+      const render = () => {
+        hooks.begin();
+        return ReconciliationQueue({
+          initialItems: [BRAINTREE_AMBIGUOUS],
+          initialCounts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 },
+          timeZone: "UTC",
+        });
+      };
+
+      let tree = render();
+      (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open").onClick as () => void)();
+      tree = render();
+      const radios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+      (radios[0]!.props.onChange as () => void)();
+      tree = render();
+      (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Binding candidate 1" } });
+      tree = render();
+      await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+      tree = render();
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-dialog-error")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(false);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders PaymentReconciliationPage server route using Page frame with zero h1 and blocks agents", async () => {
+    vi.stubGlobal("fetch", async (url: URL | string) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith("/payments/reconciliation")) {
+        return Response.json({ items: ALL_ITEMS, counts: ALL_COUNTS });
+      }
+      if (pathname.endsWith("/shop")) {
+        return Response.json({ ianaTimezone: "UTC" });
+      }
+      throw new Error(`unexpected fetch: ${pathname}`);
+    });
+    try {
+      sessionMock.role = "owner";
+      const html = renderToStaticMarkup(await PaymentReconciliationPage());
+      expect(html).not.toContain("<h1");
+      expect(html).toContain('data-testid="reconciliation-counts"');
+      expect(html).toContain("op-pp-1");
+      expect(html).toContain("op-bt-1");
+
+      sessionMock.role = "agent";
+      const agentHtml = renderToStaticMarkup(await PaymentReconciliationPage());
+      expect(agentHtml).toContain("Agent credentials cannot open store settings");
+      expect(agentHtml).not.toContain("op-pp-1");
+    } finally {
+      sessionMock.role = "owner";
+      vi.unstubAllGlobals();
+    }
+  });
+});

@@ -94,7 +94,7 @@ describe("Customer Accounts MCP and sign-in discovery", () => {
     assert.ok(listed.orders[0].number > listed.orders[1].number, "newest first");
     assert.ok(listed.orders.every((o: Json) => !JSON.stringify(o).includes("bob")));
     assert.equal(listed.next_cursor, null);
-    assert.ok(listed.orders.every((o: Json) => o.status_page_url === "http://store.test/"), "no signed status link: it would outlive the token");
+    assert.ok(listed.orders.every((o: Json) => o.status_page_url === `http://store.test/account/orders/${o.number}`), "links to the signed-in account portal, never a signed status link that would outlive the token");
     const paged = (await call("list_orders", { limit: 1 }, ana)).json.result.structuredContent;
     assert.equal(paged.orders.length, 1);
     const next = (await call("list_orders", { limit: 1, cursor: paged.next_cursor }, ana)).json.result.structuredContent;
@@ -106,7 +106,7 @@ describe("Customer Accounts MCP and sign-in discovery", () => {
     assert.equal(one.isError, undefined);
     assert.equal(one.structuredContent.number, mine.number);
     assert.equal(one.structuredContent.items[0].quantity, 2);
-    assert.equal(one.structuredContent.status_page_url, "http://store.test/", "the storefront, never a signed status link that would outlive the token");
+    assert.equal(one.structuredContent.status_page_url, `http://store.test/account/orders/${mine.number}`, "the account portal order route, never a signed status link that would outlive the token");
     assert.deepEqual(JSON.parse(one.content[0].text), one.structuredContent);
     const byId = (await call("get_order_status", { order_id: listed.orders.find((o: Json) => o.number === mine.number).id }, ana)).json.result.structuredContent;
     assert.equal(byId.number, mine.number);

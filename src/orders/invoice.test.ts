@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { withPgQuerySpy } from "../db/rls-test-support.ts";
 import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "./test-support.ts";
 import { and, eq } from "drizzle-orm";
@@ -9,6 +10,7 @@ import { SECRET } from "../customer/test-support.ts";
 import { createSession } from "../checkout/core.ts";
 import { deliver, newCart, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
+import { settleBackgroundEmails } from "../email/deliver.ts";
 import { loadShopSettings, withShopSettings } from "../shop/settings.ts";
 import { MAX_INVOICES } from "./invoice.ts";
 
@@ -117,5 +119,23 @@ describe("admin invoices", () => {
     assert.equal((await get(id, "", agent.key)).status, 403);
     assert.equal((await get(id, "?format=pdf", agent.key)).status, 403);
     assert.equal((await get(id, "", "bad")).status, 401);
+  });
+
+  test("batched invoicesOf resolves mixed order refs in 1 cm__orders query while preserving input order and 404 semantics", async () => {
+    const third = await w.place([{ variant: w.shop.A, quantity: 1 }]);
+    await settleBackgroundEmails();
+    const [thirdRow] = await w.db.select({ legacyId: orders.legacyId }).from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.id, third.id)));
+    const orderSqls: string[] = [];
+    const res = await withPgQuerySpy(
+      (text) => { if (/\bfrom\s+"?base"?\."?cm__orders"?\b/i.test(text)) orderSqls.push(text); },
+      () => get(third.id, `?format=json&orders=${number},${second},${thirdRow.legacyId.toString()}`),
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { invoices: { orderNumber: number }[] };
+    assert.deepEqual(body.invoices.map((i) => i.orderNumber), [third.number, number, second, third.number]);
+    assert.equal(orderSqls.length, 1, `expected 1 batched cm__orders query for 4 refs, got ${orderSqls.length}: ${orderSqls.join(" | ")}`);
+
+    assert.equal((await get(number, `?format=json&orders=${second},not-a-valid-ref`)).status, 404);
+    assert.equal((await get(number, `?format=json&orders=999999,${second}`)).status, 404);
   });
 });

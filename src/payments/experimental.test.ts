@@ -3,13 +3,22 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { describe, test } from "node:test";
 import { UserError } from "../admin/input.ts";
 import { adminRoutes } from "../admin/routes.ts";
-import { testDatabase } from "../checkout/test-support.ts";
+import { checkoutDepsFor } from "../checkout/config.ts";
+import { FakeStripe, fakeDeps, testApp, testDatabase } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
+import { providerEvents } from "../db/schema.ts";
+import { fraudPortFor } from "../fraud/config.ts";
+import { getLandedCostPort } from "../landed-cost/provider.ts";
+import { drainFraudWork } from "../ops/fraud-replay-worker.ts";
+import { drainProviderEvents } from "../ops/provider-replay-worker.ts";
 import { applySettings } from "../shop/admin.ts";
 import { checkPaymentConnection, probeProvider } from "../shop/payment-probes.ts";
+import { adyenConfig, authorizeNetConfig, nmiConfig, paymentsFromSettings } from "../shop/payments.ts";
 import { platformShopRoutes } from "../shop/platform.ts";
 import { expandSettings, settingsFromEnv } from "../shop/settings.ts";
 import { SETTINGS_PAGES, type SettingsPage } from "../shop/settings-registry.ts";
+import { receiveFraudWebhook } from "../webhooks/fraud.ts";
+import { receiveAuthorizeNetWebhook, receiveNmiWebhook } from "../webhooks/payments.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
 import {
   areExperimentalAdaptersEnabled,
@@ -25,7 +34,7 @@ import {
   UNIMPLEMENTED_TAX_PROVIDERS,
   unimplementedTaxProviderMessage,
 } from "./experimental.ts";
-import { routingExecutors } from "./routing-admin.ts";
+import { routingExecutors, routingExecutorsFor } from "./routing-admin.ts";
 
 describe("experimental BYOK adapter gating", () => {
   test("provider sets match Phase 1 unverified preview adapters and exclude Phase 1 defaults", () => {
@@ -255,5 +264,141 @@ describe("experimental BYOK adapter gating", () => {
     );
     const unlockedRule = await req(unlockedAdmin, "POST", "/payments/routing-rules", fallbackExpRule);
     assert.equal(unlockedRule.status, 201, await unlockedRule.text());
+
+    for (const [provider, body] of [
+      ["adyen", { adyen: { merchantAccount: "TestMerchant" } }],
+      ["nmi", { nmi: { tokenizationKey: "nmi-tok-123" } }],
+      ["authorizenet", { authorizenet: { apiLoginId: "anet-login" } }],
+      ["avalara", { avalara: { accountId: "12345", companyCode: "ACME" } }],
+      ["anrok", { anrok: { environment: "sandbox" } }],
+      ["zonos", { zonos: { accountNumber: "acct-123" } }],
+      ["signifyd", { signifyd: { environment: "sandbox" } }],
+      ["nofraud", { nofraud: { environment: "sandbox" } }],
+    ] as const) {
+      const denied = await req(lockedAdmin, "PATCH", "/settings", body);
+      assert.equal(denied.status, 422, `non-secret key for ${provider} must be rejected`);
+      const payload = await denied.json() as { error: string; userErrors: { code: string }[] };
+      assert.equal(payload.error, experimentalAdapterMessage(provider));
+      assert.equal(payload.userErrors[0]?.code, "EXPERIMENTAL_ADAPTER_DISABLED");
+    }
+    assert.equal((await req(lockedAdmin, "PATCH", "/settings", { adyen: { merchantAccount: null } })).status, 200);
+
+    const lockedStatus = (await (await req(lockedAdmin, "GET", "/settings-pages/payment-provider")).json() as {
+      status: {
+        experimentalAdaptersEnabled: boolean;
+        webhooks: Record<string, unknown>;
+        providers: Record<string, unknown>;
+        taxProviders: Record<string, unknown>;
+      };
+    }).status;
+    assert.equal(lockedStatus.experimentalAdaptersEnabled, false);
+    assert.deepEqual(Object.keys(lockedStatus.webhooks).sort(), ["braintree", "paypal", "stripe"]);
+    assert.deepEqual(Object.keys(lockedStatus.providers).sort(), ["braintree", "paypal", "stripe"]);
+    assert.deepEqual(lockedStatus.taxProviders, {});
+
+    const unlockedStatus = (await (await req(unlockedAdmin, "GET", "/settings-pages/payment-provider")).json() as {
+      status: {
+        webhooks: Record<string, unknown>;
+        providers: Record<string, unknown>;
+        taxProviders: Record<string, unknown>;
+      };
+    }).status;
+    assert.ok("adyen" in unlockedStatus.webhooks && "signifyd" in unlockedStatus.webhooks);
+    assert.ok("adyen" in unlockedStatus.providers && "zonos" in unlockedStatus.providers);
+    assert.deepEqual(Object.keys(unlockedStatus.taxProviders).sort(), ["anrok", "avalara"]);
+
+    await assert.rejects(
+      routingExecutorsFor({})["cm.payments.create_routing_rule"]!(
+        { db, orgId, requestId: "req-exp-direct", requester: { kind: "person", id: "owner", display: "Owner", role: "owner", orgId } },
+        { body: primaryExpRule },
+      ),
+      (err: unknown) => err instanceof UserError && err.status === 422 && err.code === "EXPERIMENTAL_ADAPTER_DISABLED",
+    );
+
+    const expSettings = expandSettings({
+      "payments.primary": "adyen",
+      "adyen.merchantAccount": "MerchantA",
+      "adyen.clientKey": "test_CLIENTKEY1234",
+      "adyen.apiKey": "adyen-api",
+      "adyen.hmacKey": "aa".repeat(32),
+      "adyen.environment": "test",
+      "nmi.securityKey": "nmi-sec",
+      "nmi.tokenizationKey": "nmi-tok",
+      "nmi.webhookSigningKey": "nmi-whk",
+      "nmi.environment": "sandbox",
+      "authorizenet.apiLoginId": "anet-id",
+      "authorizenet.transactionKey": "anet-tx",
+      "authorizenet.clientKey": "anet-ck",
+      "authorizenet.signatureKey": "ab".repeat(64),
+      "authorizenet.environment": "sandbox",
+      "tax.provider": "avalara",
+      "avalara.accountId": "1234",
+      "avalara.companyCode": "SHOP",
+      "avalara.licenseKey": "lic",
+      "avalara.environment": "sandbox",
+      "signifyd.apiKey": "sig-key",
+      "signifyd.environment": "sandbox",
+      "nofraud.apiKey": "nf-key",
+      "nofraud.environment": "sandbox",
+    });
+    assert.equal(adyenConfig(expSettings, {}), undefined);
+    assert.equal(nmiConfig(expSettings, {}), undefined);
+    assert.equal(authorizeNetConfig(expSettings, {}), undefined);
+    const lockedBuilt = paymentsFromSettings(expSettings, {}, [], orgId);
+    assert.equal(lockedBuilt.adyen, undefined);
+    assert.equal(lockedBuilt.nmi, undefined);
+    assert.equal(lockedBuilt.authorizenet, undefined);
+    assert.equal(lockedBuilt.tax, undefined);
+    assert.equal(lockedBuilt.taxFor?.("avalara"), undefined);
+    assert.equal(lockedBuilt.taxFor?.("anrok"), undefined);
+    assert.equal(
+      lockedBuilt.registry(orgId, {
+        db,
+        route: { orgId, paymentProvider: "adyen", accountId: adyenAcct.id, merchantAccountId: adyenMid.id, live: false },
+      }).size,
+      0,
+    );
+    const lockedCheckout = checkoutDepsFor({}, expSettings, lockedBuilt);
+    assert.equal(lockedCheckout.adyenPrimary, undefined);
+    assert.equal(lockedCheckout.adyen?.(orgId), undefined);
+    assert.equal(lockedCheckout.hostedCardPrimary, undefined);
+    assert.equal(lockedCheckout.hostedCard, undefined);
+    assert.equal(lockedCheckout.tax, undefined);
+    assert.equal(fraudPortFor(expSettings, { provider: "signifyd", live: false }, { env: {} }), null);
+    assert.equal(fraudPortFor(expSettings, { provider: "nofraud", live: false }, { env: {} }), null);
+    await assert.rejects(
+      withOrg(orgId, () => getLandedCostPort(db, orgId, false, undefined, {})),
+      /ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS/,
+    );
+
+    const hookApp = testApp(db, fakeDeps(new FakeStripe(), {
+      paymentsShop: orgId,
+      adyen: () => ({ merchantAccount: "MerchantA", clientKey: "test_CLIENTKEY1234", apiKey: "adyen-api", hmacKey: "aa".repeat(32), live: false }),
+    }));
+    const adyenHook = await hookApp.request(`/webhooks/payments/adyen/${orgId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ live: "false", notificationItems: [] }),
+    });
+    assert.equal(adyenHook.status, 503);
+    assert.equal((await receiveNmiWebhook(db, orgId, new Request("http://localhost/webhooks/payments/nmi", { method: "POST", body: "{}" }), {})).status, 503);
+    assert.equal((await receiveAuthorizeNetWebhook(db, orgId, new Request("http://localhost/webhooks/payments/authorizenet", { method: "POST", body: "{}" }), {})).status, 503);
+    assert.equal((await receiveFraudWebhook(db, orgId, "signifyd", new Request("http://localhost/webhooks/fraud/signifyd", { method: "POST", body: "{}" }), undefined, {})).status, 503);
+    assert.equal((await receiveFraudWebhook(db, orgId, "nofraud", new Request("http://localhost/webhooks/fraud/nofraud", { method: "POST", body: "{}" }), undefined, {})).status, 503);
+
+    await withOrg(orgId, () => db.insert(providerEvents).values({
+      orgId,
+      provider: "adyen",
+      eventId: "evt_exp_locked_1",
+      type: "AUTHORISATION",
+      envelopeVersion: 1,
+      providerAccountId: adyenAcct.id,
+      merchantAccountId: adyenMid.id,
+      payload: { version: 1 },
+    }));
+    const replayCounts = await drainProviderEvents(db, {}, orgId, undefined, 25, undefined, {});
+    assert.deepEqual(replayCounts, { processed: 0, duplicate: 0, failed: 0, skipped: 0, deadLettered: 0 });
+    const fraudCounts = await drainFraudWork(db, orgId, { env: {} });
+    assert.deepEqual(fraudCounts, { processed: 0, duplicate: 0, failed: 0, deadLettered: 0, submitted: 0, operations: 0 });
   });
 });

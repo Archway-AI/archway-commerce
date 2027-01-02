@@ -8,15 +8,16 @@ import type Stripe from "stripe";
 import { databaseAt, ensureTemplate } from "../../scripts/lib/test-templates.ts";
 import { writeCart } from "../cart/cart.ts";
 import type { Ctx } from "../context.ts";
-import { createDb } from "../db/client.ts";
+import { issueTokens } from "../customer/store.ts";
+import { createDb, withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import type { Db } from "../db/client.ts";
-import { checkouts, discountCodes, inventoryAdjustments, inventoryLevels, locations, orgs, products, shops, variants } from "../db/schema.ts";
+import { checkouts, customerAccountClients, discountCodes, inventoryAdjustments, inventoryLevels, locations, orgs, products, shops, variants } from "../db/schema.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { webhookRoutes } from "../webhooks/stripe.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { checkoutOrigin } from "./origin.ts";
-import type { RefundLike } from "./orders.ts";
+import type { RefundLike, SessionLike } from "./orders.ts";
 import { checkoutRoutes } from "./routes.ts";
 import { signPayload, TaxReconciliationError } from "./stripe.ts";
 import type { CallOptions, CheckoutSession, ConfirmPaymentIntentParams, HistoricalTaxLine, HistoricalTaxSource, PaymentError, PaymentIntentResult, StripeEvent, StripePort, StripeTaxAddress, TaxTransactionRecord, TaxTransactionView } from "./stripe.ts";
@@ -341,6 +342,16 @@ export class FakeStripe implements StripePort {
       }
       this.taxReversals.push((r = { transaction, amountMinor, reference, key, ...(lines ? { lines } : {}), id: `taxrev_${this.taxReversals.length + 1}` }));
     }
+    if (r.lines) {
+      let taxMinor = 0;
+      for (const l of r.lines) taxMinor += l.taxMinor;
+      return {
+        id: r.id,
+        lines: r.lines.map((l) => ({ ...l })),
+        taxMinor,
+        providerBreakdownVerified: true,
+      };
+    }
     return { id: r.id };
   }
   /** Every tax correction asked for (a returned refund's reversal put back). A key seen before returns the first. */
@@ -400,17 +411,22 @@ export class FakeStripe implements StripePort {
     const behaviours = new Set([...params.line_items!, ...(params.shipping_cost ? [params.shipping_cost] : [])].map((l) => l.tax_behavior ?? "exclusive"));
     if (behaviours.size > 1) throw new Error("FakeStripe models one tax_behavior per calculation");
     const inclusive = behaviours.has("inclusive");
-    const net = params.line_items!.reduce((sum, l) => sum + l.amount, 0) + (params.shipping_cost?.amount ?? 0);
-    const tax = this.taxRateBps === null ? this.taxAmount : Math.round(net * this.taxRateBps / (inclusive ? 10_000 + this.taxRateBps : 10_000));
+    const isExemptLine = (l: { tax_code?: string }) => l.tax_code === "txcd_00000000";
+    const net = params.line_items!.reduce((sum, l) => sum + (isExemptLine(l) ? 0 : l.amount), 0) + (params.shipping_cost?.amount ?? 0);
+    const totalAmount = params.line_items!.reduce((sum, l) => sum + l.amount, 0) + (params.shipping_cost?.amount ?? 0);
+    const tax = this.taxRateBps === null
+      ? (net === 0 && params.line_items!.some(isExemptLine) ? 0 : this.taxAmount)
+      : Math.round(net * this.taxRateBps / (inclusive ? 10_000 + this.taxRateBps : 10_000));
     let subtotal = 0;
     const lineTaxes = Object.fromEntries(params.line_items!.map(line => {
+      if (isExemptLine(line)) return [line.reference, 0];
       const start = subtotal;
       subtotal += line.amount;
       const share = net ? Math.round(tax * subtotal / net) - Math.round(tax * start / net) : 0;
       return [line.reference, share];
     }));
     const id = key?.startsWith("taxcalc-") ? `taxcalc_${key}` : "taxcalc_test";
-    const gross = inclusive ? net : net + tax;
+    const gross = inclusive ? totalAmount : totalAmount + tax;
     this.quoted.set(id, { gross, tax });
     if (id !== "taxcalc_test") this.calculationLines.set(id, new Map(params.line_items!.map((line) => [line.reference!, { amount: line.amount, tax: lineTaxes[line.reference!] }])));
     return { lineTaxes, id, amount_total: gross, ...(inclusive ? { tax_amount_inclusive: tax } : {}) };
@@ -1014,6 +1030,58 @@ export const sessionObject = (o: SessionOptions) => ({
   customer_details: { email: o.email ?? "Shopper@Example.com", name: "Ada Lovelace", phone: "+14165550100", address: { line1: "1 Main St", city: "Toronto", country: "CA", postal_code: "M5V 1A1" } },
   collected_information: { shipping_details: { name: "Ada Lovelace", address: { line1: "1 Main St", city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" } } },
 });
+
+/** Typed SessionLike fixture matching Stripe's checkout.session shape for direct ensureOrder calls. */
+export const sessionLike = (o: SessionOptions): SessionLike => ({
+  id: o.sessionId,
+  client_reference_id: o.checkoutId,
+  metadata: { org_id: o.orgId, checkout_id: o.checkoutId },
+  payment_status: o.paymentStatus ?? "paid",
+  amount_total: o.amountTotal,
+  currency: o.currency ?? "cad",
+  payment_intent: o.paymentIntent === undefined ? "pi_test_1" : o.paymentIntent,
+  customer_email: null,
+  customer_details: {
+    business_name: null,
+    email: o.email ?? "Shopper@Example.com",
+    individual_name: null,
+    name: "Ada Lovelace",
+    phone: "+14165550100",
+    tax_exempt: "none",
+    tax_ids: [],
+    address: { line1: "1 Main St", line2: null, city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" },
+  },
+  collected_information: {
+    shipping_details: {
+      name: "Ada Lovelace",
+      address: { line1: "1 Main St", city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" },
+    },
+  },
+  ...(o.shipping ? {
+    shipping_options: (o.shipping.offered ?? [o.shipping.amount]).map((amount, i) => ({ shipping_amount: amount, shipping_rate: `shr_test_${i}` })),
+    shipping_cost: { amount_subtotal: o.shipping.amount, amount_tax: o.shipping.tax ?? 0, amount_total: o.shipping.amount + (o.shipping.tax ?? 0), shipping_rate: `shr_test_${o.shipping.pickedIndex ?? 0}` },
+  } : {}),
+  ...(o.tax ? { total_details: { amount_tax: o.tax.amount, amount_shipping: o.shipping?.amount ?? 0 }, automatic_tax: { enabled: true, status: o.tax.status ?? "complete" } } : {}),
+});
+
+/** Creates a customer via admin API and mints a verified Customer Account API access token for store-credit tests. */
+export async function signedInCustomer(
+  w: { db: Db; shop: { orgId: string }; ok: (method: string, path: string, body: unknown, status?: number) => Promise<Record<string, unknown>> },
+  email: string,
+  clientPrefix = "test-sc",
+) {
+  const created = await w.ok("POST", "/customers", { email, firstName: "Ada", lastName: "Lovelace" }, 201);
+  const customerId = created.id as string;
+  const clientId = `${clientPrefix}-${randomUUID()}`;
+  await w.db.insert(customerAccountClients).values({
+    orgId: w.shop.orgId,
+    id: randomUUIDv7(),
+    clientId,
+    redirectUris: ["https://store.example.test/callback"],
+  });
+  const tokens = await withTx(w.db, (tx) => issueTokens(tx, w.shop.orgId, customerId, clientId, new Date(), "openid email customer-account-api:full", randomUUID()));
+  return { customerId, accessToken: tokens.accessToken };
+}
 /** A charge as `charge.refunded` carries it. `refunds` adds the charge's refund list, which Stripe includes only when it is expanded. */
 export const chargeObject = (o: { id?: string; paymentIntent: string; amountRefunded: number; orgId: string; currency?: string; refunds?: RefundLike[] }) => ({
   id: o.id ?? "ch_test_1", object: "charge", amount_refunded: o.amountRefunded, currency: o.currency ?? "cad", payment_intent: o.paymentIntent,

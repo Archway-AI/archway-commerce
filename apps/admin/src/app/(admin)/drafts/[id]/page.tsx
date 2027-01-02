@@ -106,7 +106,7 @@ export default async function DraftDetailPage({ params }: { params: Promise<{ id
               <h2 className="mb-1.5 text-[13px] font-semibold text-fg">Customer</h2>
               {d.email ? (
                 <div className="text-[13px]">
-                  {d.customerId ? <Link href={`/customers/${d.customerId}?email=${encodeURIComponent(d.email)}`} className="font-medium text-fg hover:underline">{d.email}</Link> : <p className="text-fg">{d.email}</p>}
+                  {d.customerId ? <Link href={`/customers/${encodeURIComponent(d.customerId)}`} className="font-medium text-fg hover:underline">{d.email}</Link> : <p className="text-fg">{d.email}</p>}
                 </div>
               ) : <p className="text-xs text-muted">No customer</p>}
             </div>

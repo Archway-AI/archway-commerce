@@ -3,16 +3,30 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { ADMIN_TOKEN, orderWorld } from "../orders/test-support.ts";
 import type { OrderWorld } from "../orders/test-support.ts";
-import { checkTemplate, DEFAULT_TEMPLATE, engine } from "./packing-slip.ts";
+import { checkTemplate, DEFAULT_TEMPLATE, engine, renderSlips } from "./packing-slip.ts";
 
 describe("template engine limits", () => {
   test("output is escaped: markup in data does not become markup", async () => {
     assert.equal(await engine.parseAndRender("{{ note }}", { note: "<script>alert(1)</script>" }), "&lt;script&gt;alert(1)&lt;/script&gt;");
   });
   test("a template cannot read a file, and a runaway loop is stopped", async () => {
-    await assert.rejects(engine.parseAndRender(`{% include "/etc/passwd" %}`, {}));
-    await assert.rejects(engine.parseAndRender(`{% render "../../.env" %}`, {}));
+    await assert.rejects(engine.parseAndRender(`{% include "/etc/passwd" %}`, {}), /disabled/i);
+    await assert.rejects(engine.parseAndRender(`{% render "../../.env" %}`, {}), /disabled/i);
+    await assert.rejects(engine.parseAndRender(`{% layout "base" %}`, {}), /disabled/i);
     await assert.rejects(engine.parseAndRender("{% for i in (1..100000000) %}x{% endfor %}", {}));
+  });
+  test("checkTemplate rejects disabled tags, step-limit loops, and output-size bombs", async () => {
+    await assert.rejects(checkTemplate(`{% include "a" %}`), /disabled/i);
+    await assert.rejects(checkTemplate(`{% render "a" %}`), /disabled/i);
+    await assert.rejects(checkTemplate(`{% layout "a" %}`), /disabled/i);
+    await assert.rejects(
+      checkTemplate("{% for i in (1..500) %}{% for j in (1..500) %}a{% endfor %}{% endfor %}", { templateLimit: 100 }),
+      /step limit/i,
+    );
+    await assert.rejects(
+      checkTemplate("{% assign s = '0123456789abcdef' %}{% for i in (1..100) %}{{ s }}{% endfor %}", { maxSlipOutputBytes: 256 }),
+      /exceeds 256 bytes/i,
+    );
   });
   test("prototype properties are not reachable", async () => {
     assert.equal(await engine.parseAndRender("[{{ s.constructor }}][{{ o.toString }}][{{ o.hasOwnProperty }}]", { s: "abc", o: {} }), "[][][]");
@@ -113,5 +127,27 @@ describe("packing slips through the admin API", () => {
     assert.match((await html(`/orders/${order.number}/packing-slip.html`)).text, /Ring the bell twice/);
     assert.equal((await getHtml(`/orders/${order.number}/packing-slip.html`, null)).status, 401);
     assert.equal((await getHtml(`/orders/${order.number}/packing-slip.html`, "wrong-token")).status, 401);
+  });
+
+  test("renderSlips enforces cumulative output byte cap and cumulative wall-clock budget across multiple orders", async () => {
+    const a = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    const b = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    await w.ok("PUT", "/packing-slip-template", { body: "<p>{{ order.name }} {{ 'x' | append: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }}</p>" });
+    try {
+      const single = await renderSlips(w.db, w.shop.orgId, [String(a.number)]);
+      assert.equal(single.slips, 1);
+
+      await assert.rejects(
+        renderSlips(w.db, w.shop.orgId, [String(a.number), String(b.number)], null, [], { maxTotalOutputBytes: 60 }),
+        /exceeds/i,
+      );
+
+      await assert.rejects(
+        renderSlips(w.db, w.shop.orgId, [String(a.number), String(b.number)], null, [], { maxBatchRenderMs: 0.0001 }),
+        /time budget/i,
+      );
+    } finally {
+      await w.ok("DELETE", "/packing-slip-template", undefined);
+    }
   });
 });

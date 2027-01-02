@@ -86,6 +86,20 @@ mcp() {
   pnpm --filter @archway-ai/mcp run typecheck
   pnpm --filter @archway-ai/mcp run lint
   pnpm --filter @archway-ai/mcp test
+  pnpm --filter @archway/commerce-cli test
+}
+
+release_gates() {
+  node scripts/generate-compatibility-matrix.ts --check
+  node conformance/reference/run.ts
+  DATABASE_URL="$cluster/commerce_matrix" node scripts/verify/stripe-sandbox-harness.ts --simulate
+  node --test \
+    scripts/compatibility-matrix.test.ts \
+    scripts/release-smoke.test.ts \
+    scripts/tour.test.ts \
+    examples/shopify-app-webhook-loop/index.test.ts \
+    examples/storefront-to-refund/index.test.ts \
+    examples/shopify-import-rehearsal/index.test.ts
 }
 
 conformance & suites=$!
@@ -93,4 +107,5 @@ pnpm check:guardrails & guards=$!
 pnpm exec tsc -p tsconfig.ci.json & types=$!
 mcp & operator=$!
 node --test .github/scripts/preview-cron.test.ts .github/scripts/ci-scope.test.ts & workflow=$!
-wait_all "$suites" "$guards" "$types" "$operator" "$workflow"
+release_gates & gates=$!
+wait_all "$suites" "$guards" "$types" "$operator" "$workflow" "$gates"

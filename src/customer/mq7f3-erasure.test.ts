@@ -58,7 +58,7 @@ describe("erasure reaches the copies of the person held by requests, receipts, e
     const cart = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }], [], EMAIL);
     assert.equal((await w.app.request(`/checkout/${cart.token}?key=${cart.key}`)).status, 200);
     const [ck] = await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, cart.id), eq(checkouts.status, "open")));
-    const kept = await w.app.request(`/checkouts/cn/${cart.token}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: ck.stripeSessionId, phone: PHONE }) });
+    const kept = await w.app.request(`/checkouts/cn/${cart.token}`, { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: JSON.stringify({ sessionId: ck.stripeSessionId, phone: PHONE }) });
     assert.ok(kept.status === 200 || kept.status === 204, String(kept.status));
     const session = sessionObject({ checkoutId: ck.id, orgId: w.shop.orgId, sessionId: ck.stripeSessionId!, amountTotal: Number(ck.totalMinor), email: EMAIL, paymentIntent: "pi_f3_erase" });
     session.customer_details.phone = null as unknown as string;

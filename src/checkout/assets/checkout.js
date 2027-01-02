@@ -61,9 +61,9 @@ const recoveryLink = (href, text) => {
   link.textContent = text;
   return link;
 };
-const showError = (message) => {
+const showError = (message, { recover = false } = {}) => {
   errorBox.textContent = message || "";
-  if (!message || !STALE_SESSION.test(message)) return;
+  if (!message || (!recover && !STALE_SESSION.test(message))) return;
   const cartUrl = document.querySelector(".site-header .back")?.getAttribute?.("href");
   errorBox.append?.(" ", ...(cartUrl ? [recoveryLink(cartUrl, "Return to cart"), " "] : []), recoveryLink(location.pathname + location.search, "Start a fresh checkout"));
 };
@@ -583,20 +583,28 @@ for (const button of document.querySelectorAll("[data-offer]")) {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (paying || discountBusy || !actions()) return;
-  const emailOk = await commitEmail(true);
-  const problems = showDeliveryProblems();
-  if (Object.keys(problems).some((key) => key !== "phone" && key !== "company")) showOwnAddressFields(); // the shopper must see what to fix
-  if (!emailOk || Object.keys(problems).length) return focusFirstProblem();
-  // The hidden fields hold the element's last complete address. One the shopper has started replacing and not finished is not the one to pay
-  // with: show the fields, with the address they hold, and ask.
-  if (adapter?.addressElementReady() && !addressComplete) {
-    showOwnAddressFields();
-    showError(UNFINISHED_ADDRESS);
-    return;
+  let submitted = false;
+  if (form.dataset) form.dataset.submitting = "1";
+  try {
+    const emailOk = await commitEmail(true);
+    const problems = showDeliveryProblems();
+    if (Object.keys(problems).some((key) => key !== "phone" && key !== "company")) showOwnAddressFields(); // the shopper must see what to fix
+    if (!emailOk || Object.keys(problems).length) return focusFirstProblem();
+    // The hidden fields hold the element's last complete address. One the shopper has started replacing and not finished is not the one to pay
+    // with: show the fields, with the address they hold, and ask.
+    if (adapter?.addressElementReady() && !addressComplete) {
+      showOwnAddressFields();
+      showError(UNFINISHED_ADDRESS);
+      return;
+    }
+    if (!(await commitDelivery())) return;
+    await phoneSaved;
+    submitted = true;
+    submitHook?.();
+  } finally {
+    if (form.dataset) delete form.dataset.submitting;
+    if (!submitted) form.dispatchEvent?.(new Event("checkout-submit-aborted"));
   }
-  if (!(await commitDelivery())) return;
-  await phoneSaved;
-  submitHook?.();
 });
 
 // The provider's address form (Stripe's Address Element) is the adapter's: it mounts it, owns shipping while it is mounted, and guards
@@ -699,9 +707,9 @@ async function start() {
   sync(adapter.session());
 
   // The payment failed or was refused: unlock the form first (an inert field cannot take focus), then say why.
-  const fail = (message) => {
+  const fail = (message, opts) => {
     setBusy(false);
-    showError(message);
+    showError(message, opts);
     errorBox.focus?.();
     sync(adapter.session());
   };
@@ -739,7 +747,7 @@ async function start() {
       if (error) return fail(error.message);
       if (sessionId) await showOrder();
     } catch (error) {
-      fail(error?.message || "We could not confirm your payment. Check your payment status before trying again.");
+      fail(error?.message || "We could not confirm your payment. Check your payment status before trying again.", { recover: Boolean(error?.declined) });
     }
   };
 

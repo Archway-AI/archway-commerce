@@ -23,6 +23,7 @@ import { fixture } from "../subscriptions/p2c-support.ts";
 import { ADYEN_TEST_ENDPOINT, AdyenConfigError, adyenCheckoutEndpoint, adyenCheckoutPurchase, adyenGateway, adyenReference, adyenSessionStatusRef, adyenShopperReference } from "./adyen-adapter.ts";
 import { adyenFinance, ingestAdyenSettlementReport, SettlementReportError } from "./adyen-finance.ts";
 import { adyenItemSignature, adyenHmacKey, adyenReceiptId, adyenVerifier, normalizeAdyenEvent, type AdyenNotificationItem, type AdyenStoredEvent } from "./adyen-webhooks.ts";
+import { withExperimentalEnv } from "./experimental.ts";
 import { FakeAdyen, type SettlementLine } from "./fake-adyen.ts";
 import { adyenPrimaryShop, useSharedAdyenDb, world } from "./adyen-test-support.ts";
 import type { Route } from "./port.ts";
@@ -351,7 +352,7 @@ describe("3. ContAuth network-token MIT renewal through P2C", () => {
     const gateway = adyenGateway(f.db, f.route, { apiKey: fake.apiKey, merchantAccount: "test", environment: "test" }, { testEndpoint: fake.endpoint });
     const config: AdyenShopConfig = { merchantAccount: "test", clientKey: "test_CLIENTKEYZQ6abc", apiKey: fake.apiKey, hmacKey: fake.hmacKeyHex, live: false };
     const app = testApp(f.db, fakeDeps(new FakeStripe(), { adyen: () => config }));
-    const deliver = (body: string) => app.request(`/webhooks/payments/adyen/${f.orgId}`, { method: "POST", headers: { "content-type": "application/json" }, body });
+    const deliver = (body: string) => withExperimentalEnv({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }, () => app.request(`/webhooks/payments/adyen/${f.orgId}`, { method: "POST", headers: { "content-type": "application/json" }, body }));
     return { ...f, fake, gateway, deliver };
   }
 
@@ -1010,7 +1011,7 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
   test("the endpoint is built from constants and a validated live prefix only: SSRF-shaped prefixes, mixed modes and live without the switch are refused", () => {
     const route = (live: boolean): Route => ({ orgId: randomUUID(), paymentProvider: "adyen", accountId: randomUUID(), merchantAccountId: randomUUID(), live });
     const creds = (environment: "test" | "live", livePrefix?: string) => ({ apiKey: "k", merchantAccount: "M", environment, livePrefix });
-    const allowed = { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" };
+    const allowed = { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1", ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
     assert.equal(adyenCheckoutEndpoint(route(false), creds("test"), {}), ADYEN_TEST_ENDPOINT);
     assert.equal(adyenCheckoutEndpoint(route(true), creds("live", "1797a841fbb37ca7-adyendemo"), allowed),
       "https://1797a841fbb37ca7-adyendemo-checkout-live.adyenpayments.com/checkout/v71");

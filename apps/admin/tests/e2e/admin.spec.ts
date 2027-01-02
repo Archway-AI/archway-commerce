@@ -148,11 +148,9 @@ test.describe("Archway Commerce Admin E2E", () => {
     await table.getByRole("searchbox", { name: "Search" }).press("Enter");
     await expect(page).toHaveURL(/q=BULK/);
     await expect(table.getByText("SAVE10")).toHaveCount(0);
-    // "Add filter" is a menu and a select filter is the kit's Select (0e382f6d): both render their options in a portal outside the table.
     await table.getByLabel("Add filter").click();
     await page.getByRole("menu").getByRole("menuitem", { name: "Method" }).click();
-    await table.getByRole("combobox", { name: "Method" }).click();
-    await page.getByRole("option", { name: "Code", exact: true }).click();
+    await table.getByRole("combobox", { name: "Method" }).selectOption({ label: "Code" });
     await table.getByRole("button", { name: "Apply" }).click();
     await expect(page).toHaveURL(/method=code/);
     await expect(table.getByRole("button", { name: "Remove filter Method" })).toBeVisible();
@@ -323,10 +321,12 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Description is a rich-text editor (contenteditable) since 0e382f6d, so it has text, not a value.
     await expect(page.getByLabel("Description", { exact: true })).toHaveText("");
     await page.getByLabel("Description", { exact: true }).fill("Soft 100% merino knit.");
-    const dialogs: string[] = [];
-    page.once("dialog", (d) => { dialogs.push(d.message()); void d.dismiss(); });
-    await page.getByRole("link", { name: "Products", exact: true }).first().click();
-    await expect.poll(() => dialogs.length).toBe(1);
+    const productsLink = page.getByRole("link", { name: "Products", exact: true }).first();
+    await productsLink.click();
+    const leaveDialog = page.getByRole("dialog", { name: "Leave this page?" });
+    await expect(leaveDialog).toContainText("Changes you made are not saved.");
+    await leaveDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(productsLink).toBeFocused();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+/);
     await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Saved product changes" })).toBeVisible();

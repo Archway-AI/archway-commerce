@@ -47,8 +47,9 @@ function summary(c: Ctx, o: OrderRow) {
   return {
     id: orderGid(c.secret, o.orgId, o.legacyId), name: displayOrderName(o), number: o.number, placed_at: iso(o.placedAt),
     status: o.status, financial_status: o.financialStatus, fulfillment_status: o.fulfillmentStatus,
-    // Not a signed status link: it shows the buyer's name and address for 90 days and would outlive the buyer revoking this agent's token.
-    total: money(o.totalMinor, o.currency), status_page_url: `${c.deps.storefrontUrl.replace(/\/$/, "")}/`,
+    // The signed-in account page (src/customer/account-portal.ts), not a signed status link: that shows the buyer's name and address for 90 days and
+    // would outlive the buyer revoking this agent's token.
+    total: money(o.totalMinor, o.currency), status_page_url: `${c.deps.storefrontUrl.replace(/\/$/, "")}/account/orders/${o.number}`,
   };
 }
 

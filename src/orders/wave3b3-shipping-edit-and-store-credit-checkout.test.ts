@@ -230,8 +230,17 @@ describe("Wave UX-3b-3: Order edit shipping lines & store credit checkout redemp
     await w.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, fullCart.cart.cart.id)));
 
     const stripeCountBefore = w.stripe.sessions.size;
-    const freeRes = await w.app.request(`/checkout/${fullCart.cart.credentials.token}?key=${fullCart.cart.credentials.key}`);
-    assert.equal(freeRes.status, 303, "100% store credit order places directly and redirects to thank-you page");
+    const reviewRes = await w.app.request(`/checkout/${fullCart.cart.credentials.token}?key=${fullCart.cart.credentials.key}`);
+    assert.equal(reviewRes.status, 200, "100% store credit checkout renders review page on GET");
+    const reviewHtml = await reviewRes.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const freeRes = await w.app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
+    assert.equal(freeRes.status, 303, "100% store credit order places on POST and redirects to thank-you page");
     const location = freeRes.headers.get("location") ?? "";
     assert.match(location, /\/orders\/thanks\?session_id=free_/);
     assert.equal(w.stripe.sessions.size, stripeCountBefore, "zero Stripe sessions created when store credit covers 100%");

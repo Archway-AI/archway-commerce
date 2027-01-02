@@ -42,4 +42,11 @@ export function registerFunctionRoutes(app: Hono, kit: AdminKit): void {
   app.post(`${org}/functions/:functionId/disable`, write("cm.function.disable", async (_o, body, c) => ({
     id: id(c, "functionId"), expectedVersion: version(c, body),
   })));
+  app.delete(`${org}/functions/:functionId`, write("cm.function.delete", async (_o, body, c) => {
+    const rawVersion = c.req.query("expectedVersion") ?? body.expectedVersion;
+    return {
+      id: id(c, "functionId"),
+      ...(rawVersion !== undefined ? { expectedVersion: version(c, body) } : {}),
+    };
+  }));
 }

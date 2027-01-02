@@ -3,6 +3,9 @@ import { MetricStrip } from "@archwayai/ui/ui";
 import { actionLabel } from "../../lib/action-label.ts";
 import { RecentOrders } from "./recent-orders.tsx";
 import Link from "next/link";
+import { Suspense, type ReactNode } from "react";
+import { CardSkeleton } from "../../components/card-skeleton.tsx";
+import type { SessionData } from "../../lib/session.ts";
 import { HomeSetupGuide } from "../../components/home-setup-guide.tsx";
 import { BUTTON_OUTLINE, Page } from "../../components/page.tsx";
 import { Card, EmptyState } from "../../components/ui.tsx";
@@ -84,19 +87,6 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
     totalOrdersCount,
     forceInspect: forceInspectSetup,
   });
-  const guideReads = guideMode === "expanded" ? setupGuideReads(principal.role, principal.scopes) : { products: false, payments: false };
-  const [productsRes, paymentsRes] = await Promise.all([
-    guideReads.products ? engineOrgFetch<ProductListResponse>(session, "/products?first=1&status=active") : Promise.resolve(null),
-    guideReads.payments ? engineOrgFetch<PaymentsView>(session, "/payments") : Promise.resolve(null),
-  ]);
-  const setupGuide = guideMode === "expanded"
-    ? buildSetupGuide({
-        role: principal.role,
-        scopes: principal.scopes,
-        activeProductsCount: productsRes?.ok ? productsRes.data.products.length : null,
-        payments: paymentsRes?.ok ? paymentsRes.data : null,
-      })
-    : null;
   const homeHref = (opts: { rangeKey?: keyof typeof HOME_RANGES; setup?: boolean }) => {
     const q = new URLSearchParams();
     const r = opts.rangeKey ?? range.key;
@@ -193,7 +183,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         <Link className="ms-4 inline-block text-sm underline" prefetch={false} href="/abandoned-checkouts?recovery_status=not_recovered">Unrecovered checkouts</Link>
       </div>
   );
-  const setupOnly = setupGuide?.visible && totalOrdersCount === 0 && !forceInspectSetup && !approvalCount && !shippingCount && !stockCount && !approvals.length;
+  const setupOnly = guideMode === "expanded" && totalOrdersCount === 0 && !forceInspectSetup && !approvalCount && !shippingCount && !stockCount && !approvals.length;
   // The setup guide can hide the task rows. Keep outages visible without naming restricted tasks.
   const countsUnavailable =
     countUnavailable(approvalCount, approvalCountRes.status) ||
@@ -212,14 +202,32 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       )}
 
-      {setupGuide?.visible && (
-        <HomeSetupGuide
-          guide={setupGuide}
-          forceInspect={forceInspectSetup}
-          dismissHref={homeHref({ setup: false })}
-        >{setupOnly ? dashboard : null}</HomeSetupGuide>
+      {guideMode === "expanded" && (
+        <Suspense fallback={<CardSkeleton label="Loading setup guide" />}>
+          <SetupGuide session={session} forceInspect={forceInspectSetup} dismissHref={homeHref({ setup: false })}>
+            {setupOnly ? dashboard : null}
+          </SetupGuide>
+        </Suspense>
       )}
       {!setupOnly && dashboard}
     </Page>
   );
+}
+
+async function SetupGuide({ session, forceInspect, dismissHref, children }: { session: SessionData; forceInspect: boolean; dismissHref: string; children: ReactNode }) {
+  const { role, scopes } = session.principal;
+  const reads = setupGuideReads(role, scopes);
+  const [productsRes, paymentsRes] = await Promise.all([
+    reads.products ? engineOrgFetch<ProductListResponse>(session, "/products?first=1&status=active") : null,
+    reads.payments ? engineOrgFetch<PaymentsView>(session, "/payments") : null,
+  ]);
+  const guide = buildSetupGuide({
+    role,
+    scopes,
+    activeProductsCount: productsRes?.ok ? productsRes.data.products.length : null,
+    payments: paymentsRes?.ok ? paymentsRes.data : null,
+  });
+  // The dashboard can be nested here, so a guide with nothing to show must still render it.
+  if (!guide.visible) return children;
+  return <HomeSetupGuide guide={guide} forceInspect={forceInspect} dismissHref={dismissHref}>{children}</HomeSetupGuide>;
 }

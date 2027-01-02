@@ -1,11 +1,20 @@
+import { and, asc, eq, sql } from "drizzle-orm";
 import { derivedLegacyId } from "../admin-graphql/gids.ts";
 import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
 import { GraphQLError, isObjectType } from "graphql";
 import { createCatalogPort } from "../catalog/port.ts";
+import { loadVariantNodes } from "../catalog/resolvers.ts";
+import type { ShownPrices } from "../catalog/market-pricing.ts";
+import { storefrontOrigin } from "../content/common.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
+import { customerAddresses, orderLines, orders } from "../db/schema.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
+import { regionName } from "../intl/display-names.ts";
 import { allocateByWeight } from "../money/allocate.ts";
-import { multiplyMinor, sumMinor } from "../money/money.ts";
+import { multiplyMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import type { MailingAddress as OrderMailingAddress } from "../orders/address.ts";
+import { shopperPrices } from "../orders/imported-refunds.ts";
+import { displayOrderName } from "../orders/name.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
@@ -18,7 +27,7 @@ import type { Attribute, DeliveryAddress } from "../db/schema.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { checkoutLink } from "../checkout/origin.ts";
 import { checkoutOriginOrThrow } from "../ops/deployment.ts";
-import { amountIn, compareAtPrice, unitPrice } from "../markets/store.ts";
+import { compareAtPrice, readFixedPrices, unitPrice, type Presentment } from "../markets/store.ts";
 
 function money(minor: bigint | string, currencyCode: string) {
   return { __typename: "MoneyV2", ...formatMoney(minor, currencyCode) };
@@ -51,8 +60,13 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   // Once the buyer has picked delivery, the total holds the shipping picked (Shopify's); before, it is the items only.
   const shippingPicked = cart.deliveryAddress ? pickedShippingMinor(pricing, cart.selectedDeliveryOptions) : null;
   const afterDiscounts = sumMinor([pricing.totalMinor, shippingPicked ?? 0n]);
-  let remainingForCards = afterDiscounts;
-  const giftCardPays = pricing.giftCardMinor < afterDiscounts ? pricing.giftCardMinor : afterDiscounts;
+  // A gift card can never pay toward purchasing a gift-card product, even before shipping is picked.
+  const giftCardLinesMinor = sumMinor(
+    entries.flatMap(({ variant }, i) => (variant.isGiftCard ? [pricing.lines[i]!.totalMinor] : [])),
+  );
+  const giftCardEligibleMinor = positiveMinor(subtractMinor(afterDiscounts, giftCardLinesMinor));
+  let remainingForCards = giftCardEligibleMinor;
+  const giftCardPays = pricing.giftCardMinor < giftCardEligibleMinor ? pricing.giftCardMinor : giftCardEligibleMinor;
   const cost = {
     subtotalAmount,
     totalAmount: money(afterDiscounts - giftCardPays, currency),
@@ -103,6 +117,101 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   let catalogProducts: ReturnType<ReturnType<typeof createCatalogPort>["products"]> | undefined;
   const loadCatalogProducts = () => catalogProducts ??= createCatalogPort(ctx.db, ctx.orgId)
     .products({ ids: [...new Set(entries.flatMap(({ variant }) => [variant.productId, ...variant.components.map((c) => c.variant.productId)]))] });
+  let componentPresentment: Promise<Presentment | null> | undefined;
+  const loadComponentPresentment = () => componentPresentment ??= (async () => {
+    if (!market) return null;
+    const missing = [...new Set(entries.flatMap(({ variant }) => variant.components.map((c) => c.variant.id)))]
+      .filter((id) => !market.fixed.has(id));
+    if (!missing.length) return market;
+    const fixed = await readFixedPrices(ctx.db, ctx.orgId, market.marketId, missing);
+    return fixed.size ? { ...market, fixed: new Map([...market.fixed, ...fixed]) } : market;
+  })();
+  const cartShownPrices = (
+    p: Presentment | null,
+    variantId: string,
+    priceMinor: string,
+    compareAtMinor: string | null,
+  ): ShownPrices => {
+    if (!p) {
+      return {
+        presentment: null,
+        currency,
+        price: BigInt(priceMinor),
+        compareAt: compareAtMinor === null ? null : BigInt(compareAtMinor),
+        fixed: false,
+      };
+    }
+    return {
+      presentment: p,
+      currency: p.currency,
+      price: unitPrice(p, variantId, BigInt(priceMinor)),
+      compareAt: compareAtPrice(p, variantId, compareAtMinor === null ? null : BigInt(compareAtMinor)),
+      fixed: p.fixed.has(variantId),
+    };
+  };
+  // Unpublished products and bundle components can still have saved cart lines that the buyer needs to see and remove.
+  const unpublishedVariantNode = (
+    fallback: {
+      id: string;
+      legacyId: string;
+      productId: string;
+      title: string;
+      sku: string | null;
+      priceMinor: string;
+      compareAtMinor: string | null;
+      currency: string;
+      requiresShipping: boolean;
+      product: { id: string; legacyId: string; title: string; handle: string; vendor: string; productType: string; tags?: string[] };
+      selectedOptions: { name: string; value: string }[];
+      image: { id: string | null; imageLegacyId: string | null; url: string; altText: string | null; width: number | null; height: number | null } | null;
+    },
+    cartPricing: ShownPrices,
+  ) => {
+    const mediaItem = fallback.image && { ...fallback.image, alt: fallback.image.altText, kind: "image" as const };
+    return {
+      __typename: "ProductVariant" as const,
+      id: fallback.id,
+      legacyId: fallback.legacyId,
+      ownerId: fallback.productId,
+      title: fallback.title,
+      sku: fallback.sku,
+      barcode: null,
+      position: 1,
+      available: false,
+      sellable: null,
+      backorder: false,
+      taxable: false,
+      requiresShipping: fallback.requiresShipping,
+      weightGrams: null,
+      currency: fallback.currency,
+      priceMinor: fallback.priceMinor,
+      compareAtMinor: fallback.compareAtMinor,
+      mediaId: mediaItem?.id ?? null,
+      components: [],
+      groupedBy: [],
+      valueIndexes: fallback.selectedOptions.map(() => 0),
+      cartPricing,
+      product: {
+        ...fallback.product,
+        id: fallback.productId,
+        tags: fallback.product.tags ?? [],
+        description: "",
+        descriptionHtml: "",
+        isGiftCard: false,
+        category: null,
+        seoTitle: null,
+        seoDescription: null,
+        publishedAt: null,
+        createdAt: new Date(0),
+        updatedAt: new Date(0),
+        combinedListingParentId: null,
+        options: fallback.selectedOptions.map(({ name, value }) => ({ name, values: [{ name: value }] })),
+        media: mediaItem ? [mediaItem] : [],
+        extraMedia: [],
+        variants: [],
+      },
+    };
+  };
 
   const nodes = entries.map(({ line, variant, plan }, index) => {
     const priced = pricing.lines[index];
@@ -150,6 +259,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
           const title = line.transform?.title;
           const image = line.transform?.imageUrl && variant.image;
           return { ...liveVariant, __typename: "ProductVariant",
+            cartPricing: cartShownPrices(market, liveVariant.id, liveVariant.priceMinor, liveVariant.compareAtMinor),
             ...(title ? { title } : {}),
             ...(image ? { mediaId: null } : {}),
             ...(line.transform?.components ? { available } : {}),
@@ -157,26 +267,10 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
           };
         }
 
-        // Unpublished products can still have saved cart lines that the buyer needs to see and remove.
-        const image = variant.image && { ...variant.image, alt: variant.image.altText, kind: "image" };
-        return {
-          ...merchandise,
-          legacyId: variant.legacyId,
-          available: false,
-          currency: variant.currency,
-          priceMinor: variant.priceMinor,
-          compareAtMinor: variant.compareAtMinor,
-          mediaId: image?.id ?? null,
-          valueIndexes: variant.selectedOptions.map(() => 0),
-          product: {
-            ...variant.product,
-            id: variant.productId,
-            options: variant.selectedOptions.map(({ name, value }) => ({ name, values: [{ name: value }] })),
-            media: image ? [image] : [],
-            extraMedia: [],
-            variants: [],
-          },
-        };
+        return unpublishedVariantNode(
+          variant,
+          cartShownPrices(market, variant.id, variant.priceMinor, variant.compareAtMinor),
+        );
       },
       // The plan the line is bought on: its price per unit before the plan is what the allocation says it replaces.
       // Its price per delivery is the line's own unit price, which takes a scheduled sale: the price checkout charges and the contract keeps.
@@ -197,17 +291,34 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       const componentCost = { amountPerQuantity: perUnit, compareAtAmountPerQuantity: null, subtotalAmount: money(subtotals[k], currency), totalAmount: money(totals[k], currency) };
       const componentMerchandise = {
         __typename: "ProductVariant", id: gid("ProductVariant", component.variant.legacyId), title: component.variant.title, sku: component.variant.sku, image: null,
-        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
+        product: component.variant.product, selectedOptions: [], price: money(market ? unitPrice(market, component.variant.id, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
       };
       return {
         __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: component.attributes ?? [] as Attribute[], cost: componentCost,
         estimatedCost: { ...componentCost, amount: perUnit, compareAtAmount: null }, discountAllocations: [],
         instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: component.requiresShipping ?? variant.requiresShipping,
         async catalogMerchandise() {
-          const products = await loadCatalogProducts();
+          const [products, compMarket] = await Promise.all([loadCatalogProducts(), loadComponentPresentment()]);
           const product = products.find((p) => p?.id === component.variant.productId);
           const liveVariant = product?.variants.find((item) => item.id === component.variant.id);
-          return liveVariant && product ? { ...liveVariant, __typename: "ProductVariant", product } : componentMerchandise;
+          if (liveVariant && product) {
+            return {
+              ...liveVariant,
+              __typename: "ProductVariant",
+              cartPricing: cartShownPrices(compMarket, liveVariant.id, liveVariant.priceMinor, liveVariant.compareAtMinor),
+              product,
+            };
+          }
+          return unpublishedVariantNode(
+            {
+              ...component.variant,
+              compareAtMinor: null,
+              requiresShipping: component.requiresShipping ?? variant.requiresShipping,
+              selectedOptions: [],
+              image: null,
+            },
+            cartShownPrices(compMarket, component.variant.id, component.variant.priceMinor, null),
+          );
         },
         sellingPlanAllocation: null, parentRelationship: { parent: node }, lineComponents: [],
       };
@@ -256,23 +367,54 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
 
   const urls = shopSettings(ctx.orgId).urls;
   const verifiedCustomer = snapshot.inputs.verifiedCustomer;
-  const customer = verifiedCustomer ? {
-    __typename: "Customer",
-    id: gid("Customer", verifiedCustomer.legacyId),
-    email: verifiedCustomer.email,
-    firstName: verifiedCustomer.firstName,
-    lastName: verifiedCustomer.lastName,
-    phone: verifiedCustomer.phone,
-    acceptsMarketing: verifiedCustomer.acceptsMarketing,
-    displayName: [verifiedCustomer.firstName, verifiedCustomer.lastName].filter(Boolean).join(" ") || verifiedCustomer.email,
-    createdAt: iso(verifiedCustomer.createdAt),
-    updatedAt: iso(verifiedCustomer.updatedAt),
-    tags: [],
-    numberOfOrders: "0",
-    addresses: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
-    orders: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
-    metafields: [],
-  } : null;
+  const customer = verifiedCustomer ? (() => {
+    let addressesPromise: Promise<(typeof customerAddresses.$inferSelect)[]> | undefined;
+    const loadAddresses = () => (addressesPromise ??= ctx.db.select().from(customerAddresses)
+      .where(and(eq(customerAddresses.orgId, ctx.orgId), eq(customerAddresses.customerId, verifiedCustomer.id)))
+      .orderBy(asc(customerAddresses.createdAt), asc(customerAddresses.legacyId)));
+
+    let orderCountPromise: Promise<number> | undefined;
+    const loadOrderCount = () => (orderCountPromise ??= (verifiedCustomer.numberOfOrders != null
+      ? Promise.resolve(verifiedCustomer.numberOfOrders)
+      : ctx.db.select({ count: sql<number>`count(*)::int` }).from(orders)
+        .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, verifiedCustomer.id)))
+        .then(([row]) => row?.count ?? 0)));
+
+    return {
+      __typename: "Customer",
+      id: gid("Customer", verifiedCustomer.legacyId),
+      email: verifiedCustomer.email,
+      firstName: verifiedCustomer.firstName,
+      lastName: verifiedCustomer.lastName,
+      phone: verifiedCustomer.phone,
+      acceptsMarketing: verifiedCustomer.acceptsMarketing,
+      displayName: [verifiedCustomer.firstName, verifiedCustomer.lastName].filter(Boolean).join(" ") || verifiedCustomer.email,
+      createdAt: iso(verifiedCustomer.createdAt),
+      updatedAt: iso(verifiedCustomer.updatedAt),
+      tags: [...verifiedCustomer.tags],
+      numberOfOrders: async () => String(await loadOrderCount()),
+      defaultAddress: async () => {
+        const def = (await loadAddresses()).find((row) => row.isDefault);
+        return def ? customerMailingAddress(def) : null;
+      },
+      addresses: async (args: PageArgs) => connection((await loadAddresses()).map(customerMailingAddress), args, "Customer address"),
+      orders: async (args: PageArgs & { query?: string | null; sortKey?: string | null }) => {
+        const orderBy = args.sortKey === "PROCESSED_AT"
+          ? [asc(orders.placedAt), asc(orders.legacyId)]
+          : args.sortKey === "TOTAL_PRICE"
+            ? [asc(orders.totalMinor), asc(orders.legacyId)]
+            : [asc(orders.legacyId)];
+        const rows = await ctx.db.select().from(orders)
+          .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, verifiedCustomer.id)))
+          .orderBy(...orderBy);
+        const filtered = args.query?.trim() ? filterCustomerOrders(rows, args.query) : rows;
+        const page = connection(filtered.map((row) => customerOrderNode(ctx, row)), args, "Order");
+        return { ...page, totalCount: String(filtered.length) };
+      },
+      metafield: () => null,
+      metafields: ({ identifiers }: { identifiers?: CartFieldKey[] | null }) => (identifiers ?? []).map(() => null),
+    };
+  })() : null;
   return {
     id: cartGid(credentials),
     createdAt: iso(cart.createdAt),
@@ -314,8 +456,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
 type Cart = ReturnType<typeof presentCart>;
 type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
-const countryName = (code: string) => { try { return regionNames.of(code) ?? code; } catch { return code; } };
+const countryName = (code: string) => regionName(code) ?? code;
 
 function cartDeliveryAddress(address: DeliveryAddress) {
   const name = [address.firstName, address.lastName].filter(Boolean).join(" ") || null;
@@ -333,6 +474,214 @@ function cartDeliveryAddress(address: DeliveryAddress) {
 const mailingAddress = (address: DeliveryAddress) => ({
   ...cartDeliveryAddress(address), country: countryName(address.countryCode), countryCodeV2: address.countryCode, province: address.provinceCode ?? null,
 });
+
+function presentMailingAddress(input: {
+  id: string;
+  address1: string | null;
+  address2: string | null;
+  city: string | null;
+  company: string | null;
+  countryCode: string | null;
+  country?: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  name?: string | null;
+  phone: string | null;
+  province?: string | null;
+  provinceCode: string | null;
+  zip: string | null;
+}) {
+  const code = input.countryCode?.trim() || null;
+  const country = input.country ?? (code ? countryName(code) : null);
+  const name = input.name ?? ([input.firstName, input.lastName].filter(Boolean).join(" ") || null);
+  const provinceCode = input.provinceCode ?? null;
+  const province = input.province ?? provinceCode;
+  const locality = [input.city, [provinceCode ?? province, input.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return {
+    __typename: "MailingAddress",
+    id: input.id,
+    address1: input.address1,
+    address2: input.address2,
+    city: input.city,
+    company: input.company,
+    country,
+    countryCode: code,
+    countryCodeV2: code,
+    firstName: input.firstName,
+    lastName: input.lastName,
+    latitude: null,
+    longitude: null,
+    name,
+    phone: input.phone,
+    province,
+    provinceCode,
+    zip: input.zip,
+    formattedArea: [input.city, provinceCode ?? province, country].filter(Boolean).join(", ") || null,
+    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
+      args.withName ? name : null,
+      args.withCompany === false ? null : input.company,
+      input.address1,
+      input.address2,
+      locality,
+      country,
+    ].filter((line): line is string => Boolean(line)),
+  };
+}
+
+function customerMailingAddress(row: typeof customerAddresses.$inferSelect) {
+  return presentMailingAddress({
+    id: gid("MailingAddress", row.legacyId),
+    address1: row.address1,
+    address2: row.address2,
+    city: row.city,
+    company: row.company,
+    countryCode: row.countryCode,
+    firstName: row.firstName,
+    lastName: row.lastName,
+    phone: row.phone,
+    provinceCode: row.zoneCode,
+    zip: row.zip,
+  });
+}
+
+function orderMailingAddress(orderLegacyId: bigint, kind: "ShippingAddress" | "BillingAddress", address: OrderMailingAddress | null, fallbackPhone: string | null) {
+  if (!address) return null;
+  return presentMailingAddress({
+    id: `gid://shopify/${kind}/${orderLegacyId}`,
+    address1: address.address1,
+    address2: address.address2,
+    city: address.city,
+    company: address.company,
+    countryCode: address.countryCode ?? null,
+    country: address.country,
+    firstName: address.firstName,
+    lastName: address.lastName,
+    name: address.name,
+    phone: address.phone ?? fallbackPhone,
+    province: address.province,
+    provinceCode: address.provinceCode ?? null,
+    zip: address.zip,
+  });
+}
+
+type OrderRow = typeof orders.$inferSelect;
+const ORDER_FINANCIAL: Record<OrderRow["financialStatus"], string> = {
+  pending: "PENDING", authorized: "AUTHORIZED", partially_paid: "PARTIALLY_PAID", paid: "PAID",
+  partially_refunded: "PARTIALLY_REFUNDED", refunded: "REFUNDED", voided: "VOIDED",
+};
+const ORDER_FULFILLMENT: Record<OrderRow["fulfillmentStatus"], string> = {
+  unfulfilled: "UNFULFILLED", partial: "PARTIALLY_FULFILLED", fulfilled: "FULFILLED",
+};
+const ORDER_CANCEL_REASON: Record<string, string> = {
+  customer: "CUSTOMER", declined: "DECLINED", fraud: "FRAUD", inventory: "INVENTORY", staff: "STAFF", other: "OTHER",
+};
+
+function filterCustomerOrders(rows: OrderRow[], query: string): OrderRow[] {
+  const terms = [...query.matchAll(/(?:(\w+):)?("[^"]*"|\S+)/g)];
+  if (!terms.length) return rows;
+  return rows.filter((row) => {
+    const orderName = displayOrderName(row).toLowerCase();
+    for (const m of terms) {
+      const field = m[1]?.toLowerCase();
+      const value = m[2].replace(/^"|"$/g, "").toLowerCase();
+      if (!value) continue;
+      if (field === "name") { if (!orderName.includes(value)) return false; }
+      else if (field === "financial_status") { if (ORDER_FINANCIAL[row.financialStatus].toLowerCase() !== value) return false; }
+      else if (field === "fulfillment_status") { if (ORDER_FULFILLMENT[row.fulfillmentStatus].toLowerCase() !== value) return false; }
+      else if (!orderName.includes(value) && String(row.number) !== value) return false;
+    }
+    return true;
+  });
+}
+
+function customerOrderNode(ctx: Ctx, order: OrderRow) {
+  const c = order.currency.trim();
+  const shown = shopperPrices(order);
+  const subtotalAfterDiscounts = positiveMinor(subtractMinor(shown.subtotalMinor, order.discountMinor));
+  const currentTotalMinor = positiveMinor(subtractMinor(order.totalMinor, order.refundedMinor));
+  const totalPrice = money(order.totalMinor, c);
+  const subtotalPrice = money(subtotalAfterDiscounts, c);
+  const totalShippingPrice = money(shown.shippingMinor, c);
+  const totalTax = money(order.taxMinor, c);
+  const totalRefunded = money(order.refundedMinor, c);
+  const duties = order.dutyMinor > 0n ? money(order.dutyMinor, c) : null;
+  const origin = storefrontOrigin(ctx.orgId).replace(/\/+$/, "");
+
+  return {
+    __typename: "Order",
+    id: gid("Order", order.legacyId),
+    name: displayOrderName(order),
+    orderNumber: order.number,
+    processedAt: iso(order.placedAt),
+    currencyCode: c,
+    email: order.email,
+    phone: order.phone,
+    edited: order.editedAt !== null,
+    canceledAt: order.status === "cancelled" ? iso(order.cancelledAt ?? order.updatedAt) : null,
+    cancelReason: order.status === "cancelled" ? (ORDER_CANCEL_REASON[order.cancelReason ?? ""] ?? null) : null,
+    financialStatus: ORDER_FINANCIAL[order.financialStatus],
+    fulfillmentStatus: ORDER_FULFILLMENT[order.fulfillmentStatus],
+    customAttributes: order.attributes,
+    customerLocale: null,
+    customerUrl: null,
+    statusUrl: `${origin}/account/orders/${order.number}`,
+    originalTotalPrice: totalPrice,
+    currentTotalPrice: money(currentTotalMinor, c),
+    currentSubtotalPrice: subtotalPrice,
+    currentTotalShippingPrice: totalShippingPrice,
+    currentTotalTax: totalTax,
+    currentTotalDuties: duties,
+    originalTotalDuties: duties,
+    subtotalPrice,
+    subtotalPriceV2: subtotalPrice,
+    totalPrice,
+    totalPriceV2: totalPrice,
+    totalShippingPrice,
+    totalShippingPriceV2: totalShippingPrice,
+    totalTax,
+    totalTaxV2: totalTax,
+    totalRefunded,
+    totalRefundedV2: totalRefunded,
+    shippingAddress: orderMailingAddress(order.legacyId, "ShippingAddress", order.shippingAddress, order.phone),
+    billingAddress: orderMailingAddress(order.legacyId, "BillingAddress", order.billingAddress, order.phone),
+    discountApplications: (args: PageArgs) => connection([], args, "Discount application"),
+    shippingDiscountAllocations: [],
+    successfulFulfillments: () => [],
+    metafield: () => null,
+    metafields: ({ identifiers }: { identifiers?: CartFieldKey[] | null }) => (identifiers ?? []).map(() => null),
+    lineItems: async (args: PageArgs) => {
+      const rows = await ctx.db.select().from(orderLines)
+        .where(and(eq(orderLines.orgId, ctx.orgId), eq(orderLines.orderId, order.id)))
+        .orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
+      const visible = rows.filter((line) => line.editedQuantity !== 0);
+      let loadedVariants: Promise<Map<string, Awaited<ReturnType<typeof loadVariantNodes>>[number]>> | undefined;
+      const variantById = (variantId: string) => {
+        if (!loadedVariants) {
+          const ids = [...new Set(visible.flatMap((line) => (line.variantId ? [line.variantId] : [])))];
+          loadedVariants = loadVariantNodes(ctx, ids).then((nodes) => new Map(ids.map((id, i) => [id, nodes[i]])));
+        }
+        return loadedVariants.then((map) => map.get(variantId) ?? null);
+      };
+      const items = visible.map((line) => {
+        const currentQuantity = line.editedQuantity ?? line.quantity;
+        const originalMinor = multiplyMinor(line.unitPriceMinor, BigInt(line.quantity));
+        const discountedMinor = positiveMinor(subtractMinor(originalMinor, line.discountMinor));
+        return {
+          id: line.id,
+          title: line.productTitle,
+          quantity: line.quantity,
+          currentQuantity,
+          customAttributes: line.attributes,
+          originalTotalPrice: money(originalMinor, c),
+          discountedTotalPrice: money(discountedMinor, c),
+          discountAllocations: [],
+          variant: line.variantId ? () => variantById(line.variantId!) : null,
+        };
+      });
+      return connection(items, args, "Order line item");
+    },
+  };
+}
 
 function connection<T extends { id: string }>(items: T[], args: PageArgs, what: string) {
   const { after, before, first, last, reverse } = args;

@@ -140,7 +140,7 @@ test("health follows the primary account even with a different Stripe configurat
     const label = primary === "authorizenet" ? "Authorize.Net" : primary;
     const fields = primary === "stripe" ? {} : settings[primary];
     const values = Object.fromEntries(Object.entries(fields).map(([key, value]) => [primary + "." + key, value]));
-    const health = (config: Record<string, string>) => healthChecks(expandSettings({ "payments.primary": primary, ...config }), {}).find(c => c.id === "payments")!;
+    const health = (config: Record<string, string>) => healthChecks(expandSettings({ "payments.primary": primary, ...config }), { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }).find(c => c.id === "payments")!;
     const missing = health(primary === "stripe" ? {} : { "stripe.secretKey": secrets["stripe.secretKey"] });
     assert.equal(missing.ok, false);
     assert.match(missing.detail, new RegExp(label, "i"));
@@ -390,7 +390,7 @@ test("saved card gateways bind one mode and continue servicing retired routes", 
   const { db } = fixture;
   const { orgId } = shop;
   await shop.configure();
-  const payments = paymentsFromSettings(await loadShopSettings(db, orgId), {});
+  const payments = paymentsFromSettings(await loadShopSettings(db, orgId), { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
   for (const paymentProvider of ["nmi", "authorizenet"] as const) {
     const account = await registerPaymentAccount(db, orgId, { paymentProvider, merchantRef: "principal", live: false, accepting: true });
     const merchant = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: "merchant", currency: "USD" });

@@ -46,10 +46,10 @@ async function readBack(orderId: string, expected: Refund) {
 async function refund(input: object, key: string = randomUUID()) {
   const response = await world.app.request("/admin/api/2026-10/graphql.json", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": key },
-    body: JSON.stringify({ query: `mutation($input: RefundInput!) {
-      refundCreate(input:$input) { refund { ${fields} } userErrors { field message } }
-    }`, variables: { input } }),
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: `mutation($input: RefundInput!, $key: String!) {
+      refundCreate(input: $input) @idempotent(key: $key) { refund { ${fields} } userErrors { field message } }
+    }`, variables: { input, key } }),
   });
   const body = await response.json() as {
     errors?: unknown[];
@@ -202,7 +202,16 @@ test("store credit replay returns the requested credit and preserves the balance
   } });
   assert.ok(cart);
   await db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.cart.id)));
-  const result = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  const review = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  assert.equal(review.status, 200);
+  const reviewHtml = await review.text();
+  const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+  const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+  const result = await app.request(action, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+    body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+  });
   assert.equal(result.status, 303);
   const [order] = await db.select({ legacyId: orders.legacyId }).from(orders)
     .innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))

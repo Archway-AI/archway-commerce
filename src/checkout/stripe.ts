@@ -1,10 +1,17 @@
 // The slice of the Stripe API that checkout uses, behind an interface so tests can supply a fake and so
 // no code outside this file depends on stripe-node's client shape.
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { Agent as HttpAgent } from "node:http";
 import { Agent as HttpsAgent } from "node:https";
 import { isIP, type Socket } from "node:net";
-import Stripe from "stripe";
-import { fromStripeAmount, minorAsNumber, negateMinor, numberAsMinor, sumMinor } from "../money/money.ts";
+import type Stripe from "stripe";
+import { fromStripeAmount, minorAsNumber, negateMinor, numberAsMinor, subtractMinor, sumMinor } from "../money/money.ts";
+
+let stripeModule: Promise<typeof import("stripe")["default"]> | undefined;
+/** Lazily loads `stripe` on first API call so engine cold start pays zero SDK import cost. */
+export function loadStripe(): Promise<typeof import("stripe")["default"]> {
+  return stripeModule ??= import("stripe").then((m) => m.default);
+}
 
 export type CheckoutSession = Stripe.Checkout.Session;
 export type StripeEvent = Stripe.Event;
@@ -72,6 +79,72 @@ export class TaxReconciliationError extends Error {}
 
 export type TaxReversalLine = { reference: string; amountMinor: number; taxMinor: number };
 
+export type TaxReversalResult = {
+  id: string;
+  /** Provider-returned reversed per-line net and tax amounts (positive minor units), when Stripe returned line_items. */
+  lines?: TaxReversalLine[];
+  /** Provider-returned reversed shipping tax (positive minor units), when Stripe returned shipping_cost. */
+  shippingTaxMinor?: number;
+  /** Provider-returned total tax reversed across returned lines and shipping (positive minor units). */
+  taxMinor?: number;
+  /** True only when the provider response supplied line_items and/or shipping_cost breakdown. */
+  providerBreakdownVerified?: boolean;
+};
+
+type StripeReversalItemLike = { reference: string; amount: number; amount_tax: number; tax_behavior?: string };
+
+/** Extracts positive minor-unit reversal totals and per-line amounts from a Stripe Tax reversal transaction response. */
+export function extractStripeReversalBreakdown(
+  reversed: {
+    id: string;
+    line_items?: { data?: StripeReversalItemLike[] } | null;
+    shipping_cost?: { amount?: number; amount_tax: number; tax_behavior?: string } | null;
+  },
+  pagedLines?: readonly StripeReversalItemLike[],
+): TaxReversalResult {
+  const rawItems = pagedLines ?? (Array.isArray(reversed.line_items?.data) ? reversed.line_items.data : undefined);
+  const hasShipping = Boolean(reversed.shipping_cost && typeof reversed.shipping_cost === "object");
+  if (!rawItems && !hasShipping) {
+    return { id: reversed.id, providerBreakdownVerified: false };
+  }
+  const byRef = new Map<string, { net: bigint; tax: bigint }>();
+  const lineTaxParts: bigint[] = [];
+  if (rawItems) {
+    for (const item of rawItems) {
+      if (!Number.isSafeInteger(item.amount) || !Number.isSafeInteger(item.amount_tax)) {
+        throw new TaxReconciliationError(`Stripe Tax reversal ${reversed.id} returned non-integer amounts for ${item.reference}`);
+      }
+      const tax = negateMinor(numberAsMinor(item.amount_tax));
+      const amount = negateMinor(numberAsMinor(item.amount));
+      const net = item.tax_behavior === "inclusive" ? subtractMinor(amount, tax) : amount;
+      lineTaxParts.push(tax);
+      const prev = byRef.get(item.reference);
+      byRef.set(item.reference, prev
+        ? { net: sumMinor([prev.net, net]), tax: sumMinor([prev.tax, tax]) }
+        : { net, tax });
+    }
+  }
+  let shippingTaxBig: bigint | undefined;
+  if (hasShipping) {
+    const rawShippingTax = reversed.shipping_cost!.amount_tax;
+    if (!Number.isSafeInteger(rawShippingTax)) {
+      throw new TaxReconciliationError(`Stripe Tax reversal ${reversed.id} returned non-integer shipping tax`);
+    }
+    shippingTaxBig = negateMinor(numberAsMinor(rawShippingTax));
+  }
+  const totalTax = sumMinor([...lineTaxParts, ...(shippingTaxBig !== undefined ? [shippingTaxBig] : [])]);
+  const lines = rawItems
+    ? [...byRef.entries()].map(([reference, { net, tax }]) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }))
+    : undefined;
+  return {
+    id: reversed.id,
+    ...(lines !== undefined ? { lines } : {}),
+    ...(shippingTaxBig !== undefined ? { shippingTaxMinor: minorAsNumber(shippingTaxBig) } : {}),
+    taxMinor: minorAsNumber(totalTax),
+    providerBreakdownVerified: true,
+  };
+}
+
 export type HistoricalTaxSource = { kind: "calculation" | "transaction" | "checkout"; id: string };
 export type HistoricalTaxLine = { reference: string; quantity: number; amount: number; tax: number; behavior: string };
 
@@ -129,7 +202,7 @@ export interface StripePort {
   }>;
   recordTax(calculation: string, reference: string, options: CallOptions): Promise<{ id: string }>;
   /** Takes `amountMinor` (tax included) of a recorded tax transaction back. `reference` must be unique across the account's tax transactions. */
-  reverseTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, lines?: TaxReversalLine[]): Promise<{ id: string }>;
+  reverseTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, lines?: TaxReversalLine[]): Promise<TaxReversalResult>;
   /** Puts `amountMinor` (tax included) of a recorded tax transaction back after a reversal of it was returned (the bank sent the refund back): a new sale for that amount, on the original's customer details. `reference` is unique across the account's tax transactions. */
   restoreTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, reversalId: string): Promise<{ id: string }>;
   /**
@@ -317,26 +390,26 @@ function bounded(o: CallOptions, ceiling: { timeout: number; maxNetworkRetries: 
  */
 export function stripeTrialTestPort(secretKey: string | undefined) {
   if (!secretKey || !/^sk_test_[a-zA-Z0-9]{16,}$/.test(secretKey)) return undefined;
-  const stripe = new Stripe(secretKey, {
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => new StripeCtor(secretKey, {
     maxNetworkRetries: STRIPE_MAX_NETWORK_RETRIES, timeout: STRIPE_TIMEOUT_MS, telemetry: false,
     httpAgent: connectBoundedAgent("https", STRIPE_CONNECT_TIMEOUT_MS),
-  });
-  const clocks = stripe.testHelpers.testClocks;
+  }));
   return {
-    createCoupon: (params: Stripe.CouponCreateParams, idempotencyKey: string) => stripe.coupons.create(params, { idempotencyKey }),
-    createSession: (params: Stripe.Checkout.SessionCreateParams, idempotencyKey: string) => stripe.checkout.sessions.create(params, { idempotencyKey }),
-    sessionWithItems: (id: string) => stripe.checkout.sessions.retrieve(id, { expand: ["line_items"] }),
-    subscriptionWithInvoice: (id: string) => stripe.subscriptions.retrieve(id, { expand: ["latest_invoice"] }),
-    endAfterTrial: (id: string, idempotencyKey: string) => stripe.subscriptions.update(id, { cancel_at_period_end: true }, { idempotencyKey }),
-    createClock: (name: string, frozenTime: number, idempotencyKey: string) => clocks.create({ name, frozen_time: frozenTime }, { idempotencyKey }),
-    createClockCustomer: (clock: string, run: string, idempotencyKey: string) =>
-      stripe.customers.create({ test_clock: clock, metadata: { archway_validation: run } }, { idempotencyKey }),
-    attachTestCard: (customer: string, idempotencyKey: string) => stripe.paymentMethods.attach("pm_card_visa", { customer }, { idempotencyKey }),
-    createProduct: (name: string, run: string, idempotencyKey: string) =>
-      stripe.products.create({ name, metadata: { archway_validation: run } }, { idempotencyKey }),
-    createSubscription: (params: Stripe.SubscriptionCreateParams, idempotencyKey: string) => stripe.subscriptions.create(params, { idempotencyKey }),
-    advanceClock: (id: string, frozenTime: number, idempotencyKey: string) => clocks.advance(id, { frozen_time: frozenTime }, { idempotencyKey }),
-    readClock: (id: string) => clocks.retrieve(id),
+    createCoupon: async (params: Stripe.CouponCreateParams, idempotencyKey: string) => (await getStripe()).coupons.create(params, { idempotencyKey }),
+    createSession: async (params: Stripe.Checkout.SessionCreateParams, idempotencyKey: string) => (await getStripe()).checkout.sessions.create(params, { idempotencyKey }),
+    sessionWithItems: async (id: string) => (await getStripe()).checkout.sessions.retrieve(id, { expand: ["line_items"] }),
+    subscriptionWithInvoice: async (id: string) => (await getStripe()).subscriptions.retrieve(id, { expand: ["latest_invoice"] }),
+    endAfterTrial: async (id: string, idempotencyKey: string) => (await getStripe()).subscriptions.update(id, { cancel_at_period_end: true }, { idempotencyKey }),
+    createClock: async (name: string, frozenTime: number, idempotencyKey: string) => (await getStripe()).testHelpers.testClocks.create({ name, frozen_time: frozenTime }, { idempotencyKey }),
+    createClockCustomer: async (clock: string, run: string, idempotencyKey: string) =>
+      (await getStripe()).customers.create({ test_clock: clock, metadata: { archway_validation: run } }, { idempotencyKey }),
+    attachTestCard: async (customer: string, idempotencyKey: string) => (await getStripe()).paymentMethods.attach("pm_card_visa", { customer }, { idempotencyKey }),
+    createProduct: async (name: string, run: string, idempotencyKey: string) =>
+      (await getStripe()).products.create({ name, metadata: { archway_validation: run } }, { idempotencyKey }),
+    createSubscription: async (params: Stripe.SubscriptionCreateParams, idempotencyKey: string) => (await getStripe()).subscriptions.create(params, { idempotencyKey }),
+    advanceClock: async (id: string, frozenTime: number, idempotencyKey: string) => (await getStripe()).testHelpers.testClocks.advance(id, { frozen_time: frozenTime }, { idempotencyKey }),
+    readClock: async (id: string) => (await getStripe()).testHelpers.testClocks.retrieve(id),
   };
 }
 
@@ -350,9 +423,14 @@ function intentDetails(pi: Stripe.PaymentIntent): CapturedIntent {
 export function stripePort(secretKey: string, overrides: StripePortOptions & { fetch?: Parameters<typeof Stripe.createFetchHttpClient>[0]; connectTimeout?: number } = {}): StripePort {
   const { fetch: fetchImpl, connectTimeout = STRIPE_CONNECT_TIMEOUT_MS, ...settings } = overrides;
   const { config, request } = stripeOptions(settings);
-  const stripe = new Stripe(secretKey, { ...config,
-    ...(fetchImpl ? { httpClient: Stripe.createFetchHttpClient(fetchImpl) } : { httpAgent: connectBoundedAgent(settings.protocol ?? "https", connectTimeout) }),
-  });
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => new StripeCtor(secretKey, {
+    ...config,
+    ...(fetchImpl ? { httpClient: StripeCtor.createFetchHttpClient(fetchImpl) } : { httpAgent: connectBoundedAgent(settings.protocol ?? "https", connectTimeout) }),
+  }));
+  async function* lazyList<T>(make: (stripe: Stripe) => AsyncIterable<T>): AsyncIterable<T> {
+    for await (const item of make(await getStripe())) yield item;
+  }
   return {
     ensurePaymentMethodDomain: async (domainName, idempotencyKey, options, beforeEnable) => {
       const name = domainName.trim().replace(/\.$/, "");
@@ -367,7 +445,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Object.assign(new Error("Stripe domain deadline exceeded"), { code: "ETIMEDOUT" });
         return request({ timeoutMs, retries: 0 });
       };
-      const domains = stripe.paymentMethodDomains;
+      const domains = (await getStripe()).paymentMethodDomains;
       let cursor: string | undefined;
       for (;;) {
         const page = await domains.list({ domain_name: hostname, starting_after: cursor }, next());
@@ -385,9 +463,10 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
       await beforeEnable?.();
       return domains.create({ domain_name: hostname, enabled: true }, { ...next(), idempotencyKey: `${idempotencyKey}:create` });
     },
-    disablePaymentMethodDomain: (id, idempotencyKey, options) => stripe.paymentMethodDomains.update(id, { enabled: false }, { ...request(options), idempotencyKey }),
-    validatePaymentMethodDomain: (domainId, options) => stripe.paymentMethodDomains.validate(domainId, undefined, request(options)),
+    disablePaymentMethodDomain: async (id, idempotencyKey, options) => (await getStripe()).paymentMethodDomains.update(id, { enabled: false }, { ...request(options), idempotencyKey }),
+    validatePaymentMethodDomain: async (domainId, options) => (await getStripe()).paymentMethodDomains.validate(domainId, undefined, request(options)),
     historicalTaxLines: async (source, options) => {
+      const stripe = await getStripe();
       const lines: HistoricalTaxLine[] = [];
       if (source.kind === "checkout") {
         const items = stripe.checkout.sessions.listLineItems(source.id, { limit: 100, expand: ["data.price.product"] }, request(options));
@@ -405,6 +484,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
       return lines;
     },
     calculateTax: async (params, key, options) => {
+      const stripe = await getStripe();
       const quote = await stripe.tax.calculations.create(params, { idempotencyKey: key, ...request(options) });
       if (!params.expand?.includes("line_items")) return quote;
       if (!quote.id || !quote.line_items) throw new Error("Stripe returned no tax calculation lines");
@@ -415,9 +495,15 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
       for await (const item of items) lineTaxes[item.reference] = item.amount_tax;
       return { id: quote.id, amount_total: quote.amount_total, tax_amount_inclusive: quote.tax_amount_inclusive, shipping_cost: quote.shipping_cost, lineTaxes };
     },
-    recordTax: (calculation, reference, options) => stripe.tax.transactions.createFromCalculation({ calculation, reference }, { idempotencyKey: `tax-sale-${reference}`, ...request(options) }),
+    recordTax: async (calculation, reference, options) => (await getStripe()).tax.transactions.createFromCalculation({ calculation, reference }, { idempotencyKey: `tax-sale-${reference}`, ...request(options) }),
     reverseTax: async (transaction, amountMinor, reference, idempotencyKey, options, lines) => {
-      const params: Stripe.Tax.TransactionCreateReversalParams = { mode: "partial", original_transaction: transaction, reference };
+      const stripe = await getStripe();
+      const params: Stripe.Tax.TransactionCreateReversalParams = {
+        mode: "partial",
+        original_transaction: transaction,
+        reference,
+        expand: ["line_items"],
+      };
       if (lines?.length) {
         const originals = new Map<string, Stripe.Tax.TransactionLineItem>();
         for await (const item of stripe.tax.transactions.listLineItems(transaction, { limit: 100 }, request(options))) originals.set(item.reference, item);
@@ -425,15 +511,24 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         params.line_items = lines.map(line => {
           const item = originals.get(line.reference);
           if (!item) throw new TaxReconciliationError(`Tax transaction ${transaction} has no line for ${line.reference}`);
-          return { original_line_item: item.id, reference: line.reference, amount_tax: -line.taxMinor,
+          return { original_line_item: item.id, reference: line.reference, amount_tax: line.taxMinor ? -line.taxMinor : 0,
             amount: minorAsNumber(negateMinor(sumMinor([numberAsMinor(line.amountMinor), item.tax_behavior === "inclusive" ? numberAsMinor(line.taxMinor) : 0n]))) };
         });
       } else {
         params.flat_amount = -amountMinor;
       }
-      return stripe.tax.transactions.createReversal(params, { idempotencyKey, ...request(options) });
+      const reversed = await stripe.tax.transactions.createReversal(params, { idempotencyKey, ...request(options) });
+      let pagedLines: Stripe.Tax.TransactionLineItem[] | undefined;
+      if (reversed.line_items?.has_more && reversed.id) {
+        pagedLines = [];
+        for await (const item of stripe.tax.transactions.listLineItems(reversed.id, { limit: 100 }, request(options))) {
+          pagedLines.push(item);
+        }
+      }
+      return extractStripeReversalBreakdown(reversed, pagedLines);
     },
     restoreTax: async (transaction, amountMinor, reference, idempotencyKey, options, reversalId) => {
+      const stripe = await getStripe();
       const reversal = await stripe.tax.transactions.retrieve(reversalId, undefined, request(options));
       if (reversal.reversal?.original_transaction !== transaction) throw new Error("Refund reversal belongs to a different tax sale");
       const lines = [];
@@ -461,6 +556,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
     },
     retrieveTaxTransaction: async (id, options) => {
       try {
+        const stripe = await getStripe();
         const sale = await stripe.tax.transactions.retrieve(id, undefined, request(options));
         const lines: { amount: number; amount_tax: number; tax_behavior: string }[] = sale.shipping_cost ? [sale.shipping_cost] : [];
         for await (const line of stripe.tax.transactions.listLineItems(id, { limit: 100 }, request(options))) lines.push(line);
@@ -474,7 +570,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
       }
     },
     retrieveTaxTransactionLines: async (id, options) => {
-      const tx = await stripe.tax.transactions.retrieve(id, { expand: ["line_items"] }, request(options));
+      const tx = await (await getStripe()).tax.transactions.retrieve(id, { expand: ["line_items"] }, request(options));
       return {
         id: tx.id,
         type: tx.type,
@@ -483,34 +579,34 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         shippingAmountTax: tx.shipping_cost?.amount_tax ?? null,
       };
     },
-    createCoupon: (params, idempotencyKey, options) => stripe.coupons.create(params, { idempotencyKey, ...request(options) }),
-    createProduct: async (params, idempotencyKey, options) => ({ id: (await stripe.products.create(params, { idempotencyKey, ...request(options) })).id }),
+    createCoupon: async (params, idempotencyKey, options) => (await getStripe()).coupons.create(params, { idempotencyKey, ...request(options) }),
+    createProduct: async (params, idempotencyKey, options) => ({ id: (await (await getStripe()).products.create(params, { idempotencyKey, ...request(options) })).id }),
     // Per-request options are the third argument (params second); list and create take them second. See stripe-node's "Passing Options".
-    deleteCoupon: async (id, options) => { await stripe.coupons.del(id, undefined, request(options)); },
-    createSession: (params, idempotencyKey, options) => stripe.checkout.sessions.create(params, { idempotencyKey, ...request(options) }),
-    expireSession: async (id, options) => { await stripe.checkout.sessions.expire(id, undefined, request(options)); },
-    retrieveSession: (id, options, params) => stripe.checkout.sessions.retrieve(id, params, request(options)),
-    listSessions: (params, options) => stripe.checkout.sessions.list(params, request(options)),
-    retrieveInvoice: (id, options) => stripe.invoices.retrieve(id, undefined, request(options)),
+    deleteCoupon: async (id, options) => { await (await getStripe()).coupons.del(id, undefined, request(options)); },
+    createSession: async (params, idempotencyKey, options) => (await getStripe()).checkout.sessions.create(params, { idempotencyKey, ...request(options) }),
+    expireSession: async (id, options) => { await (await getStripe()).checkout.sessions.expire(id, undefined, request(options)); },
+    retrieveSession: async (id, options, params) => (await getStripe()).checkout.sessions.retrieve(id, params, request(options)),
+    listSessions: (params, options) => lazyList((stripe) => stripe.checkout.sessions.list(params, request(options))),
+    retrieveInvoice: async (id, options) => (await getStripe()).invoices.retrieve(id, undefined, request(options)),
     payInvoice: async (id, idempotencyKey, options) => {
-      const paid = await stripe.invoices.pay(id, undefined, { idempotencyKey, ...request(options) });
+      const paid = await (await getStripe()).invoices.pay(id, undefined, { idempotencyKey, ...request(options) });
       return { id: paid.id!, status: paid.status };
     },
-    listInvoiceLineItems: (id, options) => stripe.invoices.listLineItems(id, { limit: 100 }, request(options)),
-    listCharges: (params, options) => stripe.charges.list(params, request(options)),
-    uploadEvidence: ({ bytes, filename, mimeType }, idempotencyKey, options) => stripe.files.create({
+    listInvoiceLineItems: (id, options) => lazyList((stripe) => stripe.invoices.listLineItems(id, { limit: 100 }, request(options))),
+    listCharges: (params, options) => lazyList((stripe) => stripe.charges.list(params, request(options))),
+    uploadEvidence: async ({ bytes, filename, mimeType }, idempotencyKey, options) => (await getStripe()).files.create({
       purpose: "dispute_evidence", file: { data: Buffer.from(bytes), name: filename, type: mimeType },
     }, { ...request(options), idempotencyKey }),
-    updateDispute: (id, evidence, idempotencyKey, options) => stripe.disputes.update(id, { evidence, submit: true }, { ...request(options), idempotencyKey }),
-    retrieveDispute: (id, options) => stripe.disputes.retrieve(id, {}, request(options)),
-    listDisputes: (params, options) => stripe.disputes.list(params, request(options)),
-    listRefunds: (params, options) => stripe.refunds.list(params, request(options)),
-    listInvoicePayments: (params, options) => stripe.invoicePayments.list(params, request(options)),
-    listSessionLineItems: (id, options) => stripe.checkout.sessions.listLineItems(id, { limit: 100 }, request(options)),
-    createRefund: (params, idempotencyKey, options) => stripe.refunds.create(params, { idempotencyKey, ...request(options) }),
+    updateDispute: async (id, evidence, idempotencyKey, options) => (await getStripe()).disputes.update(id, { evidence, submit: true }, { ...request(options), idempotencyKey }),
+    retrieveDispute: async (id, options) => (await getStripe()).disputes.retrieve(id, {}, request(options)),
+    listDisputes: (params, options) => lazyList((stripe) => stripe.disputes.list(params, request(options))),
+    listRefunds: (params, options) => lazyList((stripe) => stripe.refunds.list(params, request(options))),
+    listInvoicePayments: (params, options) => lazyList((stripe) => stripe.invoicePayments.list(params, request(options))),
+    listSessionLineItems: (id, options) => lazyList((stripe) => stripe.checkout.sessions.listLineItems(id, { limit: 100 }, request(options))),
+    createRefund: async (params, idempotencyKey, options) => (await getStripe()).refunds.create(params, { idempotencyKey, ...request(options) }),
     async retrievePaymentMethod(id, options) {
       try {
-        const pm = await stripe.paymentMethods.retrieve(id, undefined, request(options));
+        const pm = await (await getStripe()).paymentMethods.retrieve(id, undefined, request(options));
         if (pm.type !== "card" || !pm.card) return null;
         const { brand, last4, exp_month, exp_year } = pm.card;
         return {
@@ -522,10 +618,11 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         throw error;
       }
     },
-    retrieveSubscription: (id, options) => stripe.subscriptions.retrieve(id, undefined, request(options)),
-    listSubscriptionItems: (subscriptionId, options) => stripe.subscriptionItems.list({ subscription: subscriptionId, limit: 100, expand: ["data.price.product"] }, request(options)),
-    cancelSubscription: (id, idempotencyKey, options) => stripe.subscriptions.cancel(id, undefined, { idempotencyKey, ...request(options) }),
+    retrieveSubscription: async (id, options) => (await getStripe()).subscriptions.retrieve(id, undefined, request(options)),
+    listSubscriptionItems: (subscriptionId, options) => lazyList((stripe) => stripe.subscriptionItems.list({ subscription: subscriptionId, limit: 100, expand: ["data.price.product"] }, request(options))),
+    cancelSubscription: async (id, idempotencyKey, options) => (await getStripe()).subscriptions.cancel(id, undefined, { idempotencyKey, ...request(options) }),
     customerTaxAddress: async (customerId, paymentMethodId, options) => {
+      const stripe = await getStripe();
       const customer = await stripe.customers.retrieve(customerId, undefined, request(options));
       if (!customer.deleted) {
         const shipping = placed(customer.shipping?.address);
@@ -537,14 +634,14 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
       const card = placed((await stripe.paymentMethods.retrieve(paymentMethodId, undefined, request(options))).billing_details?.address);
       return card ? { source: "payment_method", address: card } : null;
     },
-    createSubscription: (params, idempotencyKey, options) => stripe.subscriptions.create(params, { idempotencyKey, ...request(options) }),
-    updateSubscription: (id, params, idempotencyKey, options) => stripe.subscriptions.update(id, params, { idempotencyKey, ...request(options) }),
+    createSubscription: async (params, idempotencyKey, options) => (await getStripe()).subscriptions.create(params, { idempotencyKey, ...request(options) }),
+    updateSubscription: async (id, params, idempotencyKey, options) => (await getStripe()).subscriptions.update(id, params, { idempotencyKey, ...request(options) }),
     createPaymentIntent: async (params, idempotencyKey, options) => {
-      const pi = await stripe.paymentIntents.create(params, { idempotencyKey, ...request(options) });
+      const pi = await (await getStripe()).paymentIntents.create(params, { idempotencyKey, ...request(options) });
       return { id: pi.id, status: pi.status, amount: pi.amount, currency: pi.currency, client_secret: pi.client_secret };
     },
     retrievePaymentIntent: async (id, options) => {
-      const pi = await stripe.paymentIntents.retrieve(id, { expand: ["latest_charge"] }, request(options));
+      const pi = await (await getStripe()).paymentIntents.retrieve(id, { expand: ["latest_charge"] }, request(options));
       const strId = (v: string | { id: string } | null | undefined) => (typeof v === "string" ? v : v?.id ?? null);
       const e = pi.last_payment_error;
       return { id: pi.id, livemode: pi.livemode, status: pi.status, customer: strId(pi.customer), payment_method: strId(pi.payment_method), latest_charge: strId(pi.latest_charge),
@@ -553,11 +650,11 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         metadata: pi.metadata ?? {}, last_payment_error: e ? { code: e.code ?? null, decline_code: e.decline_code ?? null, message: e.message ?? null } : null };
     },
     capturePaymentIntent: async (id, params, idempotencyKey, options) =>
-      intentDetails(await stripe.paymentIntents.capture(id, params, { idempotencyKey, ...request(options) })),
+      intentDetails(await (await getStripe()).paymentIntents.capture(id, params, { idempotencyKey, ...request(options) })),
     cancelPaymentIntent: async (id, idempotencyKey, options) =>
-      intentDetails(await stripe.paymentIntents.cancel(id, undefined, { idempotencyKey, ...request(options) })),
+      intentDetails(await (await getStripe()).paymentIntents.cancel(id, undefined, { idempotencyKey, ...request(options) })),
     findPaymentIntent: async (attemptId, options) => {
-      const found = await stripe.paymentIntents.search({ query: `metadata['attempt_id']:'${attemptId.replace(/[^0-9a-f-]/gi, "")}'`, limit: 1 }, request(options));
+      const found = await (await getStripe()).paymentIntents.search({ query: `metadata['attempt_id']:'${attemptId.replace(/[^0-9a-f-]/gi, "")}'`, limit: 1 }, request(options));
       const pi = found.data[0];
       if (!pi) return null;
       const chargeId = typeof pi.latest_charge === "string" ? pi.latest_charge : pi.latest_charge?.id ?? null;
@@ -586,7 +683,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         ...request(options),
       };
       try {
-        const pi = await stripe.paymentIntents.create(body as unknown as Stripe.PaymentIntentCreateParams, reqOpts);
+        const pi = await (await getStripe()).paymentIntents.create(body as unknown as Stripe.PaymentIntentCreateParams, reqOpts);
         const chargeId = typeof pi.latest_charge === "string" ? pi.latest_charge : pi.latest_charge?.id ?? null;
         return {
           id: pi.id,
@@ -618,22 +715,78 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
   };
 }
 
-// Signature checks need no key and no network, so one client with a placeholder key serves every call.
-const verifier = new Stripe("sk_test_unused_signature_verifier_only");
+const WEBHOOK_TOLERANCE_SECONDS = 300;
+
+function webhookSignatureError(message: string): Error & { type: string } {
+  return Object.assign(new Error(message), {
+    name: "StripeSignatureVerificationError",
+    type: "StripeSignatureVerificationError",
+  });
+}
 
 /** Verifies `Stripe-Signature` over the exact request body. Throws when the signature is wrong or too old. */
-export const verifyEvent = (rawBody: string | Buffer, signature: string, secret: string): StripeEvent =>
-  verifier.webhooks.constructEvent(rawBody, signature, secret);
+export const verifyEvent = (rawBody: string | Buffer, signature: string, secret: string): StripeEvent => {
+  if (!secret || !secret.trim()) {
+    throw webhookSignatureError("No webhook secret value was provided. It should start with `whsec_`");
+  }
+  if (!rawBody || (typeof rawBody !== "string" && !Buffer.isBuffer(rawBody))) {
+    throw webhookSignatureError("No webhook payload was provided.");
+  }
+  if (!signature || typeof signature !== "string") {
+    throw webhookSignatureError("No stripe-signature header value was provided.");
+  }
+  let timestamp = -1;
+  const signatures: string[] = [];
+  for (const item of signature.split(",")) {
+    const idx = item.indexOf("=");
+    if (idx <= 0) continue;
+    const key = item.slice(0, idx).trim();
+    const value = item.slice(idx + 1).trim();
+    if (key === "t") {
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isNaN(parsed) && String(parsed) === value) timestamp = parsed;
+    } else if (key === "v1" && value) {
+      signatures.push(value);
+    }
+  }
+  if (timestamp === -1) {
+    throw webhookSignatureError("Unable to extract timestamp and signatures from header");
+  }
+  if (signatures.length === 0) {
+    throw webhookSignatureError("No signatures found with expected scheme");
+  }
+  const payload = Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : rawBody;
+  const expected = createHmac("sha256", secret).update(`${timestamp}.${payload}`, "utf8").digest();
+  const matched = signatures.some((sig) => {
+    if (sig.length !== expected.length * 2 || !/^[0-9a-f]+$/i.test(sig)) return false;
+    return timingSafeEqual(Buffer.from(sig, "hex"), expected);
+  });
+  if (!matched) {
+    throw webhookSignatureError("No signatures found matching the expected signature for payload.");
+  }
+  if (Math.floor(Date.now() / 1000) - timestamp > WEBHOOK_TOLERANCE_SECONDS) {
+    throw webhookSignatureError("Timestamp outside the tolerance zone");
+  }
+  const parsed = JSON.parse(payload) as Record<string, unknown> | null;
+  if (parsed && parsed.object === "v2.core.event") {
+    throw new Error("You passed a thin event notification to a function that expects a webhook. Use the corresponding EventNotification method instead.");
+  }
+  return parsed as unknown as StripeEvent;
+};
 
 /** Signs a payload the way Stripe does. Tests use it to deliver events without Stripe. */
-export const signPayload = (payload: string, secret: string): string =>
-  verifier.webhooks.generateTestHeaderString({ payload, secret });
+export const signPayload = (payload: string, secret: string): string => {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sig = createHmac("sha256", secret).update(`${timestamp}.${payload}`, "utf8").digest("hex");
+  return `t=${timestamp},v1=${sig}`;
+};
 
 export function stripeConnectOAuth(secretKey: string): import("../payments/stripe-connect.ts").ConnectOAuth {
-  const stripe = new Stripe(secretKey, { maxNetworkRetries: 0 });
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => new StripeCtor(secretKey, { maxNetworkRetries: 0 }));
   return {
-    token: input => stripe.oauth.token(input),
-    retrieve: (id, options) => stripe.accounts.retrieve(id, {}, options),
-    deauthorize: input => stripe.oauth.deauthorize(input),
+    token: async input => (await getStripe()).oauth.token(input),
+    retrieve: async (id, options) => (await getStripe()).accounts.retrieve(id, {}, options),
+    deauthorize: async input => (await getStripe()).oauth.deauthorize(input),
   };
 }

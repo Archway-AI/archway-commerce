@@ -4,8 +4,11 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { dangerButton, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import { settingsWrite, type SettingsRetry } from "../../../../lib/settings-write.ts";
 import type { PayPalConnectSummary } from "../../../../lib/settings-types.ts";
+import { validatePaymentConfiguration } from "./capabilities.ts";
+import { CompatibilityIssueList } from "./capabilities.tsx";
 
 type Start = { authorizeUrl: string; state: string; nonce: string; expiresAt: string };
 const path = "/payments/paypal-connect/";
@@ -20,7 +23,15 @@ export function paypalCallback(raw: string | null, url: URL) {
   return { state, nonce, merchantId, live, returnOrigin: url.origin };
 }
 
-export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummary | undefined; orgId: string }) {
+export function PayPalConnect({
+  summary,
+  orgId,
+  taxMode = null,
+}: {
+  summary: PayPalConnectSummary | undefined;
+  orgId: string;
+  taxMode?: TaxModeResponse["taxMode"] | null;
+}) {
   const router = useRouter();
   const retry = useRef<SettingsRetry["current"]>(null);
   const [busy, setBusy] = useState(false);
@@ -29,6 +40,9 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
   const key = "paypal-connect/" + orgId;
   const active = summary?.authMode === "oauth_partner" && !summary.disconnected;
   const available = summary?.live ? summary.liveEnabled : summary?.testEnabled;
+  const connectValidation = validatePaymentConfiguration({ enabledProviders: ["paypal"], taxMode });
+  const blockingConnectIssues = connectValidation.issues.filter((i) => i.severity === "block");
+  const blockedByTax = !active && connectValidation.hasBlockingConflicts;
 
   useEffect(() => {
     const url = new URL(location.href);
@@ -51,6 +65,10 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
   }, [key, router]);
 
   async function start(live: boolean) {
+    if (blockedByTax) {
+      setMessage(blockingConnectIssues[0]?.message ?? "Turn off automatic Stripe Tax before connecting PayPal.");
+      return;
+    }
     setBusy(true);
     try {
       const result = await settingsWrite<Start>(path + "start", { body: { live, returnOrigin: location.origin } }, retry);
@@ -83,15 +101,23 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
   return (
     <SectionCard title="Direct PayPal" description="Offer PayPal, Venmo and Pay in 4 to eligible buyers.">
       {summary?.banner && <p role="alert" className="text-sm text-warning">{summary.banner}</p>}
+      {blockedByTax && (
+        <div className="space-y-1.5" data-testid="paypal-compatibility-alert">
+          <CompatibilityIssueList issues={blockingConnectIssues} testId="paypal-connect-conflicts" />
+          <Link href="/settings/taxes" className="inline-block text-xs font-medium text-fg underline underline-offset-4">
+            Manage automatic tax settings
+          </Link>
+        </div>
+      )}
       {message && <p role="status">{message}</p>}
       {active && <p>{summary.live ? "Live" : "Sandbox"} account · {summary.usable ? "Accepting payments" : "Payments suspended"}</p>}
       {active && summary.capabilitiesSyncedAt && <p className="text-xs text-muted">Last verified {new Date(summary.capabilitiesSyncedAt).toUTCString()}</p>}
       <div className="flex flex-wrap items-center gap-2">
         {summary && !active && summary.authMode !== "byok" && <>
-          {summary.testEnabled && <button disabled={busy} className={primaryButton} onClick={() => start(false)}>
+          {summary.testEnabled && <button disabled={busy || blockedByTax} className={primaryButton} onClick={() => start(false)}>
             {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (sandbox)
           </button>}
-          {summary.liveEnabled && <button disabled={busy} className={primaryButton} onClick={() => start(true)}>
+          {summary.liveEnabled && <button disabled={busy || blockedByTax} className={primaryButton} onClick={() => start(true)}>
             {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (live)
           </button>}
         </>}

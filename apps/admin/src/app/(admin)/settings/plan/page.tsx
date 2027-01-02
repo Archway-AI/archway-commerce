@@ -39,7 +39,7 @@ export default async function PlanPage() {
           <SummaryRow
             label="Installed apps"
             value={isPlatformMode ? `${recent.apps.installed} installed, ${recent.apps.platform} from the platform` : `${recent.apps.installed} installed`}
-            href="/apps"
+            href="/settings/apps"
           />
         </SummaryList>
         {isPlatformMode ? (

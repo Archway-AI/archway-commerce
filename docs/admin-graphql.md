@@ -116,7 +116,7 @@ query ByWarehouseReference($value: String!) {
 
 ## Supported mutations and governance
 
-Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. Use `X-Archway-Approval: required` to request approval. For inventory writes and location activation and deactivation use the directive below. Other governed mutations can use the `Idempotency-Key` header.
+Every mutation delegates to an existing governed action in `src/governance/actions.ts`. There is no second write path. Use `X-Archway-Approval: required` to request approval. For inventory writes and location activation and deactivation use the directive below. Each `refundCreate` field requires `@idempotent(key: $key)`. An `Idempotency-Key` header alone is insufficient. If present, it must match the field key. Other governed mutations can use the `Idempotency-Key` header.
 
 | GraphQL mutation | Governed action | Default level | Money moving |
 | --- | --- | --- | --- |
@@ -254,7 +254,7 @@ When governance pauses or denies a mutation, the HTTP status stays `200` and the
 
 - `PENDING_APPROVAL`: The action requires human approval (for example, a refund of 50.00 or more, a price change above 10% by staff or an agent, or a call with `X-Archway-Approval: required`). The `message` includes the governance request ID, the `x-governance-request` header carries the same ID, and `extensions.governance` returns `[{ action, requestId, status, code, level, reason, approvals }]`. Approving the request at `POST /admin/v1/orgs/:orgId/approvals/:requestId/approve` executes the original write.
 - `GOVERNANCE_DENIED`: The action was denied by policy (level 0 `observe_only`), refused because the caller used a read-only shared admin token, or has no configured executor (for example `refundCreate` when Stripe is not configured).
-- `refundCreate` returns `OUTCOME_UNKNOWN` when Stripe could have issued the refund. Commerce keeps the reservation open. To recover the result, send the same request with its original `Idempotency-Key`.
+- `refundCreate` returns `OUTCOME_UNKNOWN` when Stripe could have issued the refund. Commerce keeps the reservation open. To recover the result, repeat the original input with the same `@idempotent(key: $key)` value. For a request made with an older client, use its original `Idempotency-Key` header value as the field key. Earlier receipts may lack the original shipping choice, so check the refunded amount before taking further action.
 
 ## Rate limiting and `extensions.cost`
 

@@ -304,10 +304,11 @@ test("sealed credentials select each tax engine independently of Stripe and reje
   const { admin, app: { db } } = await restrictedTestDatabase(t, "p5sealed");
   const { orgId } = await seedShop(admin.db);
   await withOrg(orgId, async () => {
+    const experimentalEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
     await withTx(db, tx => applySettings(tx, orgId, {
       avalara: { accountId: "1234", companyCode: "SHOP", environment: "sandbox" },
       anrok: { environment: "sandbox" },
-    }));
+    }, experimentalEnv));
     for (const provider of ["avalara", "anrok"] as const) {
       const field = provider === "avalara" ? "licenseKey" : "apiKey";
       const name = `${provider}.${field}`;
@@ -316,10 +317,9 @@ test("sealed credentials select each tax engine independently of Stripe and reje
       assert.throws(() => settingsPatch({ [provider]: { [field]: value } }));
       assert.throws(() => settingsPatch({ [provider]: { environment: "live" } }));
       const variable = `${provider.toUpperCase()}_ENVIRONMENT`;
-      assert.equal(settingsFromEnv({ [variable]: "live" })[provider].environment, undefined);
-      assert.equal(settingsFromEnv({ [variable]: "production" })[provider].environment, "production");
+      assert.equal(settingsFromEnv({ ...experimentalEnv, [variable]: "live" })[provider].environment, undefined);
+      assert.equal(settingsFromEnv({ ...experimentalEnv, [variable]: "production" })[provider].environment, "production");
       await withTx(db, async tx => {
-        const experimentalEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
         await applySettings(tx, orgId, { tax: { provider } }, experimentalEnv);
         const proposal = sealSecret(orgId, name, value, randomUUID());
         await tx.insert(shopSecretProposals).values({ orgId, ...proposal });
@@ -327,29 +327,30 @@ test("sealed credentials select each tax engine independently of Stripe and reje
       });
       const [row] = await db.select().from(shopSecrets).where(eq(shopSecrets.name, name));
       assert.ok(row.ciphertext && !row.ciphertext.includes(value));
-      const page = await readSettingsPage(db, orgId, "payment-provider", {});
+      const page = await readSettingsPage(db, orgId, "payment-provider", experimentalEnv);
       assert.equal(page.secrets[name], true);
       assert.ok(!Object.hasOwn(page.settings, name));
       assert.ok(!JSON.stringify(page).includes(value));
       const settings = await loadShopSettings(db, orgId);
       assert.ok((provider === "avalara" ? settings.avalara.licenseKey : settings.anrok.apiKey) === value);
-      const payments = paymentsFromSettings(settings, {});
+      assert.equal(paymentsFromSettings(settings, {}).tax, undefined);
+      const payments = paymentsFromSettings(settings, experimentalEnv);
       assert.equal(payments.stripe, undefined);
       assert.equal(payments.tax?.id, provider);
       assert.equal(payments.tax?.orgId, orgId);
-      assert.throws(() => paymentsFromSettings(settings, {}, [], randomUUID()), /different shop/);
+      assert.throws(() => paymentsFromSettings(settings, experimentalEnv, [], randomUUID()), /different shop/);
       const routed = async () => db.select().from(taxAccounts).where(eq(taxAccounts.taxProvider, provider));
       const [principal] = await routed();
       assert.equal(principal.accountRef, payments.tax?.accountRef);
       if (provider === "avalara") assert.equal(principal.accountRef, "1234:SHOP");
       else assert.match(principal.accountRef, /^anrok-key-sha256:[0-9a-f]{24}$/);
-      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }));
+      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }, experimentalEnv));
       assert.deepEqual((await routed()).map(row => row.id), [principal.id]);
       const live = { ...settings, [provider]: { ...settings[provider], environment: "production" } };
-      assert.equal(paymentsFromSettings(live, {}).tax, undefined);
-      assert.equal(paymentsFromSettings(live, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" }).tax?.id, provider);
+      assert.equal(paymentsFromSettings(live, experimentalEnv).tax, undefined);
+      assert.equal(paymentsFromSettings(live, { ...experimentalEnv, ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" }).tax?.id, provider);
     }
-    const switched = paymentsFromSettings(await loadShopSettings(db, orgId), {});
+    const switched = paymentsFromSettings(await loadShopSettings(db, orgId), experimentalEnv);
     assert.equal(switched.tax?.id, "anrok");
     assert.equal(switched.taxFor?.("avalara")?.id, "avalara");
   });

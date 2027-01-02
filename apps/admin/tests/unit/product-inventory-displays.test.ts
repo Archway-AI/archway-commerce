@@ -12,7 +12,6 @@ vi.mock("../../src/lib/views.ts", () => ({ savedViewsFor: () => [] }));
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: (_session: unknown, path: string) => {
     state.reads.push(path);
-    if (path === "/collections?limit=100") return { ok: true, data: { collections: [] } };
     if (path !== "/products?first=20&sort=created_desc") throw Error("Unexpected read");
     const products = ["active", "draft"].map(status => ({
       id: status, status, title: "Orchard", version: 3, variants: state.variants,
@@ -29,7 +28,7 @@ async function cells(variants: unknown[]) {
   const table = Children.toArray(children).find((child): child is ReactElement<IndexTableProps> =>
     isValidElement<IndexTableProps>(child) && child.type === IndexTable);
   if (!table || !table.props.rows[0]) throw Error("No product row");
-  expect(state.reads).toEqual(["/products?first=20&sort=created_desc", "/collections?limit=100"]);
+  expect(state.reads).toEqual(["/products?first=20&sort=created_desc"]);
   const first = table.props.rows[0].cells;
   return { inventory: html(first.inventory), title: html(first.title), rows: table.props.rows };
 }

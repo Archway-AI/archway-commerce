@@ -39,7 +39,7 @@ export default async function DiscountDetailPage({ params }: { params: Promise<{
       badges={<DiscountStatusBadge status={statusOf(discount)} />}
     >
       <p className="-mt-1 mb-3 text-xs text-muted">{typeLabel(typeOf(discount))} · Used {discount.usedCount} {discount.usedCount === 1 ? "time" : "times"}</p>
-      <DiscountForm mode="edit" type={typeOf(discount)} discount={discount} storefrontDomain={storefrontDomain} currency={session.principal.currency} />
+      <DiscountForm key={discount.id} mode="edit" type={typeOf(discount)} discount={discount} storefrontDomain={storefrontDomain} currency={session.principal.currency} />
       {discount.method === "code" && (
         <div className="mt-4"><RedeemCodesCard discountId={discount.id} primaryCode={discount.code} /></div>
       )}

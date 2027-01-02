@@ -1,11 +1,17 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { BUTTON_SECONDARY } from "./page.tsx";
 
 export function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
@@ -19,7 +25,11 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
       probe.remove();
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setCopied(false);
+    }, 2000);
   }
   return (
     <button type="button" onClick={copy} className={BUTTON_SECONDARY} aria-label={`${label} to clipboard`}>

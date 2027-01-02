@@ -17,6 +17,7 @@ import type { CheckoutDeps } from "../checkout/config.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { logger } from "../ops/log.ts";
 import { ADYEN_MAX_BODY_BYTES, adyenVerifier, storeAdyenBatch } from "../payments/adyen-webhooks.ts";
+import { areExperimentalAdaptersEnabled, experimentalAdapterMessage } from "../payments/experimental.ts";
 import type { Route } from "../payments/port.ts";
 import { verifyEvent, type StripeEvent } from "../checkout/stripe.ts";
 import type { PaymentWebhookVerifier, WebhookVerificationResult } from "../payments/events.ts";
@@ -126,7 +127,8 @@ export async function adyenWebhookRoute(db: Db, orgId: string, config: Pick<Adye
  * POST /webhooks/payments/adyen/:orgId once the org is resolved. The whole batch is verified before any write: malformed 400, any bad signature,
  * merchant account or mode 401, oversize 413, no account or storage 503. Only a committed batch answers 200 text/plain `[accepted]`.
  */
-export async function receiveAdyenWebhook(db: Db, c: Context, deps: Pick<CheckoutDeps, "adyen">, orgId: string): Promise<Response> {
+export async function receiveAdyenWebhook(db: Db, c: Context, deps: Pick<CheckoutDeps, "adyen">, orgId: string, env?: NodeJS.ProcessEnv): Promise<Response> {
+  if (!areExperimentalAdaptersEnabled(env)) return c.json({ error: experimentalAdapterMessage("adyen") }, 503);
   const config = deps.adyen?.(orgId);
   if (!config) return c.json({ error: "Adyen webhooks are not configured for this org" }, 503);
   let verifier: ReturnType<typeof adyenVerifier>;
@@ -145,20 +147,21 @@ export async function receiveAdyenWebhook(db: Db, c: Context, deps: Pick<Checkou
   return c.body("[accepted]", 200, { "Content-Type": "text/plain; charset=utf-8" });
 }
 
-export function receiveNmiWebhook(db: Db, orgId: string, request: Request) {
-  return receiveGatewayWebhook(db, orgId, request, "nmi");
+export function receiveNmiWebhook(db: Db, orgId: string, request: Request, env?: NodeJS.ProcessEnv) {
+  return receiveGatewayWebhook(db, orgId, request, "nmi", env);
 }
 
-export function receiveAuthorizeNetWebhook(db: Db, orgId: string, request: Request) {
-  return receiveGatewayWebhook(db, orgId, request, "authorizenet");
+export function receiveAuthorizeNetWebhook(db: Db, orgId: string, request: Request, env?: NodeJS.ProcessEnv) {
+  return receiveGatewayWebhook(db, orgId, request, "authorizenet", env);
 }
 
-async function receiveGatewayWebhook(db: Db, orgId: string, request: Request, provider: "nmi" | "authorizenet") {
+async function receiveGatewayWebhook(db: Db, orgId: string, request: Request, provider: "nmi" | "authorizenet", env?: NodeJS.ProcessEnv) {
   const reply = (status: number) => new Response(null, { status });
+  if (!areExperimentalAdaptersEnabled(env)) return reply(503);
   try {
     const bytes = await readBoundedBytes(request, MAX_WEBHOOK_BODY_BYTES);
     if (!bytes) return reply(413);
-    const payments = paymentsFor(orgId);
+    const payments = paymentsFor(orgId, env);
     const config = payments[provider];
     if (!config) return reply(503);
     const currentKey = "webhookSigningKey" in config ? config.webhookSigningKey : config.signatureKey;

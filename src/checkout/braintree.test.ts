@@ -231,12 +231,12 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
   const cspNonce = "base64-test-nonce";
   const requests: string[] = [];
   let submitted = 0, tornDown = 0;
-  const labels: string[] = [];
+  const labels: unknown[] = [];
   const walletOrder: string[] = [];
   const elements = {
     "#pay": { disabled: false }, "#checkout-form": { requestSubmit() { submitted++; } },
     "#payment-element": {
-      replaceChildren() {}, append(label: string) { labels.push(label); },
+      replaceChildren() { labels.length = 0; }, append(...nodes: unknown[]) { labels.push(...nodes); },
     },
     "#express-element": {
       replaceChildren() { walletOrder.length = 0; },
@@ -278,7 +278,15 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
     },
   };
   Object.assign(globalThis, { location: { search: "?key=cartKey&wallet_return=abc" }, window: { braintree: sdk, paypal },
-    document: { createElement: () => ({ setAttribute() {}, addEventListener() {} }) } });
+    document: { createElement: (tag: string) => {
+      const attrs: Record<string, string> = {};
+      const children: unknown[] = [];
+      return { tag, className: "", id: "", textContent: "", attrs, children,
+        setAttribute(k: string, v: string) { attrs[k] = v; },
+        addEventListener() {},
+        append(...nodes: unknown[]) { children.push(...nodes); },
+      };
+    } } });
   t.after(() => { for (const key of ["location", "window", "document"]) Reflect.deleteProperty(globalThis, key); });
   let revision = "r1";
   const request = async (path: string, init: RequestInit) => {
@@ -296,6 +304,13 @@ test("Hosted Fields, PayPal and Venmo return tokenize through the SDK, with stal
   assert.deepEqual(modules, ["client", "card", "venmo", "paypal", "dataCollector"]);
   await adapter.mount();
   assert.equal(labels[0], "Card <safe>");
+  const fieldWrappers = labels.slice(1) as { tag: string; className: string; children: { tag: string; textContent: string; id: string; className: string; attrs: Record<string, string> }[] }[];
+  assert.equal(fieldWrappers.length, 3);
+  assert.deepEqual(fieldWrappers.map(f => [f.tag, f.className, f.children[0].tag, f.children[0].textContent, f.children[0].attrs.for, f.children[1].id, f.children[1].className]), [
+    ["div", "field", "label", "Card number", "bt-field-number", "bt-field-number", "hosted-field"],
+    ["div", "field", "label", "Expiration date", "bt-field-expirationDate", "bt-field-expirationDate", "hosted-field"],
+    ["div", "field", "label", "Security code", "bt-field-cvv", "bt-field-cvv", "hosted-field"],
+  ]);
   assert.deepEqual(walletOrder, ["App wallet", "PayPal"]);
   await adapter.update("r1");
   await adapter.updateEmail("buyer@example.org");
@@ -373,7 +388,11 @@ test("Braintree card decline releases checkout stock and cart so shopper can ret
     headers: { "content-type": "application/json", origin: "http://localhost" },
     body: JSON.stringify({ key: cart.key, ...first, email: "buyer@example.org", nonce: fake.nonce("card") }),
   });
-  assert.equal(declined.status, 409);
+  assert.equal(declined.status, 402);
+  assert.deepEqual(await declined.json(), {
+    code: "payment_declined",
+    error: "Your payment was declined. Try another payment method.",
+  });
 
   // Stock reservation and cart lock must be released immediately after a definitive refusal.
   const [firstCheckout] = await db.select().from(checkouts).where(eq(checkouts.providerSessionId, first.sessionId));

@@ -297,7 +297,7 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
   const express = /^\/checkout\/express\/(config|quote|session)$/.test(path);
   if (req.method === "POST" && /^\/webhooks\/(?:stripe\/connect|paypal\/partner)(?:\/(test|live))?$/.test(path)) return { kind: "shopless" };
   if (req.method === "POST" && /^\/webhooks\/shipping\/platform\/[^/]+$/.test(path)) return { kind: "shopless" };
-  if (/^\/checkouts\/cn\/[^/]+\/3ds$/.test(path) || path === "/health" || path.startsWith("/internal/") || path.startsWith("/checkout-assets/")
+  if (/^\/checkouts\/cn\/[^/]+\/3ds$/.test(path) || path === "/" || path === "/health" || path === "/ready" || path === "/playground" || path.startsWith("/internal/") || path.startsWith("/checkout-assets/")
     || path.startsWith("/admin/v1/platform/") || /^\/admin\/sign-(in|out)$/.test(path)
     || (req.method === "OPTIONS" && !express) || (path === "/api/ucp/mcp" && ["GET", "HEAD"].includes(req.method))
     || ((path.startsWith("/cart/") || path.startsWith("/buy/") || path === "/checkout") && !["GET", "HEAD"].includes(req.method))
@@ -427,6 +427,23 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     const name = path.split("/")[3];
     orgId = await resolveStripeWebhookShop(db, name);
     answer = { via: "stripeWebhook", name };
+  } else if (req.method === "POST" && /^\/(?:checkout|checkouts\/cn)\/[^/]+\/complete$/.test(path)) {
+    used("capability");
+    checkoutPage = true;
+    const segments = path.split("/");
+    const rawToken = path.startsWith("/checkouts/cn/") ? segments[3] : segments[2];
+    let key = q.get("key");
+    if (key === null && (req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() === "application/x-www-form-urlencoded") {
+      const raw = await routingBody(req, PAGE_PROOF_BYTES);
+      if (raw === null) return refused(413);
+      key = new URLSearchParams(raw).get("key");
+    }
+    if (key && rawToken) {
+      let token: string;
+      try { token = decodeURIComponent(rawToken); } catch { return refused(404); }
+      const candidates = await cartOrgs(db, token, sha256(key), domain?.orgId);
+      orgId = candidates.length === 1 ? candidates[0] : undefined;
+    }
   } else if (req.method === "POST" && /^\/checkouts\/cn\/[^/]+\/confirm$/.test(path)) {
     used("capability");
     const encoded = await routingBody(req, PAGE_PROOF_BYTES);

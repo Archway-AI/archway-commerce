@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@archwayai/ui/ui";
+import { Button } from "@archwayai/ui/ui";
+import { ConfirmDialog } from "./ui/dialog.tsx";
 import { TitleSlot } from "./frame-page.tsx";
 
 const leaveEvent = "commerce:leave";
@@ -16,6 +17,7 @@ export function SaveBar({
   guard = false,
   saving = false,
   disabled = false,
+  saveDisabled = false,
   saveLabel = "Save",
   alwaysVisible = false,
   hideDiscard = false,
@@ -35,6 +37,7 @@ export function SaveBar({
   secondary?: React.ReactNode;
   afterSave?: React.ReactNode;
   saving?: boolean | undefined;
+  saveDisabled?: boolean | undefined;
   onSave: () => void;
   onDiscard?: (() => void) | undefined;
   action: string;
@@ -49,7 +52,7 @@ export function SaveBar({
         <div role="region" aria-label={dirty ? "Unsaved changes" : alwaysVisible ? "Page actions" : "Product actions"} data-testid="save-bar" className="flex flex-wrap items-center gap-2">
           {secondary}
           {dirty && onDiscard && !hideDiscard && <Button size="sm" variant="secondary" disabled={saving} onClick={onDiscard}>Discard</Button>}
-          <Button size="sm" variant="primary" className={alwaysVisible && !saving ? "disabled:opacity-100" : undefined} disabled={!dirty || saving || disabled} onClick={onSave} data-archway-action={action}>
+          <Button size="sm" variant="primary" className={alwaysVisible && !saving ? "disabled:opacity-100" : undefined} disabled={!dirty || saving || disabled || saveDisabled} onClick={onSave} data-archway-action={action}>
             {saving ? "Saving…" : saveLabel}
           </Button>
           {afterSave}
@@ -60,19 +63,20 @@ export function SaveBar({
   );
 }
 
-export function LeaveGuard({ dirty, description = "Your changes on this page are not saved." }: { dirty: boolean; description?: string }) {
+export function LeaveGuard({ dirty, description = "Changes you made are not saved." }: { dirty: boolean; description?: string }) {
   const [pending, setPending] = useState<{ navigate: () => void } | null>(null);
-  const opener = useRef<Element | null>(null);
   const leaving = useRef(false);
+  const clearTimer = useRef<number | null>(null);
 
   useEffect(() => {
     if (!dirty) return;
     leaving.current = false;
     const ask = (event: Event, navigate: () => void) => {
-      if (leaving.current || event.defaultPrevented || !event.cancelable) return;
+      if (leaving.current || event.defaultPrevented || event.cancelable === false) return;
       event.preventDefault();
-      event.stopImmediatePropagation();
-      opener.current = document.activeElement;
+      event.stopPropagation();
+      // Other guards on the same target, such as the menu editor's Back prompt, must not ask a second time.
+      event.stopImmediatePropagation?.();
       setPending({ navigate });
     };
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -82,14 +86,27 @@ export function LeaveGuard({ dirty, description = "Your changes on this page are
     };
     const onClick = (event: MouseEvent) => {
       if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      const link = (event.target as Element | null)?.closest?.("a[href]");
-      if (!(link instanceof HTMLAnchorElement) || link.target === "_blank" || link.hasAttribute("download")) return;
+      const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+      // An SVG link has no click() to replay, so it is left to the browser.
+      if (!link || typeof link.click !== "function" || link.target === "_blank" || link.hasAttribute("download")) return;
       if (link.getAttribute("href")?.startsWith("#")) return;
       const href = link.href;
       ask(event, () => {
         // Give the original link its normal client-side navigation after confirmation.
-        if (link.isConnected && link.href === href) link.click();
-        else window.location.assign(href);
+        if (link.isConnected === false || link.href !== href) {
+          window.location.assign(href);
+          return;
+        }
+        try {
+          link.click();
+        } finally {
+          // A full-page load runs beforeunload as click() returns. Guard again only after this turn.
+          if (clearTimer.current !== null) window.clearTimeout(clearTimer.current);
+          clearTimer.current = window.setTimeout(() => {
+            clearTimer.current = null;
+            leaving.current = false;
+          }, 0);
+        }
       });
     };
     const onLeave = (event: Event) => ask(event, (event as CustomEvent<() => void>).detail);
@@ -112,33 +129,23 @@ export function LeaveGuard({ dirty, description = "Your changes on this page are
       window.removeEventListener("beforeunload", onUnload);
       window.removeEventListener(leaveEvent, onLeave);
       document.removeEventListener("click", onClick, true);
+      if (clearTimer.current !== null) window.clearTimeout(clearTimer.current);
     };
   }, [dirty]);
 
-  const stay = () => {
-    setPending(null);
-  };
   return (
-    <>
-      <Dialog open={dirty && Boolean(pending)} onOpenChange={open => { if (!open) stay(); }}>
-        <DialogContent onCloseAutoFocus={event => {
-          if (!leaving.current && opener.current instanceof HTMLElement && opener.current.isConnected) {
-            event.preventDefault();
-            opener.current.focus();
-          }
-        }}>
-          <DialogTitle>Leave without saving?</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-          <DialogFooter>
-            <Button variant="secondary" onClick={stay}>Stay</Button>
-            <Button variant="primary" onClick={() => {
-              leaving.current = true;
-              setPending(null);
-              pending?.navigate();
-            }}>Leave</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+    <ConfirmDialog
+      open={dirty && pending !== null}
+      onOpenChange={() => setPending(null)}
+      title="Leave this page?"
+      description={description}
+      confirmLabel="Leave page"
+      danger
+      onConfirm={() => {
+        leaving.current = true;
+        setPending(null);
+        pending?.navigate();
+      }}
+    />
   );
 }

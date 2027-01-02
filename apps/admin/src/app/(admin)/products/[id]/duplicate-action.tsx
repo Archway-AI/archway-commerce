@@ -9,7 +9,7 @@ import { NoticeBanner } from "../../../../components/inv-ui/notices.tsx";
 import { btn, input, label } from "../../../../components/inv-ui/styles.ts";
 import { useInvWrite } from "../../../../components/inv-ui/use-invwrite.ts";
 
-type Duplicated = { newProduct: { id: string; title: string; handle: string; status: string; version: number } };
+type Duplicated = { newProduct: { id: string } };
 
 /** Collect a title, status and selective copy options for productDuplicate, then open the copy in the editor. */
 export function DuplicateAction({ productId, title }: { productId: string; title: string }) {
@@ -38,7 +38,7 @@ export function DuplicateAction({ productId, title }: { productId: string; title
     if (res.kind !== "ok") return;
     const p = res.data.newProduct;
     setOpen(false);
-    router.push(`/products/${p.id}?title=${encodeURIComponent(p.title)}&handle=${encodeURIComponent(p.handle)}&status=${encodeURIComponent(p.status)}&version=${p.version}`);
+    router.push(`/products/${encodeURIComponent(p.id)}`);
   }
 
   return (

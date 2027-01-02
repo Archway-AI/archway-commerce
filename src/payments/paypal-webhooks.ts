@@ -5,9 +5,12 @@ import type { Result } from "./port.ts";
 const events = {
   "CHECKOUT.ORDER.APPROVED": ["order", "approved"],
   "PAYMENT.CAPTURE.COMPLETED": ["capture", "paid"],
+  "PAYMENT.CAPTURE.PENDING": ["capture", "processing"],
   "PAYMENT.CAPTURE.DENIED": ["capture", "declined"],
   "PAYMENT.CAPTURE.REFUNDED": ["refund", "refunded"],
   "PAYMENT.CAPTURE.REVERSED": ["capture", "reversed"],
+  "PAYMENT.REFUND.PENDING": ["refund", "pending"],
+  "PAYMENT.REFUND.FAILED": ["refund", "failed"],
   "PAYMENT.AUTHORIZATION.CREATED": ["authorization", "authorized"],
   "PAYMENT.AUTHORIZATION.EXPIRED": ["authorization", "expired"],
   "PAYMENT.AUTHORIZATION.VOIDED": ["authorization", "voided"],
@@ -32,6 +35,53 @@ export type PayPalEvent = {
   };
 };
 
+export type PayPalParentCaptureResource = {
+  supplementary_data?: { related_ids?: { capture_id?: string } };
+  links?: { rel: string; href: string }[];
+};
+
+export type PayPalParentCaptureEvidence =
+  | { kind: "resolved"; captureId: string }
+  | { kind: "missing" }
+  | { kind: "conflict"; captureIds: string[] };
+
+export function extractPayPalParentCaptureId(resource: PayPalParentCaptureResource): PayPalParentCaptureEvidence {
+  const refs = new Set<string>();
+  const related = resource.supplementary_data?.related_ids?.capture_id;
+  if (typeof related === "string" && related.trim()) {
+    refs.add(related.trim());
+  }
+  for (const link of resource.links ?? []) {
+    if (link.rel !== "up" || typeof link.href !== "string") continue;
+    const path = link.href.split(/[?#]/, 1)[0];
+    const match = path.match(/(?:^|\/)captures\/([^/]+)\/?$/);
+    if (!match) continue;
+    try {
+      const decoded = decodeURIComponent(match[1]).trim();
+      if (!decoded || decoded.includes("/")) return { kind: "conflict", captureIds: [...refs] };
+      refs.add(decoded);
+    } catch {
+      return { kind: "conflict", captureIds: [...refs] };
+    }
+  }
+  if (refs.size === 0) return { kind: "missing" };
+  if (refs.size === 1) return { kind: "resolved", captureId: [...refs][0] };
+  return { kind: "conflict", captureIds: [...refs] };
+}
+
+export function verifyPayPalRefundParentCapture(
+  resource: PayPalParentCaptureResource,
+  expectedCaptureId: string,
+): { ok: true; captureId: string } | { ok: false; reason: "missing" | "mismatch" | "conflict" } {
+  const expected = expectedCaptureId.trim();
+  if (!expected) return { ok: false, reason: "mismatch" };
+  const evidence = extractPayPalParentCaptureId(resource);
+  if (evidence.kind === "missing") return { ok: false, reason: "missing" };
+  if (evidence.kind === "conflict") return { ok: false, reason: "conflict" };
+  if (evidence.captureId !== expected) return { ok: false, reason: "mismatch" };
+  return { ok: true, captureId: evidence.captureId };
+}
+
 export function normalizePayPalEvent(event: PayPalEvent) {
   if (!Object.hasOwn(events, event.event_type)) return null;
   const [kind, state] = events[event.event_type as keyof typeof events];
@@ -41,13 +91,19 @@ export function normalizePayPalEvent(event: PayPalEvent) {
     kind === "dispute" ? r.dispute_id ?? r.id : r.id;
   if (!event.id || !id) throw new TypeError("Missing PayPal reference");
   const amount = r.amount ?? r.dispute_amount;
+  const parentCapture = extractPayPalParentCaptureId(r);
+  if (parentCapture.kind === "conflict") throw new TypeError("Conflicting PayPal parent capture reference");
+  const parentCaptureId = parentCapture.kind === "resolved" ? parentCapture.captureId : null;
   return {
     eventId: event.id, occurredAt: event.create_time ?? null, kind, state, id,
     checkoutId: r.custom_id ?? null, amount: amount ? fromMoney(amount) : null,
     orderId: kind === "order" ? id : related?.order_id ?? null,
     authorizationId: kind === "authorization" ? id : related?.authorization_id ?? null,
-    captureId: kind === "capture" ? id : related?.capture_id ?? r.disputed_transactions?.[0]?.seller_transaction_id ??
-      r.links?.find(link => link.rel === "up")?.href.match(/\/payments\/captures\/([\w-]+)$/)?.[1] ?? null,
+    captureId: state === "reversed"
+      ? parentCaptureId ?? id
+      : kind === "capture"
+        ? id
+        : parentCaptureId ?? r.disputed_transactions?.[0]?.seller_transaction_id ?? null,
   };
 }
 

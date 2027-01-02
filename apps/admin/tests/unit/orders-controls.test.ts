@@ -65,11 +65,14 @@ import { engineOrgFetch } from "../../src/lib/engine.ts";
 import OrdersPage from "../../src/app/(admin)/orders/page.tsx";
 
 describe("Orders page controls and default columns", () => {
-  it("shows Fulfill by and Delivery status columns by default without hiding them", async () => {
+  it("shows supported fulfillment and delivery fields without placeholder columns or metrics", async () => {
     const element = await OrdersPage({ searchParams: Promise.resolve({}) });
     const html = renderToStaticMarkup(createElement(TooltipProvider, null, element));
-    expect(html).toContain(">Fulfill by<");
-    expect(html).toContain(">Delivery status<");
+    expect(html).toContain(">Fulfillment status<");
+    expect(html).toContain(">Delivery method<");
+    expect(html).not.toContain(">Fulfill by<");
+    expect(html).not.toContain(">Delivery status<");
+    expect(html).not.toContain("No data");
     expect(html).not.toContain("<select");
   });
 

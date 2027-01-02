@@ -1,5 +1,5 @@
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import HomePage from "../../src/app/(admin)/page.tsx";
 import { FrameSlotsProvider } from "../../src/components/frame-page.tsx";
@@ -104,6 +104,8 @@ describe("buildSetupGuide — step states", () => {
       "/discounts/new",
       "/content/pages",
       "/users",
+      "/settings/archway/api-access",
+      "/keys",
     ]);
   });
 });
@@ -238,6 +240,8 @@ describe("buildSetupGuide — roles and scopes", () => {
       "/discounts/new",
       "/content/pages",
       "/users",
+      "/settings/archway/api-access",
+      "/keys",
     ]);
     expect(guide.optional.some((o) => o.href === "/settings")).toBe(false);
   });
@@ -398,6 +402,12 @@ describe("resolveSetupGuideMode — Day-0 vs Active/Shadow auto-collapse", () =>
 });
 
 describe("HomePage setup guide reads", () => {
+  async function renderHome(query: { setup?: string; range?: string } = {}) {
+    const stream = await renderToReadableStream(await HomePage({ searchParams: Promise.resolve(query) }));
+    await stream.allReady;
+    return (await new Response(stream).text()).replaceAll("<!-- -->", "");
+  }
+
   const sampleOrder = (number: number, totalMinor = "1000") => ({
     id: `o-${number}`,
     number,
@@ -479,7 +489,7 @@ describe("HomePage setup guide reads", () => {
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const html = await renderHome();
     expect(html).not.toContain('data-testid="setup-guide"');
     expect(html).not.toContain('data-testid="setup-guide-collapsed"');
     expect(html).not.toContain("Store active");
@@ -509,7 +519,7 @@ describe("HomePage setup guide reads", () => {
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
-    const collapsedHtml = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const collapsedHtml = await renderHome();
     expect(collapsedHtml).not.toContain('data-testid="setup-guide"');
     expect(collapsedHtml).not.toContain('data-testid="setup-guide-collapsed"');
     expect(collapsedHtml).not.toContain("Take payments");
@@ -520,7 +530,7 @@ describe("HomePage setup guide reads", () => {
     expect(paths.some((p) => p.includes("/payments"))).toBe(false);
 
     // Explicitly inspecting setup via ?setup=1 loads the guide with a quiet Hide link.
-    const inspectHtml = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ setup: "1", range: "30d" }) }));
+    const inspectHtml = await renderHome({ setup: "1", range: "30d" });
     expect(inspectHtml).toContain('data-testid="setup-guide"');
     expect(inspectHtml).toContain('data-testid="setup-guide-dismiss"');
     expect(inspectHtml).toContain('href="/?range=30d"');
@@ -541,7 +551,7 @@ describe("HomePage setup guide reads", () => {
       if (u.pathname.endsWith("/shop")) return Response.json({ timezone: "UTC" });
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const html = await renderHome();
     expect(html).not.toContain('data-testid="setup-guide"');
     expect(html).not.toContain('data-testid="setup-guide-collapsed"');
   });
@@ -572,7 +582,7 @@ describe("HomePage setup guide reads", () => {
       if (resource === path) return Response.json(status === 200 ? {} : { error: "private detail" }, { status });
       return Response.json(responses[resource]);
     });
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ range: "30d" }) }));
+    const html = await renderHome({ range: "30d" });
     expect(html).toContain('data-testid="setup-guide"');
     expect(html).not.toContain("Needs you");
     expect(html).not.toContain("private detail");
@@ -599,7 +609,7 @@ describe("HomePage setup guide reads", () => {
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const html = await renderHome();
     expect(paths.some((p) => p.endsWith("/products?first=1&status=active"))).toBe(true);
     expect(paths.some((p) => p.endsWith("/payments"))).toBe(true);
     expect(html).toContain('data-testid="setup-guide"');
@@ -624,7 +634,7 @@ describe("HomePage setup guide reads", () => {
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const html = await renderHome();
     expect(paths.some((p) => p.endsWith("/products?first=1&status=active"))).toBe(true);
     expect(paths.some((p) => p.includes("/payments"))).toBe(false);
     expect(html).toContain('data-testid="setup-guide"');
@@ -632,6 +642,22 @@ describe("HomePage setup guide reads", () => {
     expect(html).not.toContain('href="/settings/shipping"');
     expect(html).not.toContain('href="/settings/taxes"');
     expect(html).not.toContain('href="/users"');
+  });
+
+  it("reports a failed metrics read even when the overview is available", async () => {
+    vi.stubGlobal("fetch", async (url: URL | string) => {
+      const { pathname } = new URL(String(url));
+      if (pathname.endsWith("/orders")) return Response.json({ orders: [sampleOrder(1001)] });
+      if (pathname.endsWith("/approvals")) return Response.json({ approvals: [] });
+      if (pathname.endsWith("/metrics")) return Response.json({ error: "down" }, { status: 503 });
+      if (pathname.endsWith("/reports/overview")) return Response.json({ currency: "USD", metrics: { total_sales: 1000, orders: 1 } });
+      if (pathname.endsWith("/shop")) return Response.json({ timezone: "UTC" });
+      throw new Error(`unexpected fetch: ${pathname}`);
+    });
+
+    const html = await renderHome();
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("#1001");
   });
 
   it("does not show the setup guide or make extra reads when recent orders fail to load", async () => {
@@ -648,7 +674,9 @@ describe("HomePage setup guide reads", () => {
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
-    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const html = await renderHome();
+    expect(html).toContain('role="alert"');
+    expect(html).not.toContain("No orders yet");
     expect(html).not.toContain('data-testid="setup-guide"');
     expect(paths.some((p) => p.includes("/products"))).toBe(false);
     expect(paths.some((p) => p.includes("/payments"))).toBe(false);

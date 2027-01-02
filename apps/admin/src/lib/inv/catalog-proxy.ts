@@ -1,3 +1,4 @@
+import { privateRoute } from "../private-route.ts";
 // The browser's way to the engine for the catalog parts of the INV screens (a collection's rules, membership and order; a product's duplicate, variants
 // and metafields). It has the same rules as the proxy in app/api/inv/[...path]: the session cookie holds the staff key, a write must be same-origin, and
 // the engine's body goes through untouched so `userErrors` and a 202 approval body reach the screen. Each route file under app/api/inv/<area>/ passes
@@ -12,7 +13,7 @@ import { invFetch } from "./engine.ts";
 type Context = { params?: Promise<{ path?: string[] }> };
 
 export function catalogProxy(area: string) {
-  async function handle(request: Request, context: Context) {
+  async function proxy(request: Request, context: Context) {
     const session = await routeSession();
     if (session instanceof Response) return session;
     if (request.method !== "GET" && request.method !== "HEAD" && !isSameOriginRequest(request)) {
@@ -35,5 +36,6 @@ export function catalogProxy(area: string) {
     if (!result.ok) return NextResponse.json(result.body ?? { error: `Request failed (${result.status})` }, { status: result.status });
     return NextResponse.json(result.data, { status: result.status });
   }
+  const handle = privateRoute(proxy);
   return { GET: handle, POST: handle, PATCH: handle, PUT: handle, DELETE: handle };
 }

@@ -6,7 +6,7 @@ import { world, type World } from "../bundles/test-support.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
-import { customers, govKeys, orderEdits, orders, refunds, shops } from "../db/schema.ts";
+import { customers, govKeys, orderEdits, orderLines, orders, refunds, shops } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { parseCsvRecords } from "../importer/csv.ts";
 import { mailingAddress } from "../orders/address.ts";
@@ -80,6 +80,18 @@ describe("customer cohorts and tax liability", () => {
       order(14, "other", "2026-01-08T12:00Z", { orgId: other.orgId }),
       order(15, "b", "2027-02-01T12:00Z"),
     ]);
+    await db.insert(orderLines).values({
+      orgId,
+      id: randomUUID(),
+      orderId: sale.id,
+      productTitle: "Taxed Jacket",
+      variantTitle: "Default",
+      quantity: 1,
+      unitPriceMinor: 1000n,
+      discountMinor: 100n,
+      taxMinor: 90n,
+      taxRecoveryState: "known",
+    });
     const event = { orgId, orderId: sale.id, createdAt: new Date("2026-02-02T12:00Z") };
     await db.insert(refunds).values([
       { ...event, id: randomUUID(), amountMinor: 440n, taxMinor: 40n, status: "succeeded" },
@@ -129,21 +141,25 @@ describe("customer cohorts and tax liability", () => {
     const ontario = report.rows.find((r: { provinceCode: string }) => r.provinceCode === "ON");
     assert.equal(ontario.countryCode, "CA");
     assert.equal(ontario.orderCount, 1);
-    assert.equal(ontario.taxableSalesMinor, 1400);
+    assert.equal(ontario.grossSalesMinor, 1400);
+    assert.equal(ontario.taxableSalesMinor, 950);
     assert.equal(ontario.shippingTaxMinor, 50);
     assert.equal(ontario.grossTaxMinor, 140);
     assert.equal(ontario.refundedTaxMinor, 45);
     assert.equal(ontario.netTaxLiabilityMinor, 95);
-    assert.equal(ontario.effectiveRateBps, 678);
+    assert.equal(ontario.effectiveRateBps, 1000);
     assert.ok(report.rows.some((r: Record<string, unknown>) => r.countryCode === "US" && r.provinceCode === "CA" && r.taxesIncluded));
     assert.ok(report.rows.some((r: Record<string, unknown>) => r.countryCode === "UNSPECIFIED" && r.provinceCode === "UNSPECIFIED" && r.orderCount === 5));
     assert.equal(report.totals.length, 2);
     const cad = report.totals.find((r: { currency: string }) => r.currency === "CAD");
     assert.equal(cad.orderCount, 7);
-    assert.equal(cad.taxableSalesMinor, 10400);
+    assert.equal(cad.grossSalesMinor, 10400);
+    assert.equal(cad.taxableSalesMinor, 950);
     assert.equal(cad.netTaxLiabilityMinor, 95);
-    assert.equal(cad.effectiveRateBps, 91);
-    assert.equal(report.totals.find((r: { currency: string }) => r.currency === "USD").taxableSalesMinor, 1500);
+    assert.equal(cad.effectiveRateBps, 1000);
+    const usd = report.totals.find((r: { currency: string }) => r.currency === "USD");
+    assert.equal(usd.grossSalesMinor, 1500);
+    assert.equal(usd.taxableSalesMinor, 0);
   });
 
   test("refunds and signed edits affect only their own period, even without a sale", async () => {
@@ -151,11 +167,14 @@ describe("customer cohorts and tax liability", () => {
     assert.equal(feb.rows.length, 1);
     const [row] = feb.rows;
     assert.equal(row.orderCount, 0);
-    assert.equal(row.taxableSalesMinor, 0);
+    assert.equal(row.grossSalesMinor, 0);
+    assert.equal(row.taxableSalesMinor, -450);
     assert.equal(row.netTaxLiabilityMinor, -45);
     assert.equal(row.effectiveRateBps, 0);
     const jan = await get("tax-liability?from=2026-01-01&to=2026-01-31");
+    assert.equal(jan.totals[0].taxableSalesMinor, 1400);
     assert.equal(jan.totals[0].netTaxLiabilityMinor, 140);
+    assert.equal(jan.totals[0].effectiveRateBps, 1000);
   });
 
   for (const slug of ["customer-cohorts", "tax-liability"]) {

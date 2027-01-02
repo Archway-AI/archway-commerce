@@ -213,15 +213,25 @@ export async function setProductMedia(tx: Tx, orgId: string, productId: string, 
       removed = goneIds.length;
     }
   }
+  let nextPosition = 0;
+  if (!input.replace) {
+    const [last] = await tx.select({ next: sql<number>`coalesce(max(${media.position}), -1) + 1` })
+      .from(media)
+      .where(and(eq(media.orgId, orgId), eq(media.productId, productId)));
+    nextPosition = Number(last?.next ?? 0);
+  }
   for (const [index, m] of input.media.entries()) {
     let row = byUrl.get(m.originalSource);
     if (!row) {
+      const position = input.replace ? index : nextPosition++;
       const [legacyId] = await allocateLegacyIds(tx, orgId);
-      [row] = await tx.insert(media).values({ orgId, id: randomUUIDv7(), legacyId, productId, position: index, kind: m.kind ?? "image", url: m.originalSource, alt: blank(m.alt),
+      [row] = await tx.insert(media).values({ orgId, id: randomUUIDv7(), legacyId, productId, position, kind: m.kind ?? "image", url: m.originalSource, alt: blank(m.alt),
         mimeType: m.mimeType, previewUrl: m.previewUrl, previewWidth: m.previewWidth, previewHeight: m.previewHeight, sources: storedSources(m.sources) }).returning();
+      byUrl.set(m.originalSource, row);
       added++;
     } else {
-      const set = mediaChanges(row, m, index);
+      const position = input.replace ? index : row.position;
+      const set = mediaChanges(row, m, position);
       if (Object.keys(set).length) {
         await tx.update(media).set(set).where(and(eq(media.orgId, orgId), eq(media.id, row.id)));
         updated++;

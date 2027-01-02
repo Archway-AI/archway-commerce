@@ -6,11 +6,15 @@ import { withOrg } from "../db/org-scope.ts";
 import { checkouts, paymentAttempts, paymentRoutingFallbacks, paymentRoutingRules, shops } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { drainProviderEvents } from "../ops/provider-replay-worker.ts";
+import { withExperimentalEnv } from "../payments/experimental.ts";
 import { registerMerchantAccount, registerPaymentAccount, retirePaymentAccount } from "../payments/accounts.ts";
 import { adyenGateway } from "../payments/adyen-adapter.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
 import { FakeAdyen } from "../payments/fake-adyen.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
+import { FakePayPal } from "../payments/fake-paypal.ts";
+import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
 import { paymentGatewayRegistry } from "../shop/payments.ts";
 import { confirmBraintree } from "./braintree.ts";
 import { createSession } from "./core.ts";
@@ -73,7 +77,7 @@ test("non-Stripe primaries refuse an earlier paid Stripe session even in the com
   const reopen = (overrides: Partial<typeof deps>) => withOrg(shop.orgId, () => createSession(db, { ...deps, ...overrides }, input));
   const refusal = { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE };
   assert.deepEqual(await reopen({}), { kind: "paid", sessionId: started.sessionId });
-  assert.deepEqual(await reopen({ braintreePrimary: true, braintreeLive: false }), refusal);
+  assert.deepEqual(await reopen({ braintreePrimary: true, braintreeLive: false }), { ...refusal, orgId: shop.orgId });
   assert.deepEqual(await reopen({
     adyenPrimary: true, adyen: () => ({ merchantAccount: "test", clientKey: "test_client", apiKey: "test", hmacKey: "test", live: false }),
   }), { ...refusal, orgId: shop.orgId });
@@ -98,12 +102,13 @@ test("an open Braintree circuit binds Adyen before the first call and signed ref
   const item = w.adyen.notification({ eventCode: "AUTHORISATION", success: false, pspReference: "P123456789",
     merchantReference: session.reference, amount: session.amount, additionalData: { checkoutSessionId: session.id, refusalReasonCode: "12" } });
   const app = testApp(w.db, w.deps);
+  const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
   for (let i = 0; i < 2; i++) {
-    const response = await app.request(`/webhooks/payments/adyen/${w.orgId}`, {
+    const response = await withExperimentalEnv(expEnv, () => app.request(`/webhooks/payments/adyen/${w.orgId}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: w.adyen.batch([item]),
-    });
+    }));
     assert.equal(response.status, 200);
-    await drainProviderEvents(w.db, w.deps, w.orgId);
+    await drainProviderEvents(w.db, w.deps, w.orgId, undefined, undefined, undefined, expEnv);
   }
   const attempts = await w.db.select().from(paymentAttempts);
   assert.equal(attempts.length, 1);
@@ -171,3 +176,60 @@ test("a method-specific rule cannot match before the shopper chooses a method", 
   assert.equal((await w.saved()).merchantAccountId, w.fallback.merchantAccountId);
   assert.equal(w.adyen.requests.length, 0);
 });
+
+for (const primary of ["braintree", "paypal"] as const) {
+  test(`wallet_return dispatches by checkout paymentProvider when Smart Routing chooses the non-primary wallet (${primary} primary)`, async t => {
+    const { db, drop } = await testDatabase("routingwallet");
+    t.after(drop);
+    const shop = await seedShop(db);
+    const { orgId } = shop;
+    const bt = new FakeBraintree("bt_cad", "CAD");
+    const pp = new FakePayPal();
+    const btAccount = await registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: "bt_m", live: false, accepting: true });
+    const btChild = await registerMerchantAccount(db, orgId, { providerAccountId: btAccount.id, externalRef: bt.merchantAccountId, currency: "CAD" });
+    const ppAccount = await registerPaymentAccount(db, orgId, { paymentProvider: "paypal", merchantRef: "PP_MERCHANT", live: false, accepting: true });
+    const ppChild = await registerMerchantAccount(db, orgId, { providerAccountId: ppAccount.id, externalRef: "PP_MERCHANT", currency: "CAD" });
+    const btRoute = { orgId, paymentProvider: "braintree" as const, accountId: btAccount.id, merchantAccountId: btChild.id, live: false };
+    const ppRoute = { orgId, paymentProvider: "paypal" as const, accountId: ppAccount.id, merchantAccountId: ppChild.id, live: false };
+    const bg = braintreeGateway(db, btRoute, {
+      merchantId: "bt_m", merchantAccountId: bt.merchantAccountId, environment: "sandbox", publicKey: "fake_pub", privateKey: "fake_priv",
+    }, { gateway: bt });
+    const pg = createPayPalGateway(ppRoute, new PayPalClient({
+      clientId: "platform", merchantId: "PP_MERCHANT", bnCode: "BN", clientSecret: "test-only", fetch: pp.fetch,
+    }));
+    const routed = primary === "braintree" ? ppRoute : btRoute;
+    const defaultAccountId = primary === "braintree" ? btAccount.id : ppAccount.id;
+    await db.update(shops).set({ defaultPaymentProvider: primary, defaultPaymentAccountId: defaultAccountId }).where(eq(shops.orgId, orgId));
+    await db.insert(paymentRoutingRules).values({
+      id: randomUUID(), orgId, paymentProvider: routed.paymentProvider, providerAccountId: routed.accountId, merchantAccountId: routed.merchantAccountId,
+      priority: 1, currency: "CAD", channel: "checkout", shippingCountry: "CA", minTotalMinor: 1n, name: "Route wallet", createdBy: "test", onInactiveTarget: "refuse",
+    });
+    const deps = fakeDeps(new FakeStripe(), {
+      paymentsShop: orgId,
+      ...(primary === "braintree" ? { braintreePrimary: true, braintreeLive: false } : { paypalPrimary: true }),
+      braintreeLive: false,
+      paypal: { accountId: ppAccount.id, clientId: "platform", merchantId: "PP_MERCHANT", live: false },
+      registry: id => paymentGatewayRegistry(id, [bg, pg]),
+    });
+    const delivery = { address1: "1 Main St", city: "Toronto", province: "ON", country: "CA", zip: "M5V 1A1" };
+    const cart = await newCart(shop, [{ variant: shop.B, quantity: 2 }], [], "buyer@example.com", delivery);
+    const started = await withOrg(orgId, () => createSession(db, deps, cart));
+    assert.equal(started.kind, "payment");
+    assert.equal(started.client?.provider, routed.paymentProvider);
+    const handle = started.client?.handle;
+    assert.ok(handle);
+    const ppOrdersBefore = pp.orders.size;
+    const btTokensBefore = bt.clientTokenRequests.length;
+
+    const resumed = await withOrg(orgId, () => createSession(db, deps, { ...cart, walletReturn: handle }));
+    assert.equal(resumed.kind, "payment");
+    assert.equal(resumed.client?.provider, routed.paymentProvider);
+    assert.equal(resumed.sessionId, started.sessionId);
+    assert.equal(pp.orders.size, ppOrdersBefore, "resume must reuse the existing PayPal session");
+    assert.equal(bt.clientTokenRequests.length, btTokensBefore, "resume must not create a new Braintree session");
+
+    const invalid = await withOrg(orgId, () => createSession(db, deps, { ...cart, walletReturn: "nonexistent-handle" }));
+    assert.equal(invalid.kind, "refused");
+    assert.equal(invalid.reason, "payments_unavailable");
+  });
+}

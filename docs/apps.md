@@ -44,11 +44,11 @@ Governed actions an app triggers record the app installation as the actor and, f
 
 ## Supported scopes
 
-The registry lists 184 handles from the access scope index and the [2026-10 purchase order reference](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/inventoryPurchaseOrders). Each has one of three support levels.
+The registry (`src/apps/scopes.ts`) lists 184 handles from the Shopify access scope index and the [2026-10 purchase order reference](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/inventoryPurchaseOrders). Each handle has one of three support levels.
 
-- **api** covers 62 handles. These include the read and write pairs for `products`, `orders`, `order_edits`, `returns`, `customers`, `inventory`, `inventory_transfers`, `inventory_shipments`, `inventory_shipments_received_items`, `markets`, `publications`, `channels` (publication aliases), `locations`, `discounts`, `fulfillments`, `content`, `draft_orders`, `gift_cards`, `legal_policies`, `online_store_navigation`, `online_store_pages`, the three `*_fulfillment_orders` families, `locales`, `metaobject_definitions`, `metaobjects`, `translations`, `own_subscription_contracts` and `purchase_options`, plus `read_all_orders` and `read_inventory_purchase_orders`. A write grant includes read access. The available mutations still depend on the [Admin subset](admin-graphql.md).
-- **webhooks** covers 2 handles for `shipping`. They open the webhook topics of the resource. No GraphQL field checks them yet.
-- **recorded** covers 120 handles, including two retired `price_rules` scopes that new requests cannot use. Developers can declare the remaining handles and merchants can grant them. They appear in `accessScopes` and grant no Admin GraphQL access. Storefront (`unauthenticated_*`) and Customer Account (`customer_*`) scopes belong to this group. Those APIs use their own credentials.
+- **api** covers 81 handles. These include the read and write pairs for `assigned_fulfillment_orders`, `merchant_managed_fulfillment_orders`, `third_party_fulfillment_orders`, `cart_transforms`, `content`, `customers`, `delivery_customizations`, `discounts`, `draft_orders`, `files`, `fulfillments`, `gift_cards`, `inventory`, `inventory_shipments`, `inventory_shipments_received_items`, `inventory_transfers`, `legal_policies`, `locales`, `locations`, `markets`, `metaobject_definitions`, `metaobjects`, `online_store_navigation`, `order_edits`, `orders`, `own_subscription_contracts`, `payment_customizations`, `payment_terms`, `pixels`, `products`, `publications`, `returns`, `shipping`, `translations`, `validations`, and `purchase_options`, plus `read_all_orders`, `read_market_metafields`, `read_customer_payment_methods`, `read_inventory_purchase_orders`, `read_online_store_pages`, `write_online_store_pages`, `read_customer_events`, `read_channels`, and `write_channels`. A write grant includes read access. Available mutations depend on the [Admin subset](admin-graphql.md).
+- **webhooks** covers 0 handles (`read_shipping` and `write_shipping` are now enforced at the `api` level as well).
+- **recorded** covers 103 handles: 74 Admin handles (including 2 retired `price_rules` scopes that new requests cannot use), 13 Storefront (`unauthenticated_*`) handles, and 16 Customer Account (`customer_*`) handles. Developers can declare non-retired handles and merchants can grant them so they appear in `accessScopes`, but they grant zero Admin GraphQL access. Storefront and Customer Account APIs use their own credentials.
 
 `GET /admin/v1/orgs/:orgId/scopes` lists every handle with its support. The admin shows the same list.
 
@@ -151,12 +151,23 @@ Under `extends.commerce`, an app can bundle:
 
 - **`oauth`**: `appUrl`, `redirectUrls`, `complianceUrls`, and Shopify-compatible `scopes`.
 - **`webhooks`**: `{ topic, path }` subscriptions registered for the app.
-- **`functions`**: WASI preview1 Wasm modules across the 4 manifest-supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`. Admin GraphQL and standalone deployment (`POST /admin/v1/orgs/:orgId/functions` with `appId`) support all 8 targets in `src/functions/targets.ts`, adding `cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`.
+- **`functions`**: WASI preview1 Wasm modules across all 8 target IDs in `src/functions/targets.ts` (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, `purchase.delivery-customization.run`, `cart.payment-methods.transform.run`, and `purchase.payment-customization.run`, where the two `purchase.*` entries are legacy aliases), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`. The 4 app-bound targets (`cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`) start disabled until registered.
 - **`checkoutBlocks`**: checkout UI block manifests registered for the shop.
 - **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`. See [docs/custom-pixels.md](custom-pixels.md) for the checkout sandbox contract and storefront pre-checkout bridge.
 - **`metafields`**: metafield definitions (`ownerType`, `key`, `type`, `name`, `storefrontAccess`).
 
 Cross-estate manifests can also declare optional or required capabilities for `subscriptions`, `convert`, `campaigns`, `reviews`, `helpdesk`, `connections`, `attribution`, `flows`, `action-ledger`, and `agent` (MCP URL + skills).
+
+### Inspect from the command line
+
+`pnpm archway app inspect` calls `POST /apps/inspect-source` and prints the pinned commit, whether the app is installable, its outbound hosts, resources, blockers and warnings. Nothing is installed. It reads the owner key from `--token`, `ARCHWAY_OWNER_KEY`, `ARCHWAY_ADMIN_KEY`, or `ARCHWAY_ADMIN_TOKEN`. `--api-url` defaults to `ARCHWAY_API_URL` or `http://127.0.0.1:4318`, and `--org-id` defaults to `ARCHWAY_ORG_ID`, `ARCHWAY_ADMIN_TOKEN_ORG`, or the demo shop (`00000000-0000-4000-8000-000000000001`). Add `--json` for the raw plan.
+
+```sh
+ARCHWAY_OWNER_KEY=<cmk_...> pnpm archway app inspect \
+  https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function \
+  --api-url http://127.0.0.1:4318 \
+  --org-id 00000000-0000-4000-8000-000000000001
+```
 
 ### Install, upgrade, and uninstall routes
 
@@ -171,14 +182,11 @@ All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner
 
 ### Scaffold and local shadow sync
 
-Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) and the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
+Run [`@archwayai/app-cli`](https://www.npmjs.com/package/@archwayai/app-cli) directly from npm ([source](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli)) alongside the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit
-pnpm install --frozen-lockfile --ignore-scripts
-pnpm --filter @archwayai/app-cli... build
-node packages/app-cli/dist/cli.js init my-archway-app --template function
-node packages/app-cli/dist/cli.js validate ./my-archway-app
-node packages/app-cli/dist/cli.js plan ./my-archway-app
+npx @archwayai/app-cli init my-archway-app --template function
+npx @archwayai/app-cli validate ./my-archway-app
+npx @archwayai/app-cli plan ./my-archway-app
 ```
 

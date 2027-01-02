@@ -1,0 +1,4 @@
+Handle,Title,Option1 Name,Option1 Value,Variant SKU,Variant Price,Variant Taxable,Variant Inventory Qty
+rehearsal-mug,"Trail mug, enamel",Color,Pine,MUG-PINE,18.50,TRUE,14
+rehearsal-mug,,Color,Sand,MUG-SAND,19.00,TRUE,9
+rehearsal-guide,Field guide,Edition,Pocket,GUIDE-PKT,9.95,FALSE,25

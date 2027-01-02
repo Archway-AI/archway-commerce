@@ -13,7 +13,7 @@ import {
   sessionsOverTime,
   shopMeta,
 } from "./reports.ts";
-import type { Interval, Range } from "./reports.ts";
+import type { Interval, Range, ShopMeta } from "./reports.ts";
 
 export type CompareMode = "previous_period" | "previous_year" | "custom" | "none";
 
@@ -164,10 +164,10 @@ export function parseOverviewParams(
 /**
  * Analytics overview: every card shaped on Shopify's Analytics dashboard, computed from the single reports query layer.
  */
-export async function analyticsOverview(db: Db, orgId: string, params: OverviewParams) {
+export async function analyticsOverview(db: Db, orgId: string, params: OverviewParams, opts?: { meta?: ShopMeta }) {
   const { range, compare, comparisonRange, topProductsLimit, cards } = params;
   const want = (card: OverviewCard) => !cards || cards.has(card);
-  const meta = await shopMeta(db, orgId);
+  const meta = opts?.meta ?? await shopMeta(db, orgId);
 
   // Run current period cards in one wave, then comparison period in a second wave to bound peak DB pool
   // concurrency (<= 5 connections per request instead of 8-10) while skipping duplicate `querySalesBuckets`

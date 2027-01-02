@@ -43,12 +43,10 @@ async function screenshot(page: Page, name: string) {
 }
 
 async function stayOnPage(page: Page, leave: () => Promise<unknown>) {
-  const prompt = page.waitForEvent("dialog", { timeout: 10_000 }).then(async dialog => {
-    const message = dialog.message();
-    await dialog.dismiss();
-    expect(message).toMatch(/not saved/);
-  });
-  await Promise.all([prompt, leave()]);
+  await leave();
+  const prompt = page.getByRole("dialog", { name: "Leave this page?" });
+  await expect(prompt).toContainText("Changes you made are not saved.");
+  await prompt.getByRole("button", { name: "Cancel" }).click();
 }
 
 test("menu links keep their order and depth across Admin and Storefront", async ({ page }) => {
@@ -125,7 +123,12 @@ test("a stale save shows the engine conflict and keeps the local edit", async ({
   await stayOnPage(page, () => search.getByRole("searchbox").press("Enter"));
   await expect(search).toBeVisible();
   await page.keyboard.press("Escape");
-  await stayOnPage(page, () => page.evaluate(() => history.back()));
+  const traversal = page.waitForEvent("dialog").then(async (dialog) => {
+    const message = dialog.message();
+    await dialog.dismiss();
+    expect(message).toMatch(/not saved/);
+  });
+  await Promise.all([traversal, page.evaluate(() => history.back())]);
   await expect(page.getByRole("listitem", { name: "Customer care" })).toBeVisible();
   const concurrent = await page.request.patch(`/api/admin/menus/${menuId}`, {
     data: { expectedVersion: 1, title: "Customer navigation" },

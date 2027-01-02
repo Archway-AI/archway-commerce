@@ -1,0 +1,115 @@
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: commerce
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "commerce"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
+  # Only this job uses the database owner to migrate and provision the runtime login.
+  db-init:
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    restart: "no"
+    command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL_UNPOOLED: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_DB_APP_USER: "${POSTGRES_APP_USER:-commerce_app}"
+      ARCHWAY_DB_APP_PASSWORD: "${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}"
+    healthcheck:
+      disable: true
+
+  app:
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      PORT: "4318"
+      NODE_ENV: production
+      ARCHWAY_ENV: production
+      TRUST_PROXY: "1"
+      TRUST_PROXY_HOPS: "1"
+      DATABASE_URL: "postgresql://${POSTGRES_APP_USER:-commerce_app}:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}@db:5432/commerce"
+      ARCHWAY_REQUIRE_TENANT_RLS: "1"
+      ARCHWAY_PUBLIC_URL: "https://${COMMERCE_DOMAIN:?Set COMMERCE_DOMAIN}"
+      ARCHWAY_PLATFORM_ADMIN_KEY: "${ARCHWAY_PLATFORM_ADMIN_KEY:?Set ARCHWAY_PLATFORM_ADMIN_KEY}"
+      ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:?Set ARCHWAY_SECRETS_KEY}"
+      ARCHWAY_WEBHOOK_KEY: "${ARCHWAY_WEBHOOK_KEY:?Set ARCHWAY_WEBHOOK_KEY}"
+      ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:?Set ARCHWAY_CUSTOMER_SECRET}"
+      CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET}"
+      ARCHWAY_ALLOW_LIVE_PAYMENTS: "${ARCHWAY_ALLOW_LIVE_PAYMENTS:-0}"
+      ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "${ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS:-0}"
+
+  admin:
+    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3713"
+      COMMERCE_ENGINE_URL: "http://app:4318"
+      NODE_ENV: production
+      ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:?Set ADMIN_SESSION_SECRET}"
+      ADMIN_COOKIE_INSECURE: "0"
+      ADMIN_BASE_URL: "https://${ADMIN_DOMAIN:?Set ADMIN_DOMAIN}"
+      TRUST_PROXY: "1"
+      TRUST_PROXY_HOPS: "1"
+
+  cron:
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    command: ["node", "scripts/docker-cron.ts"]
+    restart: on-failure
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      COMMERCE_API_URL: "http://app:4318"
+      CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET}"
+      CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
+    healthcheck:
+      test: ["CMD-SHELL", 'tr "\0" " " < /proc/1/cmdline | grep -Fq scripts/docker-cron.ts']
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+      admin:
+        condition: service_healthy
+    environment:
+      COMMERCE_DOMAIN: "${COMMERCE_DOMAIN:?Set COMMERCE_DOMAIN}"
+      ADMIN_DOMAIN: "${ADMIN_DOMAIN:?Set ADMIN_DOMAIN}"
+      ACME_EMAIL: "${ACME_EMAIL:?Set ACME_EMAIL}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:

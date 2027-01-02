@@ -24,7 +24,7 @@ export type MeResponse = {
 
 export type VerifyKeyResult =
   | { ok: true; principal: Principal; keyExpiresAt: string | null }
-  | { ok: false; status: number; error: string };
+  | { ok: false; status: number; error: string; retryAfter?: string };
 
 /** Verifies a staff/owner/agent key against GET /admin/v1/me on the engine. Never logs the key. */
 export async function verifyStaffKey(key: string, orgId?: string, sid?: string): Promise<VerifyKeyResult> {
@@ -50,10 +50,18 @@ export async function verifyStaffKey(key: string, orgId?: string, sid?: string):
 
   const body = (await res.json().catch(() => null)) as (MeResponse & { error?: string }) | null;
   if (!res.ok) {
+    const retryAfter = res.status === 429 ? res.headers.get("retry-after")?.trim() || undefined : undefined;
+    const error =
+      res.status === 401
+        ? "Invalid, expired, or revoked staff key."
+        : res.status === 429
+          ? "Too many sign-in attempts. Wait a moment and try again."
+          : (body?.error ?? `Engine returned ${res.status}`);
     return {
       ok: false,
       status: res.status,
-      error: res.status === 401 ? "Invalid, expired, or revoked staff key." : (body?.error ?? `Engine returned ${res.status}`),
+      error,
+      ...(retryAfter ? { retryAfter } : {}),
     };
   }
   if (!body || !body.id || !body.orgId) {
@@ -145,12 +153,14 @@ export function engineOrgRequest(session: SessionData, path: string, init: Engin
 }
 
 /** Whether the engine still accepts this session: `ended` after its sign-out, `unknown` when the engine did not answer as expected. */
-export async function sessionState(session: SessionData): Promise<"live" | "ended" | "unknown"> {
+export async function sessionState(session: SessionData): Promise<{ state: "live" | "ended" | "unknown"; timezone?: string }> {
   try {
     const res = await engineOrgRequest(session, "/session");
-    return res.status === 204 ? "live" : res.status === 401 ? "ended" : "unknown";
+    if (res.status !== 204) return { state: res.status === 401 ? "ended" : "unknown" };
+    const timezone = res.headers.get("X-Archway-Shop-Timezone")?.trim();
+    return timezone ? { state: "live", timezone } : { state: "live" };
   } catch {
-    return "unknown";
+    return { state: "unknown" };
   }
 }
 

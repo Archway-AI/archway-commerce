@@ -3,12 +3,10 @@
 // metaobjects whose fields reference files costs a fixed number of statements, not one per field.
 import { eq } from "drizzle-orm";
 import type { Ctx, ResolverMap } from "../context.ts";
-import { shops, variants } from "../db/schema.ts";
-import * as cm from "../db/schema.ts";
-import { and, inArray, sql } from "drizzle-orm";
+import { shops } from "../db/schema.ts";
 import { gid, iso, parseGid } from "../format.ts";
 import { tickBatch } from "../catalog/loaders.ts";
-import { catalog, listConnection, loadVariantNodes, policyNode } from "../catalog/resolvers.ts";
+import { catalog, listConnection, policyNode, variantNode } from "../catalog/resolvers.ts";
 import * as tr from "../translations/storefront.ts";
 import { translatableMetafieldType } from "../translations/store.ts";
 import type { PageArgs } from "../catalog/resolvers.ts";
@@ -90,15 +88,33 @@ async function loadReferences(ctx: Ctx, gids: string[]): Promise<Map<string, unk
         return give((id) => byId.get(id));
       }
       case "ProductVariant": {
-        const rows = await ctx.db.select({ id: variants.id, legacyId: variants.legacyId }).from(variants).where(and(eq(variants.orgId, ctx.orgId), inArray(sql`${variants.legacyId}::text`, ids)));
-        const nodes = await loadVariantNodes(ctx, rows.map((r) => r.id));
-        const byLegacy = new Map(rows.map((r, i) => [String(r.legacyId), nodes[i]]));
-        return give((id) => byLegacy.get(id));
+        const owners = await port.productsByVariantLegacyIds(ids);
+        return give((id) => {
+          const p = owners.get(id);
+          const v = p?.variants.find((x) => x.legacyId === id);
+          return p && v ? variantNode(p, v) : undefined;
+        });
       }
-      case "Collection": { const all = await port.collections(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Collection", ...c }; }); }
-      case "Page": { const all = await port.pages(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Page", ...c }; }); }
-      case "Blog": { const all = await port.blogs(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Blog", ...c }; }); }
-      case "Article": { const all = await port.articles(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Article", ...c }; }); }
+      case "Collection": {
+        const found = await port.collections({ legacyIds: ids });
+        const byId = new Map(found.map((c) => [c.legacyId, { __typename: "Collection", ...c }]));
+        return give((id) => byId.get(id));
+      }
+      case "Page": {
+        const found = await port.pages({ legacyIds: ids });
+        const byId = new Map(found.map((p) => [p.legacyId, { __typename: "Page", ...p }]));
+        return give((id) => byId.get(id));
+      }
+      case "Blog": {
+        const found = await port.blogs({ legacyIds: ids });
+        const byId = new Map(found.map((b) => [b.legacyId, { __typename: "Blog", ...b }]));
+        return give((id) => byId.get(id));
+      }
+      case "Article": {
+        const found = await port.articles({ legacyIds: ids });
+        const byId = new Map(found.map((a) => [a.legacyId, { __typename: "Article", ...a }]));
+        return give((id) => byId.get(id));
+      }
       case "Metaobject": {
         const found = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds: ids });
         const byLegacy = new Map(found.map((f) => [String(f.row.legacyId), metaobjectNode(f.definition, f.row)]));

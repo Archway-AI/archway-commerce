@@ -97,6 +97,7 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   // Settings > Archway Commerce > Agentic commerce (register and revoke an agent platform) and > Data (store backups): owner or staff screens, the engine decides.
   "ucp",
   "backups",
+  "storefront-token",
 ]);
 
 /** Store settings: a person's screens. An agent's key is refused here. */
@@ -146,6 +147,8 @@ const CHANNEL_REF = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const UCP_ROUTES: ReadonlySet<string> = new Set(["POST ucp/platforms", "POST ucp/platforms/:id/revoke"]);
 /** The store backup writes the Data screen sends. Snapshots and signed download URLs are read by the server page only, never through this proxy. */
 const BACKUP_ROUTES: ReadonlySet<string> = new Set(["POST backups", "PUT backups/schedule"]);
+/** Storefront token status is read by the server page only; only rotation goes through the browser proxy. */
+const STOREFRONT_TOKEN_ROUTES: ReadonlySet<string> = new Set(["POST storefront-token/rotate"]);
 
 export const isFinanceCsv = (path: readonly string[], method: string): boolean => method === "GET" && path[0] === "finance" && (
   (path.length === 3 && path[1] === "payouts" && path[2] === "export.csv") ||
@@ -180,6 +183,12 @@ export function proxyPathProblem(path: readonly string[] | undefined, method = "
     if (!UCP_ROUTES.has(`${method} ${shape}`)) return { status: 403, error: "This route is not available from the admin app." };
   }
   if (first === "backups" && !BACKUP_ROUTES.has(`${method} ${path.join("/")}`)) return { status: 403, error: "This route is not available from the admin app." };
+  if (first === "storefront-token") {
+    if (role !== "owner") return { status: 403, error: "Only a store owner can manage the Storefront access token." };
+    if (!STOREFRONT_TOKEN_ROUTES.has(`${method} ${path.join("/")}`)) {
+      return { status: 403, error: "This route is not available from the admin app." };
+    }
+  }
   if (role === "agent" && PEOPLE_ONLY.has(first)) return { status: 403, error: "Agent credentials cannot change store settings." };
   if (first === "settings-pages") {
     const read = method === "GET" && path.length <= 2;

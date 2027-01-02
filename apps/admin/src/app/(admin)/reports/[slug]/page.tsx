@@ -1177,19 +1177,26 @@ function CustomerCohortsView({ data, fmtMoney }: { data: CustomerCohortsReport; 
   );
 }
 
+type TaxBasisSource = "recorded" | "mixed_historical";
+
 type TaxTotals = {
   currency: string;
   orderCount: number;
-  taxableSalesMinor: number;
-  shippingTaxMinor: number;
-  grossTaxMinor: number;
-  refundedTaxMinor: number;
-  netTaxLiabilityMinor: number;
+  grossSalesMinor?: number | string;
+  taxableSalesMinor: number | string;
+  unclassifiedSalesMinor?: string | number | null | undefined;
+  basisSource?: TaxBasisSource;
+  shippingTaxMinor: number | string;
+  grossTaxMinor: number | string;
+  refundedTaxMinor: number | string;
+  netTaxLiabilityMinor: number | string;
   effectiveRateBps: number;
 };
 
 type TaxLiabilityReport = {
   note: string;
+  basisSource?: TaxBasisSource;
+  unclassifiedSalesMinor?: string | number | null | undefined;
   totals: TaxTotals[];
   rows: Array<TaxTotals & {
     countryCode: string;
@@ -1199,53 +1206,139 @@ type TaxLiabilityReport = {
   }>;
 };
 
+function isNonZeroMinor(value: string | number | null | undefined): boolean {
+  if (value === undefined || value === null || value === "") return false;
+  try {
+    return BigInt(typeof value === "number" ? Math.trunc(value) : value.trim()) !== 0n;
+  } catch {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed !== 0;
+  }
+}
+
 function TaxLiabilityView({ data }: { data: TaxLiabilityReport }) {
-  const values = (row: TaxTotals) => (
-    <>
-      <td className="text-left">{row.currency}</td>
-      <td>{row.orderCount.toLocaleString("en-US")}</td>
-      <td>{formatMoney(row.taxableSalesMinor, row.currency)}</td>
-      <td>{formatMoney(row.shippingTaxMinor, row.currency)}</td>
-      <td>{formatMoney(row.grossTaxMinor, row.currency)}</td>
-      <td>{formatMoney(row.refundedTaxMinor, row.currency)}</td>
-      <td className="font-semibold">{formatMoney(row.netTaxLiabilityMinor, row.currency)}</td>
-      <td>{formatPercent(row.effectiveRateBps / 10000, 2)}</td>
-    </>
-  );
+  const showGrossSales = data.rows.some((r) => r.grossSalesMinor !== undefined) || data.totals.some((r) => r.grossSalesMinor !== undefined);
+  const hasUnclassifiedAmount =
+    isNonZeroMinor(data.unclassifiedSalesMinor) ||
+    data.rows.some((r) => isNonZeroMinor(r.unclassifiedSalesMinor)) ||
+    data.totals.some((t) => isNonZeroMinor(t.unclassifiedSalesMinor));
+  const hasMixedHistorical =
+    data.basisSource === "mixed_historical" ||
+    data.rows.some((r) => r.basisSource === "mixed_historical") ||
+    data.totals.some((t) => t.basisSource === "mixed_historical") ||
+    hasUnclassifiedAmount;
+  const hasRecordedBasis =
+    !hasMixedHistorical &&
+    (data.basisSource === "recorded" ||
+      data.rows.some((r) => r.basisSource === "recorded") ||
+      data.totals.some((t) => t.basisSource === "recorded"));
+  const showUnclassifiedColumn = hasMixedHistorical;
+
+  const unclassifiedSummary = data.totals
+    .filter((t) => isNonZeroMinor(t.unclassifiedSalesMinor))
+    .map((t) => formatMoney(t.unclassifiedSalesMinor, t.currency));
+
+  const values = (row: TaxTotals) => {
+    const rowMixed = row.basisSource === "mixed_historical" || isNonZeroMinor(row.unclassifiedSalesMinor);
+    return (
+      <>
+        <td className="text-left">{row.currency}</td>
+        <td>{row.orderCount.toLocaleString("en-US")}</td>
+        {showGrossSales && <td>{formatMoney(row.grossSalesMinor ?? 0, row.currency)}</td>}
+        <td>{formatMoney(row.taxableSalesMinor, row.currency)}</td>
+        {showUnclassifiedColumn && (
+          <>
+            <td>{formatMoney(row.unclassifiedSalesMinor ?? 0, row.currency)}</td>
+            <td className="text-left">
+              <StatusBadge
+                label={rowMixed ? "Mixed historical" : "Verified"}
+                tone={rowMixed ? "warning" : "success"}
+              />
+            </td>
+          </>
+        )}
+        <td>{formatMoney(row.shippingTaxMinor, row.currency)}</td>
+        <td>{formatMoney(row.grossTaxMinor, row.currency)}</td>
+        <td>{formatMoney(row.refundedTaxMinor, row.currency)}</td>
+        <td className="font-semibold">{formatMoney(row.netTaxLiabilityMinor, row.currency)}</td>
+        <td>{formatPercent(row.effectiveRateBps / 10000, 2)}</td>
+      </>
+    );
+  };
+
   return (
-    <DataTableCard empty={!data.rows.length}>
-      <table className="w-full border-collapse whitespace-nowrap text-right text-sm tabular-nums [&_td]:px-4 [&_td]:py-2.5 [&_th]:px-4 [&_th]:py-2.5">
-        <caption className="px-4 py-3 text-left text-sm whitespace-normal text-muted">{data.note}</caption>
-        <thead className="border-b border-line bg-surface-strong text-xs text-muted">
-          <tr>
-            {["Country", "State / province", "Tax provider", "Tax included", "Currency"].map((label) => (
-              <th key={label} scope="col" className="text-left">{label}</th>
-            ))}
-            {["Orders", "Taxable sales", "Shipping tax", "Gross tax", "Refunded tax", "Net liability", "Effective rate"].map((label) => (
-              <th key={label} scope="col">{label}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-line">
-          {data.rows.map((row) => (
-            <tr key={JSON.stringify([row.countryCode, row.provinceCode, row.taxProvider, row.taxesIncluded, row.currency])} className="hover:bg-hover">
-              <th scope="row" className="text-left font-medium">{row.countryCode}</th>
-              <td className="text-left">{row.provinceCode}</td>
-              <td className="text-left">{row.taxProvider}</td>
-              <td className="text-left">{row.taxesIncluded ? "Yes" : "No"}</td>
-              {values(row)}
+    <div className="space-y-4">
+      {data.rows.length > 0 && hasMixedHistorical && (
+        <div role="status" data-testid="tax-basis-callout" className="banner banner-warn space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge label="Unclassified historical sales" tone="warning" />
+            {unclassifiedSummary.length > 0 ? (
+              <span className="text-xs font-medium text-fg tabular-nums">
+                {unclassifiedSummary.join(" · ")} unclassified
+              </span>
+            ) : isNonZeroMinor(data.unclassifiedSalesMinor) ? (
+              <span className="text-xs font-medium text-fg tabular-nums">
+                {formatMoney(data.unclassifiedSalesMinor, data.totals[0]?.currency ?? data.rows[0]?.currency ?? "USD")} unclassified
+              </span>
+            ) : null}
+          </div>
+          <p className="text-xs text-fg">
+            Some orders in this period predate line-level tax classification. Unclassified historical sales are shown separately from verified line-recorded taxable sales so estimates are never confused with recorded tax bases.
+          </p>
+        </div>
+      )}
+      {data.rows.length > 0 && hasRecordedBasis && (
+        <div role="status" data-testid="tax-basis-callout" className="banner banner-ok flex flex-wrap items-center gap-2">
+          <StatusBadge label="Verified line-recorded taxable sales" tone="success" />
+          <span className="text-xs text-fg">
+            All taxable sales in this period come from recorded line-level tax classifications.
+          </span>
+        </div>
+      )}
+      <DataTableCard empty={!data.rows.length}>
+        <table className="w-full border-collapse whitespace-nowrap text-right text-sm tabular-nums [&_td]:px-4 [&_td]:py-2.5 [&_th]:px-4 [&_th]:py-2.5">
+          <caption className="px-4 py-3 text-left text-sm whitespace-normal text-muted">{data.note}</caption>
+          <thead className="border-b border-line bg-surface-strong text-xs text-muted">
+            <tr>
+              {["Country", "State / province", "Tax provider", "Tax included", "Currency"].map((label) => (
+                <th key={label} scope="col" className="text-left">{label}</th>
+              ))}
+              {[
+                "Orders",
+                ...(showGrossSales ? ["Gross sales"] : []),
+                "Taxable sales",
+                ...(showUnclassifiedColumn ? ["Unclassified historical sales", "Tax basis"] : []),
+                "Shipping tax",
+                "Gross tax",
+                "Refunded tax",
+                "Net liability",
+                "Effective rate",
+              ].map((label) => (
+                <th key={label} scope="col" className={label === "Tax basis" ? "text-left" : undefined}>{label}</th>
+              ))}
             </tr>
-          ))}
-        </tbody>
-        <tfoot className="border-t border-line-strong bg-surface-strong font-semibold">
-          {data.totals.map((row) => (
-            <tr key={row.currency}>
-              <th scope="row" colSpan={4} className="text-left">Summary</th>
-              {values(row)}
-            </tr>
-          ))}
-        </tfoot>
-      </table>
-    </DataTableCard>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.rows.map((row) => (
+              <tr key={JSON.stringify([row.countryCode, row.provinceCode, row.taxProvider, row.taxesIncluded, row.currency])} className="hover:bg-hover">
+                <th scope="row" className="text-left font-medium">{row.countryCode}</th>
+                <td className="text-left">{row.provinceCode}</td>
+                <td className="text-left">{row.taxProvider}</td>
+                <td className="text-left">{row.taxesIncluded ? "Yes" : "No"}</td>
+                {values(row)}
+              </tr>
+            ))}
+          </tbody>
+          <tfoot className="border-t border-line-strong bg-surface-strong font-semibold">
+            {data.totals.map((row) => (
+              <tr key={row.currency}>
+                <th scope="row" colSpan={4} className="text-left">Summary</th>
+                {values(row)}
+              </tr>
+            ))}
+          </tfoot>
+        </table>
+      </DataTableCard>
+    </div>
   );
 }

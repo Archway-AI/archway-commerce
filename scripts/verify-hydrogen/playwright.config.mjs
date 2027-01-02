@@ -1,4 +1,7 @@
 import { defineConfig } from "@playwright/test";
+import { findSystemBrowser } from "./browser.mjs";
+
+const executablePath = findSystemBrowser();
 
 export default defineConfig({
   testDir: ".",
@@ -24,7 +27,7 @@ export default defineConfig({
     baseURL: process.env.HYDROGEN_BASE_URL ?? "http://127.0.0.1:15173",
     headless: true,
     launchOptions: {
-      executablePath: process.env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+      ...(executablePath ? { executablePath } : {}),
       args: ["--no-sandbox", "--disable-dev-shm-usage"],
     },
   },

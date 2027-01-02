@@ -20,6 +20,7 @@ import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
 import { prepared, projection } from "../db/prepared.ts";
 import { orderRiskAssessments, orders, providerEvents } from "../db/schema.ts";
 import type { RiskFact } from "../db/schema.ts";
+import type { PaymentProviderId } from "../payments/port.ts";
 import { combinedRiskLevel, type RiskAssessmentRow } from "../fraud/gate.ts";
 import { fraudGate } from "../fraud/store.ts";
 import { logger } from "../ops/log.ts";
@@ -29,6 +30,7 @@ import type { OrderRow } from "./common.ts";
 import { editPayments } from "./payment-intents.ts";
 
 export type RiskLevel = "LOW" | "MEDIUM" | "HIGH";
+export type RiskAssessmentState = "complete" | "pending" | "not_applicable";
 export type Check = "pass" | "fail" | "unavailable" | "unchecked" | null;
 
 /** What a Stripe charge says about its payment, reduced to what the assessment reads. */
@@ -65,9 +67,29 @@ export function countryOf(address: MailingAddress | null | undefined): string | 
   return country(address?.countryCode);
 }
 
-/** Everything one assessment reads. `charge` is null while Stripe's charge has not been seen. */
+/** Why no Stripe card charge signals are present on an order. */
+export type PaymentRiskContext =
+  | { kind: "stripe_pending" }
+  | { kind: "free" }
+  | { kind: "gift_card" }
+  | { kind: "store_credit" }
+  | { kind: "stored_value" }
+  | { kind: "manual" }
+  | { kind: "external_provider"; provider: Exclude<PaymentProviderId, "stripe"> }
+  | { kind: "no_card_charge" };
+
+const EXTERNAL_PROVIDER_LABELS: Readonly<Record<Exclude<PaymentProviderId, "stripe">, string>> = {
+  paypal: "PayPal",
+  braintree: "Braintree",
+  adyen: "Adyen",
+  nmi: "NMI",
+  authorizenet: "Authorize.Net",
+};
+
+/** Everything one assessment reads. `charge` is null while Stripe's charge has not been seen or when card checks do not apply. */
 export type RiskSignals = {
   charge: ChargeSignals | null;
+  paymentContext?: PaymentRiskContext;
   billingCountry: string | null; shippingCountry: string | null;
   emailOrders24h: number; cardOrders24h: number; priorPaidOrders: number;
   totalMinor: bigint; currency: string;
@@ -83,14 +105,39 @@ export const MEDIUM_AT = 20;
 
 const fact = (signal: string, sentiment: RiskFact["sentiment"], description: string): RiskFact => ({ signal, sentiment, description });
 
+function missingChargeFact(ctx: PaymentRiskContext): RiskFact {
+  switch (ctx.kind) {
+    case "stripe_pending":
+      return fact("charge", "NEUTRAL", "Stripe has not reported the card payment yet, so Radar and the card checks are not part of this assessment");
+    case "gift_card":
+      return fact("charge_not_applicable", "NEUTRAL", "This order was paid with a gift card, so card risk checks do not apply");
+    case "store_credit":
+      return fact("charge_not_applicable", "NEUTRAL", "This order was paid with store credit, so card risk checks do not apply");
+    case "stored_value":
+      return fact("charge_not_applicable", "NEUTRAL", "This order was paid with gift card and store credit, so card risk checks do not apply");
+    case "free":
+      return fact("charge_not_applicable", "NEUTRAL", "No card charge was taken for this free order, so card risk checks do not apply");
+    case "manual":
+      return fact("charge_not_applicable", "NEUTRAL", "This order was paid manually, so card risk checks do not apply");
+    case "external_provider":
+      return fact("charge_not_applicable", "NEUTRAL", `This payment was processed via ${EXTERNAL_PROVIDER_LABELS[ctx.provider]}, so Stripe Radar card checks do not apply`);
+    case "no_card_charge":
+      return fact("charge_not_applicable", "NEUTRAL", "No card charge was taken for this order, so card risk checks do not apply");
+    default: {
+      const exhaustive: never = ctx;
+      throw new Error(`Unhandled payment risk context: ${JSON.stringify(exhaustive)}`);
+    }
+  }
+}
+
 /** The assessment of one order from its signals. Pure: the same signals give the same answer. */
-export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number; facts: RiskFact[] } {
+export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number; facts: RiskFact[]; assessmentState: RiskAssessmentState } {
   const facts: RiskFact[] = [];
   let score = 0;
   const bad = (weight: number, f: RiskFact) => { score += weight; facts.push(f); };
   const c = s.charge;
 
-  if (!c) facts.push(fact("charge", "NEUTRAL", "Stripe has not reported the card payment yet, so Radar and the card checks are not part of this assessment"));
+  if (!c) facts.push(missingChargeFact(s.paymentContext ?? { kind: "stripe_pending" }));
   else {
     const r = c.radar;
     if (r.level === "highest") bad(WEIGHTS.radarHighest, fact("radar", "NEGATIVE", `Stripe Radar rated this payment highest risk${r.score !== null ? ` (score ${r.score} of 99)` : ""}`));
@@ -123,7 +170,13 @@ export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number
     else facts.push(fact("first_order", "NEUTRAL", "This is the customer's first order"));
   } else facts.push(fact("returning_customer", "POSITIVE", `The customer has ${s.priorPaidOrders} earlier paid order${s.priorPaidOrders === 1 ? "" : "s"}`));
 
-  return { level: score >= HIGH_AT ? "HIGH" : score >= MEDIUM_AT ? "MEDIUM" : "LOW", score, facts };
+  const assessmentState: RiskAssessmentState = c
+    ? "complete"
+    : (s.paymentContext ?? { kind: "stripe_pending" }).kind === "stripe_pending"
+      ? "pending"
+      : "not_applicable";
+
+  return { level: score >= HIGH_AT ? "HIGH" : score >= MEDIUM_AT ? "MEDIUM" : "LOW", score, facts, assessmentState };
 }
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -177,6 +230,35 @@ const orderCounts = prepared<[orgId: string, email: string | null, customerId: s
     case when $3::uuid is null then 0 else (select count(*)::int from base.cm__orders
       where org_id = $1 and customer_id = $3 and id <> $4 and placed_at < $6 and captured_minor > 0 and status <> 'cancelled') end as "priorPaidOrders"`);
 
+const giftCardSaleExists = prepared<[orgId: string, orderId: string], { found: boolean }>("order_risk_has_gift_card_sale", sql`
+  select exists (
+    select 1 from base.cm__payment_transactions
+    where org_id = $1 and order_id = $2 and provider = 'gift_card' and kind = 'sale' and status = 'succeeded'
+  ) as found`);
+
+async function paymentContextOf(db: Queryable, order: OrderRow, intents: readonly string[]): Promise<PaymentRiskContext> {
+  if (intents.length > 0) return { kind: "stripe_pending" };
+  if (order.paymentProvider && order.paymentProvider !== "stripe") {
+    return { kind: "external_provider", provider: order.paymentProvider };
+  }
+  if (order.manualPayment) return { kind: "manual" };
+  if ((order.stripeAmountTotalMinor ?? 0n) > 0n) return { kind: "stripe_pending" };
+  if (order.totalMinor === 0n) return { kind: "free" };
+  const hasStoreCredit = order.storeCreditMinor > 0n;
+  if (hasStoreCredit && order.storeCreditMinor >= order.totalMinor) {
+    return { kind: "store_credit" };
+  }
+  const [gc] = await giftCardSaleExists(db, order.orgId, order.id);
+  const hasGiftCard = Boolean(gc?.found);
+  if (hasGiftCard && hasStoreCredit) return { kind: "stored_value" };
+  if (hasGiftCard) return { kind: "gift_card" };
+  if (hasStoreCredit) return { kind: "store_credit" };
+  if (order.stripeCheckoutSessionId && !order.stripeCheckoutSessionId.startsWith("free_")) {
+    return { kind: "stripe_pending" };
+  }
+  return { kind: "no_card_charge" };
+}
+
 /** Scores each payment independently and keeps the one with the worst combined signals. */
 async function assessPayments(db: Queryable, order: OrderRow) {
   const { orgId } = order;
@@ -200,7 +282,7 @@ async function assessPayments(db: Queryable, order: OrderRow) {
     if (!worst || result.score > worst.score) worst = result;
   }
   return {
-    result: worst ?? assessSignals({ ...common, charge: null, cardOrders24h: 0 }),
+    result: worst ?? assessSignals({ ...common, charge: null, paymentContext: await paymentContextOf(db, order, intents), cardOrders24h: 0 }),
     stripeRiskReady: order.stripePaymentIntentId !== null && charges.has(order.stripePaymentIntentId),
   };
 }
@@ -210,8 +292,15 @@ const addReason = (current: string | null, reason: string) => (current ? `${curr
 
 export type AssessmentRow = typeof orderRiskAssessments.$inferSelect;
 
+export function assessmentStateOf(facts: readonly Pick<RiskFact, "signal">[]): RiskAssessmentState {
+  const chargeFact = facts.find((f) => f.signal === "charge" || f.signal === "charge_not_applicable");
+  if (!chargeFact) return "complete";
+  if (chargeFact.signal === "charge_not_applicable") return "not_applicable";
+  return "pending";
+}
+
 export const assessmentView = (a: Pick<AssessmentRow, "id" | "riskLevel" | "provider" | "facts" | "createdAt">) => ({
-  id: a.id, riskLevel: a.riskLevel, provider: a.provider, createdAt: a.createdAt.toISOString(),
+  id: a.id, riskLevel: a.riskLevel, assessmentState: assessmentStateOf(a.facts), provider: a.provider, createdAt: a.createdAt.toISOString(),
   facts: a.facts.map((f) => ({ description: f.description, sentiment: f.sentiment, signal: f.signal })),
 });
 

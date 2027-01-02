@@ -55,15 +55,12 @@
    "negate: -minor": 1
   },
   "src/admin-graphql/mutations.ts": {
-   "to-number: Number(minor)": 2,
    "to-number: Number(row.priceMinor)": 1
   },
   "src/admin-graphql/queries.ts": {
    "bigint: unit * BigInt(ordered)": 1,
    "bigint: discountedTotal / BigInt(ordered)": 1,
-   "bigint: unit * BigInt(l.quantity)": 1,
-   "bigint: o.capturedMinor - o.refundedMinor": 1,
-   "bigint: spent += net": 1
+   "bigint: unit * BigInt(l.quantity)": 1
   },
   "src/admin-graphql/search.ts": {
    "to-number: Number(actual)": 1
@@ -182,22 +179,7 @@
    "bigint: cost.subtotalMinor - cost.totalMinor": 1,
    "bigint: pricing.subtotalMinor - pricing.discountMinor + shippingMinor": 1,
    "bigint: pricing.subtotalMinor - pricing.discountMinor": 1,
-   "to-number: Number(l.unitMinor)": 1,
-   "to-number: Number(amount)": 1,
-   "to-number: Number(option.amountMinor)": 1,
-   "to-number: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor))": 1,
-   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
-   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
-   "to-number: Number(c.shippingMinor)": 1,
-   "bigint: c.totalMinor += tax": 1,
-   "to-number: Number(couponAmount)": 1
-  },
-  "src/checkout/tax-quote.ts": {
-   "to-number: Number(l.amountMinor)": 1,
-   "to-number: Number(input.shippingMinor)": 1,
-   "bigint: input.lines.reduce((sum, l) => sum + l.amountMinor, 0n) + input.shippingMinor": 1,
-   "bigint: sum + l.amountMinor": 1,
-   "bigint: BigInt(quote.amount_total) - net": 1
+   "bigint: c.totalMinor += tax": 1
   },
   "src/checkout/thanks-page.ts": {
    "bigint: captured - refunded": 1,

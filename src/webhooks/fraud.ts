@@ -9,6 +9,7 @@ import { verifySignifydWebhook } from "../fraud/signifyd-adapter.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { MAX_WEBHOOK_BODY_BYTES } from "../http/query-budget.ts";
 import { logger } from "../ops/log.ts";
+import { areExperimentalAdaptersEnabled, experimentalAdapterMessage } from "../payments/experimental.ts";
 import { shopSettings, type ShopSettings } from "../shop/settings.ts";
 
 export const FRAUD_PROVIDERS: readonly ActiveFraudProviderId[] = ["signifyd", "nofraud"];
@@ -72,7 +73,8 @@ export async function applyFraudReceipt(tx: Tx, orgId: string, provider: ActiveF
   return "processed";
 }
 
-export async function receiveFraudWebhook(db: Db, orgId: string, provider: ActiveFraudProviderId, request: Request, now = () => new Date()): Promise<Response> {
+export async function receiveFraudWebhook(db: Db, orgId: string, provider: ActiveFraudProviderId, request: Request, now = () => new Date(), env?: NodeJS.ProcessEnv): Promise<Response> {
+  if (!areExperimentalAdaptersEnabled(env)) return Response.json({ error: experimentalAdapterMessage(provider) }, { status: 503 });
   const body = await readBoundedBytes(request, MAX_WEBHOOK_BODY_BYTES);
   if (body === null) return Response.json({ error: "the request body is too large" }, { status: 413 });
   const settings = shopSettings(orgId);

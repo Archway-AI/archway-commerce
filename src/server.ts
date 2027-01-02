@@ -10,8 +10,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { isIP } from "node:net";
 import { serve } from "@hono/node-server";
-import { attachDatabasePool } from "@vercel/functions";
+import { attachDatabasePool } from "./ops/vercel.ts";
 import { Hono } from "hono";
+import type { Context } from "hono";
 import { cors } from "hono/cors";
 import { and, eq } from "drizzle-orm";
 import { GraphQLError, Kind, experimentalExecuteIncrementally, getOperationAST } from "graphql";
@@ -59,7 +60,7 @@ import { hasBearer } from "./http/bearer.ts";
 import { clientRetryAfter, throttled, tokenFailureLimiter } from "./http/client-limit.ts";
 import { tenantRateLimit } from "./http/tenant-rate-limit.ts";
 import { assumeConsentFromEnv } from "./ops/deployment.ts";
-import { assertDeploymentEnv } from "./ops/env-check.ts";
+import { assertDeploymentEnv, requiresTenantRlsPosture } from "./ops/env-check.ts";
 import { shippingWebhookRoutes, type ShippingWebhookOptions } from "./webhooks/shipping.ts";
 import type { FulfillmentOptions } from "./fulfillment/shop-ports.ts";
 import { webhookRoutes } from "./webhooks/stripe.ts";
@@ -83,6 +84,9 @@ import { customerMcpRoutes, mcpUnauthorized } from "./customer/mcp.ts";
 import { customerRoutes } from "./customer/routes.ts";
 import { errorBody } from "./http/errors.ts";
 import { API_VERSION, unsupportedVersion } from "./http/api-version.ts";
+import { httpCompression } from "./http/compression.ts";
+import { negotiateEncoding } from "./http/content-negotiation.ts";
+import { discoveryRoutes, isPlaygroundEnabled } from "./http/discovery.ts";
 import { strictTransportSecurity } from "./http/transport-security.ts";
 import { requestPublicOrigin } from "./http/request-origin.ts";
 import { collectRoutes } from "./collect/routes.ts";
@@ -123,7 +127,12 @@ export function inContext(doc: DocumentNode, operationName: string | null, varia
   const read = (name: string): string | null => {
     const value = directive?.arguments?.find((a) => a.name.value === name)?.value;
     if (!value) return null;
-    if (value.kind === Kind.VARIABLE) return (variables[value.name.value] as string | null | undefined) ?? null;
+    if (value.kind === Kind.VARIABLE) {
+      const provided = Object.hasOwn(variables, value.name.value) ? variables[value.name.value] : undefined;
+      if (provided !== undefined) return typeof provided === "string" ? provided : null;
+      const def = op?.variableDefinitions?.find((d) => d.variable.name.value === value.name.value)?.defaultValue;
+      return def && (def.kind === Kind.ENUM || def.kind === Kind.STRING) ? def.value : null;
+    }
     return value.kind === Kind.ENUM || value.kind === Kind.STRING ? value.value : null;
   };
   return { country: read("country"), language: read("language") };
@@ -542,6 +551,33 @@ function routeDeps(db: Db, checkout: CheckoutDeps, ops: OpsDeps) {
 
 export type ShopRouteDeps = ReturnType<typeof routeDeps>;
 
+const CUSTOMER_ACCOUNT_CORS_PATHS = [
+  "/:shopId{[0-9]{1,18}}/account/customer/api/:version/graphql",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/token",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/logout",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/revoke",
+  "/authentication/:shopId{[0-9]{1,18}}/logout",
+  "/authentication/:shopId{[0-9]{1,18}}/.well-known/openid-configuration",
+  "/authentication/:shopId{[0-9]{1,18}}/.well-known/jwks.json",
+  "/.well-known/openid-configuration",
+  "/.well-known/customer-account-api",
+  "/.well-known/oauth-authorization-server/authentication/:shopId{[0-9]{1,18}}",
+  "/customer/api/mcp",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/customer/api/mcp",
+  "/.well-known/ucp",
+] as const;
+
+function registerCustomerAccountCors(app: Hono, exposeHeaders: string[]) {
+  const middleware = cors({
+    origin: "*",
+    allowHeaders: ["Authorization", "Content-Type", "*"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+    exposeHeaders: [...exposeHeaders, "WWW-Authenticate"],
+  });
+  for (const path of CUSTOMER_ACCOUNT_CORS_PATHS) app.use(path, middleware);
+}
+
 function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, options: {
   logRequests?: boolean;
   scoped?: boolean;
@@ -560,10 +596,12 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.use("*", orgScope());
   if (options.tenantLimit) app.use("*", options.tenantLimit);
   app.use("*", strictTransportSecurity);
-  // CORS is for the Storefront API only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
+  app.use("*", httpCompression());
+  // CORS is for the Storefront API and Customer Account OIDC/GraphQL endpoints only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
   // be readable from another site's script.
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders: ["x-request-id", "X-Shopify-API-Version"] }));
   app.use("/storefront/v1/back-in-stock", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
+  registerCustomerAccountCors(app, ["x-request-id", "X-Shopify-API-Version"]);
 
   app.onError(onServerError);
   app.notFound((c) => c.json(c.req.path.startsWith("/admin/") ? errorBody(404, "not found") : { error: "not found" }, 404));
@@ -586,6 +624,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
 
   registerPreviewRead(app, db);
   app.get("/health", (c) => c.json({ ok: true }));
+  app.route("/", discoveryRoutes(db, options.env, limiter));
   app.route("/", demoPlaceholderRoutes());
   app.route("/", checkoutRoutes(db, checkout, email, { events, limiter }));
   app.route("/", webhookRoutes(db, checkout, email, { env: options.env, events, withShop: options.withShop }));
@@ -719,9 +758,10 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     // Every hit reauthenticates and pays the same variable, argument and query budget checks.
     // Only complete results which passed the list and byte limits can enter the cache.
     const key = version && catalogKey(schema, document, ctx, version, variables, raw, c.req.raw.headers, options.catalogDomains);
+    const preferredEncoding = key ? negotiateEncoding(c.req.header("accept-encoding")) : undefined;
     if (key) {
-      const json = cache.get(key);
-      if (json) return c.body(json, 200, { "Content-Type": "application/json" });
+      const hit = await cache.getEncoded(key, preferredEncoding);
+      if (hit) return encodedJsonResponse(c, hit);
     }
     // The schema declares @defer and @stream, so graphql-js needs the incremental entry point; we only serve whole responses.
     const execute = () => experimentalExecuteIncrementally({ schema, document, variableValues: variables, operationName, contextValue: ctx });
@@ -738,13 +778,19 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     if (tooLarge) return c.json({ errors: [tooLarge] });
     if (key && !answer.errors && answer.data && Object.values(answer.data).every(value => value != null)) {
       const json = JSON.stringify(answer);
-      cache.set(key, json);
-      return c.body(json, 200, { "Content-Type": "application/json" });
+      const encoded = await cache.setEncoded(key, json, preferredEncoding);
+      return encodedJsonResponse(c, encoded);
     }
     return c.json(answer);
   });
 
   return app;
+}
+
+function encodedJsonResponse(c: Context, hit: { body: string | Uint8Array; encoding?: "br" | "gzip" }) {
+  const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
+  if (hit.encoding) headers["Content-Encoding"] = hit.encoding;
+  return c.body(hit.body instanceof Uint8Array ? new Uint8Array(hit.body) : hit.body, 200, headers);
 }
 
 /**
@@ -816,6 +862,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   const empty = settingsFromEnv({});
   const deployment = opsDepsFromEnv(env, db, empty, governance);
   const limiter = deploymentLimiters(env);
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 30, windowMs: 60_000 });
   const tenantLimit = tenantRateLimit(env);
   const adminThrottle = new CostThrottle();
   const documentSecret = threeDSecureSecret(env, settingsFromEnv(env).customer.secret);
@@ -887,9 +934,11 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   const exposeHeaders = ["x-request-id", "X-Shopify-API-Version"];
   if (tenantLimit) exposeHeaders.push("Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset");
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders }));
+  registerCustomerAccountCors(app, exposeHeaders);
   registerConsoleExchange(app, db, governance, env);
   registerTlsAsk(app, db, env);
   app.route("/", demoPlaceholderRoutes());
+  app.use("/admin/v1/platform/*", httpCompression());
   app.route("/", platformShopRoutes(db, env.ARCHWAY_PLATFORM_ADMIN_KEY, governance, { env }));
   app.all("*", async (c) => {
     const req = c.req.raw;
@@ -941,6 +990,13 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
     }
     // Only a known method and path may enter the production job loop above.
     if (path.startsWith("/internal/") && path !== "/internal/ops/health") return c.json({ error: "not found" }, 404);
+    if (path === "/admin/v1/me") {
+      const client = clientOf(c);
+      if (client) {
+        const wait = await meAuthFailures.retryAfterSeconds(client);
+        if (wait > 0) return throttled(c, wait);
+      }
+    }
     const resolved = await routeRequest(db, req, { shared, prepareAdmin: true, catalog: env.ARCHWAY_STOREFRONT_CACHE === "1" });
     // Unmodified Hydrogen sends tokenless POST /api/unstable/graphql.json for consentManagement; allow
     // that narrow read-only query to resolve by verified host or run shopless without leaking tenant data.
@@ -968,10 +1024,14 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
       return mcpUnauthorized(requestPublicOrigin(req), (req.headers.get("authorization") ?? "").trim() !== "");
     }
     if (resolved.kind === "refused") {
-      // Unknown OAuth clients never reach the token handlers. Charge these requests here, once.
+      if (resolved.status === 401 && path === "/admin/v1/me") {
+        const wait = await clientRetryAfter(c, meAuthFailures);
+        if (wait) return throttled(c, wait);
+      }
+      // Unknown OAuth clients never reach the token/revocation handlers. Charge these requests here, once.
       if (req.method === "POST") {
         const kind = path === "/admin/oauth/access_token" ? "app"
-          : /^\/authentication\/\d{1,18}\/oauth\/token$/.test(path) ? "customer" : undefined;
+          : /^\/authentication\/\d{1,18}\/oauth\/(?:token|revoke)$/.test(path) ? "customer" : undefined;
         if (kind) {
           const wait = await clientRetryAfter(c, tokenFailureLimiter(limiter, kind));
           if (wait) return throttled(c, wait);
@@ -1004,13 +1064,36 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
 if (import.meta.main) {
   fakeStripeOrigin(process.env);
   const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("Set DATABASE_URL");
+  if (!url) {
+    process.stderr.write(
+      "Missing DATABASE_URL.\n"
+      + "Start the full Docker stack with:\n"
+      + "  ./scripts/quickstart.sh\n"
+      + "Or start PostgreSQL 18 locally and run the engine directly:\n"
+      + "  docker run -d --name archway-commerce-pg -p 127.0.0.1:54417:5432 -e POSTGRES_PASSWORD=dev postgres:18\n"
+      + "  DATABASE_URL=postgres://postgres:dev@127.0.0.1:54417/commerce pnpm dev\n",
+    );
+    process.exit(1);
+  }
   await serveStandalone(process.env, async (poolMax) => {
     const { db, pool } = createDb(url, poolMax);
     const app = await createShopApp(db);
     const replay = startStripeReplayWorker(signal => replayScheduledShops(db, undefined, signal));
     const port = Number(process.env.PORT ?? 4318);
-    const server = serve({ fetch: app.fetch, port }, (info) => logger.info("server.listening", { url: `http://localhost:${info.port}/api/${API_VERSION}/graphql.json` }));
+    const server = serve({ fetch: app.fetch, port }, (info) => {
+      const origin = `http://localhost:${info.port}`;
+      const playgroundEnabled = isPlaygroundEnabled(process.env);
+      logger.info("server.listening", {
+        url: `${origin}/api/${API_VERSION}/graphql.json`,
+        origin,
+        health: `${origin}/health`,
+        ready: `${origin}/ready`,
+        storefrontGraphql: `${origin}/api/${API_VERSION}/graphql.json`,
+        adminGraphql: `${origin}/admin/api/${API_VERSION}/graphql.json`,
+        ...(playgroundEnabled ? { playground: `${origin}/playground` } : {}),
+        tenantRlsRequired: requiresTenantRlsPosture(process.env),
+      });
+    });
     return {
       server: server as import("node:http").Server,
       beginStop: replay.beginStop,

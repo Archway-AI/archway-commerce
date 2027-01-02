@@ -1,18 +1,21 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { Suspense } from "react";
+import { CardSkeleton } from "../../../../components/card-skeleton.tsx";
 import { DetailLayout } from "../../../../components/detail.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
+import type { SessionData } from "../../../../lib/session.ts";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
+import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
 import { financeRead } from "../../../../lib/finance-reads.ts";
 import { extractConversionSummary } from "../../../../lib/conversion-summary.ts";
 import { clockTime, dayHeading, longDateTime } from "../../../../lib/relative.ts";
-import { addressLines, formatMoney, linkedSubscriptionsForOrder, neighbours } from "../../../../lib/format.ts";
+import { addressLines, formatMoney, linkedSubscriptionsForOrder } from "../../../../lib/format.ts";
 import type { MetafieldRow as OrderMetafieldView } from "../../../../lib/inv/catalog.ts";
 import { mediaPreviewUrl } from "../../../../lib/media-list.ts";
 import { exchangeSummary, formatNetBalance, returnStatusMeta, returnTimelineEvents } from "../../../../lib/returns.ts";
@@ -30,11 +33,26 @@ import { RiskCard } from "./risk-card.tsx";
 import { Properties, splitProperties } from "./properties.tsx";
 import { AuthorizationPanel } from "./authorization-panel.tsx";
 import { PaymentSchedules } from "./payment-schedules.tsx";
+import { paymentProviderLabel } from "./payment-provider.ts";
 import { PostPurchaseOffersCard } from "./post-purchase-offers.tsx";
 import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
 
 export const metadata: Metadata = { title: "Order detail" };
 export const dynamic = "force-dynamic";
+
+async function loadOrderDetails(session: SessionData, id: string) {
+  const res = await engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`);
+  if (!res.ok) return res;
+  const { order } = res.data;
+  const [metafieldsRes, schedulesRes] = await Promise.all([
+    engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
+    // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
+    order.financialStatus === "partially_paid" || order.financialStatus === "pending"
+      ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
+      : Promise.resolve(null),
+  ]);
+  return { ...res, metafieldsRes, schedulesRes };
+}
 
 export default async function OrderDetailPage({
   params,
@@ -44,15 +62,16 @@ export default async function OrderDetailPage({
   const session = await requireServerSession();
   const { id } = await params;
 
-  const [orderRes, listRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes] = await Promise.all([
-    engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`),
-    engineOrgFetch<OrderListResponse>(session, "/orders?limit=50"),
+  const [orderRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes, offersRes, contractsByRef] = await Promise.all([
+    loadOrderDetails(session, id),
     engineOrgFetch<{ comments: { id: string; author: { name: string }; message: string; createdAt: string }[] }>(session, `/orders/${encodeURIComponent(id)}/comments?first=100`),
     engineOrgFetch<{ locations: (LocationLike & { fulfillsOnlineOrders?: boolean })[] }>(session, "/locations"),
     getShopTimezone(session),
     // Show order chargebacks only to staff with finance access.
-    canViewFinance(session.principal) ? financeRead<FinanceDisputeListResponse>(session, "disputes", { limit: "100" }) : Promise.resolve(null),
+    canViewFinance(session.principal) ? financeRead<FinanceDisputeListResponse>(session, "disputes", { orderRef: id, limit: "50" }) : Promise.resolve(null),
     engineOrgFetch<{ calculatedOrders?: { id: string }[] }>(session, `/orders/${encodeURIComponent(id)}/edit-sessions`),
+    engineOrgFetch<{ postPurchaseOffers: PostPurchaseOfferView[] }>(session, `/orders/${encodeURIComponent(id)}/post-purchase-offers`),
+    engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderRef=${encodeURIComponent(id)}&limit=20`),
   ]);
 
   if (!orderRes.ok && orderRes.status === 404) {
@@ -70,15 +89,14 @@ export default async function OrderDetailPage({
   }
 
   const { order, lines, shippingLines = [], discounts, paymentTransactions, refunds, customer, edits = [], fence = { unitRefunds: null, edits: null }, risk = null, returns: orderReturns = [], fulfillments = [], fulfillmentOrders = [] } = orderRes.data;
-  const [contractsRes, metafieldsRes, schedulesRes, offersRes] = await Promise.all([
-    engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`),
-    engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
-    // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
-    order.financialStatus === "partially_paid" || order.financialStatus === "pending"
-      ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
-      : Promise.resolve(null),
-    engineOrgFetch<{ postPurchaseOffers: PostPurchaseOfferView[] }>(session, `/orders/${encodeURIComponent(order.id)}/post-purchase-offers`),
-  ]);
+  // Older engines can silently ignore originOrderRef and return a page of unrelated contracts.
+  const needsOrderId = contractsByRef.ok
+    ? contractsByRef.data.contracts.some((contract) => contract.originOrderId !== order.id)
+    : contractsByRef.status === 400;
+  const contractsRes = needsOrderId
+    ? await engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`)
+    : contractsByRef;
+  const { metafieldsRes, schedulesRes } = orderRes;
   const postPurchaseOffers = offersRes.ok ? offersRes.data.postPurchaseOffers : [];
   const paymentSchedules = schedulesRes?.ok ? schedulesRes.data : null;
   // A part-paid order always says what is left; one still pending only when the engine holds instalments for it.
@@ -115,11 +133,11 @@ export default async function OrderDetailPage({
     },
   ];
   for (const tx of paymentTransactions) {
-    const providerLabel = tx.provider === "store_credit" ? " · Store credit" : tx.provider === "gift_card" ? " · Gift card" : "";
+    const provider = paymentProviderLabel(tx.provider);
     timeline.push({
       at: tx.created,
       label: `Payment ${tx.kind} ${tx.status}`,
-      detail: `${formatMoney(tx.amountMinor, tx.currency)}${providerLabel}`,
+      detail: `${formatMoney(tx.amountMinor, tx.currency)}${provider ? ` · ${provider}` : ""}`,
     });
   }
   if (order.hold?.resolvedAt) {
@@ -158,8 +176,6 @@ export default async function OrderDetailPage({
   timeline.push(...fulfillmentTimeline(order.number, lines, shippedFulfillments, places));
   timeline.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
-  // The list is newest first, so the previous record is the newer order and the next is the older one.
-  const near = neighbours(listRes.ok ? listRes.data.orders : [], (o) => o.id === order.id);
   const held = Boolean(order.hold && !order.hold.resolution);
   // The order's attributes (Shopify's note_attributes): the storefront's own, shown to staff only.
   const additionalDetails = splitProperties(order.attributes);
@@ -206,7 +222,6 @@ export default async function OrderDetailPage({
     (order.currentTaxMinor != null && order.currentTaxMinor !== order.totals.taxMinor);
   const tags = order.tags ?? [];
   const customerName = customer ? ([customer.firstName, customer.lastName].filter(Boolean).join(" ") || customer.email) : null;
-  const orderCount = listRes.ok && customer ? listRes.data.orders.filter((o) => o.email === customer.email).length : 0;
   const hasDiscount = Number(order.totals.discountMinor) > 0 || discounts.length > 0;
   const row = "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 wrap-anywhere [&>dd:last-child]:ml-auto [&>dd:last-child]:tabular-nums";
   const rowNote = "text-muted max-sm:order-last max-sm:basis-full sm:mr-auto sm:pl-8";
@@ -279,8 +294,6 @@ export default async function OrderDetailPage({
         { label: order.status === "closed" ? "Unarchive order" : "Archive order", action: order.status === "closed" ? "cm.order.open" : "cm.order.close", href: "#archive" },
         { label: "Cancel order", action: "cm.order.cancel", href: "#cancel", tone: "danger" },
       ]}
-      prevHref={near.prev ? `/orders/${near.prev.number}` : undefined}
-      nextHref={near.next ? `/orders/${near.next.number}` : undefined}
     >
       <DetailLayout
         main={
@@ -361,7 +374,7 @@ export default async function OrderDetailPage({
                       <ProductThumb url={line.imageUrl ? mediaPreviewUrl(line.imageUrl) : null} alt={line.productTitle} size={36} showPlaceholderIcon={false} />
                       <div className="min-w-0 flex-1 wrap-anywhere">
                         {line.productId ? (
-                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
+                          <Link href={`/products/${encodeURIComponent(line.productId)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
                         ) : (
                           <span className="font-medium text-fg">{line.productTitle}</span>
                         )}
@@ -419,18 +432,22 @@ export default async function OrderDetailPage({
             ))}
             {unfulfilled && !cancelled && !imported && <FulfillPanel orderId={order.id} orderNumber={order.number} lines={toShip} email={order.email || null} />}
             {!imported && (
-              <FulfillmentSection
-                session={session}
-                orderId={order.id}
-                orderNumber={order.number}
-                initialFulfillmentOrders={orderRes.data.fulfillmentOrders as FulfillmentOrderView[] | undefined}
-                initialFulfillments={orderRes.data.fulfillments as unknown as FulfillmentView[] | undefined}
-                initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
-              />
+              <Suspense fallback={<CardSkeleton label="Loading fulfillments" />}>
+                <FulfillmentSection
+                  session={session}
+                  orderId={order.id}
+                  orderNumber={order.number}
+                  initialFulfillmentOrders={orderRes.data.fulfillmentOrders as FulfillmentOrderView[] | undefined}
+                  initialFulfillments={orderRes.data.fulfillments as unknown as FulfillmentView[] | undefined}
+                  initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
+                />
+              </Suspense>
             )}
             {!imported && (
-              <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
-                fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
+              <Suspense fallback={<CardSkeleton label="Loading shipping labels" height="h-24" />}>
+                <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
+                  fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
+              </Suspense>
             )}
 
             {orderReturns.length > 0 && (
@@ -613,8 +630,7 @@ export default async function OrderDetailPage({
               {customer ? (
                 <div className="space-y-2 text-[13px]">
                   <div>
-                    <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
-                    {orderCount > 0 && <p className="text-xs text-muted">{orderCount} {orderCount === 1 ? "order" : "orders"}</p>}
+                    <Link href={`/customers/${encodeURIComponent(customer.id)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
                   </div>
                   <div>
                     <p className="text-xs font-semibold text-fg">Contact information</p>

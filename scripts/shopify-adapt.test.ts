@@ -69,7 +69,7 @@ test("checks operations and fragment fields against a checked-in Admin GraphQL s
   // Step 1 (APPS) sends Shopify's compliance webhooks, shop/redact included, so the adapter reports it as supported.
   assert.match(order.stdout, /\| Webhook \| shop\/redact \| Supported \|/);
   assert.match(order.stdout, /\| Required scope \| read_all_orders \| Supported \|/);
-  assert.match(order.stdout, /\| Admin GraphQL \| OrderTotal \| Supported \|/);
+  assert.match(order.stdout, /\| Admin GraphQL \| OrderTotal \| Schema compatible \|/);
   assert.match(order.stdout, /Adjust: orderEditSetQuantity, orderEditSetQuantity\.userErrors,/);
   assert.doesNotMatch(order.stdout, /AComment/);
   assert.deepEqual(JSON.parse(readFileSync(output, "utf8")).adminGraphql, {

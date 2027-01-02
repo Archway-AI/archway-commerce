@@ -9,7 +9,6 @@ import { parseType } from "../content/values.ts";
 import { EVENT_CATALOGUE } from "../events/catalogue.ts";
 import { isPublicAddress, isPublicHost } from "../events/egress.ts";
 import { functionMetadata, type FunctionUiInput } from "../functions/ui.ts";
-import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { isScopeHandle } from "./scopes.ts";
 
 export const APP_MANIFEST_SCHEMA = "archway.app.v1" as const;
@@ -19,8 +18,12 @@ export const STORE_SCOPES = ["required", "optional"] as const;
 export const COMMERCE_FUNCTION_TARGETS = [
   "cart.lines.discounts.generate.run",
   "cart.delivery-options.discounts.generate.run",
+  "cart.transform.run",
+  "cart.validations.generate.run",
   "purchase.delivery-customization.run",
+  "cart.delivery-options.transform.run",
   "purchase.payment-customization.run",
+  "cart.payment-methods.transform.run",
 ] as const;
 export const DISCOUNT_CLASSES = ["PRODUCT", "ORDER", "SHIPPING"] as const;
 export const ESTATE_HOSTS = [
@@ -650,9 +653,7 @@ function validateCommerceExtension(
         } catch (e) {
           errors.push(`extends.commerce.functions[${i}].${(e as Error).message}`);
         }
-        if (f.target === CART_TRANSFORM_TARGET) {
-          errors.push(`extends.commerce.functions[${i}].target cart.transform.run requires a standalone deployment. Install the app with write_cart_transforms, deploy at POST /admin/v1/orgs/:orgId/functions with appId, then call cartTransformCreate.`);
-        } else if (!COMMERCE_FUNCTION_TARGETS.some(target => target === f.target)) {
+        if (!COMMERCE_FUNCTION_TARGETS.some(target => target === f.target)) {
           errors.push(`extends.commerce.functions[${i}].target must be a supported Commerce function target`);
         }
         if (f.discountClasses !== undefined) {

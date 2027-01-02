@@ -4,14 +4,16 @@
 // returning Shopify's extensions.cost shape, and routes every mutation through the existing governance runtime.
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { execute } from "graphql";
-import type { GraphQLError } from "graphql";
+import { execute, getNamedType, getOperationAST, isObjectType, Kind } from "graphql";
+import type { DocumentNode, FragmentDefinitionNode, GraphQLError, GraphQLField, GraphQLNamedType, GraphQLObjectType, GraphQLSchema, SelectionSetNode, ValueNode } from "graphql";
+import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { SHARED_TOKEN_ID } from "../governance/auth.ts";
 import type { Credential, SharedToken } from "../governance/auth.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import type { GovRuntime } from "../governance/run.ts";
 import { unsupportedVersion } from "../http/api-version.ts";
+import { derived } from "../http/derived.ts";
 import { checkedDocument } from "../http/document-cache.ts";
 import { MAX_ADMIN_BODY_BYTES, MAX_DEPTH, MAX_LIST_VALUES, MAX_NODES, budgetOf, listValuesError, nodeIdsError, readBounded, responseSizeError } from "../http/query-budget.ts";
 import { validationError, variableErrorBody, variableErrors } from "../http/query-errors.ts";
@@ -24,8 +26,94 @@ import { createAdminGraphqlCtx } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { CostThrottle, actualCostOf, requestedCostOf } from "./cost.ts";
 import type { CostThrottleOptions } from "./cost.ts";
-import { adminFieldResolver, adminGraphqlSchema } from "./schema.ts";
 import { webhookRestRoutes } from "./webhooks-rest.ts";
+
+let schemaModulePromise: Promise<typeof import("./schema.ts")> | undefined;
+const loadSchemaModule = () => (schemaModulePromise ??= import("./schema.ts"));
+
+const hasVariable = (value: ValueNode): boolean =>
+  value.kind === Kind.VARIABLE
+  || (value.kind === Kind.LIST && value.values.some(hasVariable))
+  || (value.kind === Kind.OBJECT && value.fields.some((f) => hasVariable(f.value)));
+
+type NodeIdsPlan =
+  | { mode: "none" }
+  | { mode: "static"; error: { message: string; extensions: Record<string, unknown> } | null }
+  | { mode: "dynamic" };
+
+function planAdminNodeIds(schema: GraphQLSchema, document: DocumentNode, operationName: string | null): NodeIdsPlan {
+  const op = getOperationAST(document, operationName);
+  if (!op) return { mode: "none" };
+  const query = schema.getQueryType();
+  const mutation = schema.getMutationType();
+  const job = schema.getType("Job");
+  const root = op.operation === "query" ? query : job && op.operation === "mutation" ? mutation : null;
+  if (!query || !root) return { mode: "none" };
+
+  const fragments = new Map<string, FragmentDefinitionNode>();
+  for (const def of document.definitions) {
+    if (def.kind === Kind.FRAGMENT_DEFINITION) fragments.set(def.name.value, def);
+  }
+
+  let hasCheck = false;
+  let hasVar = false;
+  const visited = new Set<string>();
+
+  const scan = (parent: GraphQLObjectType, set: SelectionSetNode, seenFragments: Set<string>): void => {
+    for (const sel of set.selections) {
+      if (sel.directives?.length) {
+        for (const d of sel.directives) {
+          if (d.name.value === "skip" || d.name.value === "include") {
+            hasCheck = true;
+            if (d.arguments?.some((a) => hasVariable(a.value))) hasVar = true;
+          }
+        }
+      }
+      if (sel.kind === Kind.INLINE_FRAGMENT) {
+        scan(parent, sel.selectionSet, seenFragments);
+      } else if (sel.kind === Kind.FRAGMENT_SPREAD) {
+        const name = sel.name.value;
+        const key = `${parent.name}:${name}`;
+        if (!seenFragments.has(key)) {
+          seenFragments.add(key);
+          const def = fragments.get(name);
+          if (def) scan(parent, def.selectionSet, seenFragments);
+        }
+      } else {
+        const name = sel.name.value;
+        if (parent === query && (name === "node" || name === "nodes")) {
+          hasCheck = true;
+          if (name === "nodes" && sel.arguments?.some((a) => hasVariable(a.value))) hasVar = true;
+        } else if (job && sel.selectionSet) {
+          const field: GraphQLField<unknown, unknown> | undefined = parent.getFields()[name];
+          const type: GraphQLNamedType | undefined = field ? getNamedType(field.type) : undefined;
+          if (isObjectType(type) && (parent === mutation || type === job || type === query)) {
+            const visitKey = `${type.name}:${sel.loc?.start ?? ""}:${sel.loc?.end ?? ""}`;
+            if (!visited.has(visitKey)) {
+              visited.add(visitKey);
+              scan(type, sel.selectionSet, new Set());
+            }
+          }
+        }
+      }
+    }
+  };
+
+  scan(root, op.selectionSet, new Set());
+  if (!hasCheck) return { mode: "none" };
+  if (hasVar) return { mode: "dynamic" };
+  const error = nodeIdsError(schema, document, operationName, {});
+  return { mode: "static", error: error ? { message: error.message, extensions: error.extensions as Record<string, unknown> } : null };
+}
+
+function memoizedNodeIdsError(schema: GraphQLSchema, document: DocumentNode, operationName: string | null, variables: Record<string, unknown>) {
+  const plan = derived(schema, document, "admin-node-ids", operationName, () => planAdminNodeIds(schema, document, operationName));
+  if (plan.mode === "none") return null;
+  if (plan.mode === "static") {
+    return plan.error ? { message: plan.error.message, extensions: { ...plan.error.extensions } } : null;
+  }
+  return nodeIdsError(schema, document, operationName, variables);
+}
 
 export type AdminGraphqlDeps = {
   runtime: GovRuntime;
@@ -99,6 +187,7 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
       return c.json({ errors: [{ message: "A query attribute must be specified and must be a string." }] }, 400);
     }
 
+    const { adminFieldResolver, adminGraphqlSchema } = await loadSchemaModule();
     const schema = await adminGraphqlSchema();
     let checked;
     try {
@@ -117,7 +206,7 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
       return c.json({ errors: badVariables.map(variableErrorBody) });
     }
 
-    const tooManyIds = nodeIdsError(schema, document, operationName, variables);
+    const tooManyIds = memoizedNodeIdsError(schema, document, operationName, variables);
     if (tooManyIds) return c.json({ errors: [tooManyIds] });
 
     // Structural safety bounds (depth and expanded nodes) before cost reservation.
@@ -144,7 +233,7 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
     }
 
     const ctx = createAdminGraphqlCtx(db, orgId, credential, deps.runtime, c, deps.orderStatus, deps.bulkSigning);
-    const result = await execute({
+    const runExecute = () => execute({
       schema,
       document,
       variableValues: variables,
@@ -152,6 +241,9 @@ export function adminGraphqlRoutes(db: Db, deps: AdminGraphqlDeps): Hono {
       contextValue: ctx,
       fieldResolver: adminFieldResolver,
     });
+    const result = await (getOperationAST(document, operationName)?.operation === "query"
+      ? withReadOnlyOrgTx(db, orgId, runExecute)
+      : runExecute());
 
     // A query stopped for what its lists returned is charged what it asked for: the work was done.
     const overCount = listValuesError(ctx, MAX_LIST_VALUES.admin, document, operationName, "Idempotency-Key");

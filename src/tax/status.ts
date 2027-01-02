@@ -4,8 +4,8 @@
 // A port with two adapters, and one contract (status.test.ts runs it against both):
 //   stripeTaxStatus(secretKey)  reads GET /v1/tax/settings and GET /v1/tax/registrations through stripe-node
 //   notConfigured               the answer when no Stripe key is set: { configured: false }
-import Stripe from "stripe";
-import { type CallOptions, stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
+import type Stripe from "stripe";
+import { type CallOptions, loadStripe, stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
 
 export type TaxRegistration = {
   id: string;
@@ -53,10 +53,12 @@ const LIMIT = 100;
 /** `overrides` is for tests that point the client at a server of their own. */
 export function stripeTaxStatus(secretKey: string, overrides: StripePortOptions = {}): TaxStatusPort {
   const { config, scope } = stripeOptions(overrides);
-  const stripe = new Stripe(secretKey, config);
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => new StripeCtor(secretKey, config));
   return {
     async read(options) {
       try {
+        const stripe = await getStripe();
         const request = { ...scope, ...(options && { timeout: options.timeoutMs, maxNetworkRetries: options.retries }) };
         const [settings, registrations] = await Promise.all([stripe.tax.settings.retrieve({}, request), stripe.tax.registrations.list({ limit: LIMIT }, request)]);
         return {

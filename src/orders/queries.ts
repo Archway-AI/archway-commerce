@@ -13,7 +13,7 @@ import { displayCurrentTotal } from "./edit.ts";
 import { keptReturnFees, shopifyTotalMinor, shopifyTotalSql } from "./imported-refunds.ts";
 import { outstanding } from "./edit-balance.ts";
 import { negateMinor, sumMinor } from "../money/money.ts";
-import { lineStates } from "./state.ts";
+import { returnCapacity } from "../returns/packages.ts";
 import { latestAssessment, assessmentView } from "./risk.ts";
 import { fenceView } from "./fence.ts";
 import { editsOf, fulfillmentOrdersOf, fulfillmentsOf } from "./views.ts";
@@ -256,17 +256,18 @@ export async function listOrders(db: Queryable, orgId: string, opts: ListOptions
 
   const rows = await db.select().from(orders).where(and(...where)).orderBy(...orderBy).limit(limit + 1);
   const page = rows.slice(0, limit);
-  const counts = page.length
-    ? await db.select({ orderId: orderLines.orderId, n: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int` }).from(orderLines)
-      .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, page.map((o) => o.id)))).groupBy(orderLines.orderId)
-    : [];
-  const byOrder = new Map(counts.map((c) => [c.orderId, c]));
-  // The customer's name for the list (a person's name, or null: the admin then says "No customer"), one lookup for the page.
   const customerIds = [...new Set(page.map((o) => o.customerId).filter((id): id is string => id !== null))];
-  const people = customerIds.length
-    ? await db.select({ id: customers.id, first: customers.firstName, last: customers.lastName }).from(customers)
-      .where(and(eq(customers.orgId, orgId), inArray(customers.id, customerIds)))
-    : [];
+  const [counts, people] = await Promise.all([
+    page.length
+      ? db.select({ orderId: orderLines.orderId, n: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int` }).from(orderLines)
+        .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, page.map((o) => o.id)))).groupBy(orderLines.orderId)
+      : Promise.resolve([]),
+    customerIds.length
+      ? db.select({ id: customers.id, first: customers.firstName, last: customers.lastName }).from(customers)
+        .where(and(eq(customers.orgId, orgId), inArray(customers.id, customerIds)))
+      : Promise.resolve([]),
+  ]);
+  const byOrder = new Map(counts.map((c) => [c.orderId, c]));
   const nameOf = new Map(people.map((p) => [p.id, [p.first, p.last].filter(Boolean).join(" ") || null]));
   return {
     orders: page.map((o) => ({
@@ -401,8 +402,8 @@ function orderLineImages(db: Queryable, orgId: string, orderId: string) {
 export async function getOrder(db: Queryable, orgId: string, ref: string, { includeLineImages = false }: { includeLineImages?: boolean } = {}) {
   const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), orderFilter(ref)));
   if (!order) throw new OrderQueryError(404, "order not found");
-  const [states, discounts, transactions, refundRows, refundLineRows, [customer], fulfillmentRows, fulfillmentOrderRows, edits, returnRows, purchasedRows, disputeRows, risk, imageRows, shippingLineRows] = await Promise.all([
-    lineStates(db, orgId, order.id),
+  const [capacity, discounts, transactions, refundRows, refundLineRows, [customer], fulfillmentRows, fulfillmentOrderRows, edits, returnRows, purchasedRows, disputeRows, risk, imageRows, shippingLineRows] = await Promise.all([
+    returnCapacity(db, orgId, order.id),
     db.select().from(orderDiscounts).where(and(eq(orderDiscounts.orgId, orgId), eq(orderDiscounts.orderId, order.id))).orderBy(asc(orderDiscounts.code)),
     db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id))).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
     db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id))).orderBy(asc(refunds.createdAt), asc(refunds.id)),
@@ -418,6 +419,7 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
     includeLineImages ? orderLineImages(db, orgId, order.id) : [],
     shippingLinesOfOrder(db, orgId, order.id),
   ]);
+  const { states, free, unshipped } = capacity;
   const imageByLine = new Map(imageRows.map(({ lineId, url }) => [lineId, url]));
   const refundLinesByRefund = new Map<string, (typeof refundLineRows)>();
   for (const rl of refundLineRows) {
@@ -496,18 +498,27 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
     },
     /** The order's shipments (db/0893): one per shipment of a split order. Their prices add up to shippingMinor. */
     shippingLines: shippingLineRows.map(shippingLineView),
-    lines: states.map(({ line: l, ordered, fulfilled, refunded, currentQuantity, remaining, nonFulfillableQuantity, refundableQuantity }) => ({
-      id: l.id, productId: l.productId, variantId: l.variantId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku,
-      ...(includeLineImages ? { imageUrl: imageByLine.get(l.id) ?? null } : {}),
-      quantity: ordered, placedQuantity: l.addedByEditId || l.addedByReturnId ? 0 : l.quantity, fulfilledQuantity: fulfilled, refundedQuantity: refunded,
-      currentQuantity, remainingQuantity: order.status === "cancelled" ? 0 : remaining,
-      nonFulfillableQuantity: order.status === "cancelled" ? Math.max(0, ordered - fulfilled) : nonFulfillableQuantity,
-      refundableQuantity,
-      addedByEdit: l.addedByEditId, addedByReturn: l.addedByReturnId, unitPriceMinor: str(l.unitPriceMinor), discountMinor: str(l.discountMinor), editDiscountMinor: str(l.editDiscountMinor), taxMinor: str(l.taxMinor),
-      requiresShipping: l.requiresShipping, attributes: l.attributes,
-      // A bundle: the parts one unit was sold as (Shopify's line item group), each at its quantity per unit and the quantity this line stands for.
-      components: l.components.map((c) => ({ ...c, totalQuantity: c.quantity * ordered })),
-    })),
+    lines: states.map(({ line: l, ordered, fulfilled, refunded, currentQuantity, remaining, nonFulfillableQuantity, refundableQuantity }) => {
+      const lineRefundable = l.addedByEditId || l.addedByReturnId ? 0 : refundableQuantity;
+      const cancellableQuantity = order.status === "cancelled"
+        ? 0
+        : Math.min(lineRefundable, Math.max(0, unshipped.get(l.id) ?? 0));
+      const returnableQuantity = Math.min(lineRefundable, Math.max(0, free.get(l.id) ?? 0));
+      return {
+        id: l.id, productId: l.productId, variantId: l.variantId, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku,
+        ...(includeLineImages ? { imageUrl: imageByLine.get(l.id) ?? null } : {}),
+        quantity: ordered, placedQuantity: l.addedByEditId || l.addedByReturnId ? 0 : l.quantity, fulfilledQuantity: fulfilled, refundedQuantity: refunded,
+        currentQuantity, remainingQuantity: order.status === "cancelled" ? 0 : remaining,
+        nonFulfillableQuantity: order.status === "cancelled" ? Math.max(0, ordered - fulfilled) : nonFulfillableQuantity,
+        refundableQuantity: lineRefundable,
+        cancellableQuantity,
+        returnableQuantity,
+        addedByEdit: l.addedByEditId, addedByReturn: l.addedByReturnId, unitPriceMinor: str(l.unitPriceMinor), discountMinor: str(l.discountMinor), editDiscountMinor: str(l.editDiscountMinor), taxMinor: str(l.taxMinor),
+        requiresShipping: l.requiresShipping, attributes: l.attributes,
+        // A bundle: the parts one unit was sold as (Shopify's line item group), each at its quantity per unit and the quantity this line stands for.
+        components: l.components.map((c) => ({ ...c, totalQuantity: c.quantity * ordered })),
+      };
+    }),
     fence: await fenceView(db, order),
     fulfillments: fulfillmentRows, fulfillmentOrders: fulfillmentOrderRows, edits, returns: returnRows, risk: risk && assessmentView(risk), timeline,
     discounts: discounts.map((d) => ({ id: d.id, code: d.code, kind: d.kind, percentOff: d.percentOff, amountMinor: str(d.amountMinor) })),
@@ -517,7 +528,7 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
     })),
     refunds: refundRows.map((r) => ({
       id: r.id, amountMinor: str(r.amountMinor), shippingMinor: str(r.shippingMinor), taxMinor: str(r.taxMinor), reason: r.reason,
-      stripeRefundId: r.stripeRefundId, status: r.status, created: iso(r.createdAt),
+      stripeRefundId: r.stripeRefundId, providerRefundId: r.providerRefundId ?? null, giftTransactionId: r.giftTransactionId ?? null, status: r.status, created: iso(r.createdAt),
       refundLineItems: (refundLinesByRefund.get(r.id) ?? []).map((rl) => ({
         lineItemId: rl.orderLineId,
         quantity: rl.quantity,

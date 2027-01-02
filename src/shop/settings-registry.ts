@@ -344,7 +344,7 @@ export const SETTINGS_PAGES = [
       ] },
     ] },
   {
-    id: "api-access", group: "platform", title: "API and MCP access", hint: "API keys, MCP servers and signing keys", href: "/settings/archway/api-access", reads: [SELF("api-access")],
+    id: "api-access", group: "platform", title: "API and MCP access", hint: "API keys, MCP servers and signing keys", href: "/settings/archway/api-access", reads: [SELF("api-access"), "/storefront-token"],
     sections: [
       { title: "Signing keys", description: "Server keys that sign what this store sends. Replacing one invalidates what the old one signed.", fields: [
         { name: "webhooks.signingKey", label: "Webhook signing key", help: "Webhook subscription secrets derive from it.", input: "secret" },

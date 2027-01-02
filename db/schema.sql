@@ -152,7 +152,7 @@ $$;
 
 CREATE FUNCTION base.cm__guard_fraud_evaluation() RETURNS trigger
     LANGUAGE plpgsql
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 BEGIN
   IF (OLD.org_id, OLD.id, OLD.fraud_provider, OLD.fraud_account_id, OLD.mode, OLD.idempotency_key, OLD.hold_until_decision, OLD.created_at)
@@ -2458,7 +2458,7 @@ CREATE FUNCTION base.cm_preorg_paypal_merchant(p_merchant_ref text, p_live boole
 
 CREATE FUNCTION base.cm_preorg_shipping_account_org(p_provider text, p_mode text, p_external_account_id text) RETURNS uuid
     LANGUAGE plpgsql STABLE SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
   DECLARE
     found_org uuid;
@@ -15170,6 +15170,12 @@ CREATE INDEX cm__refunds_order_pi_ix ON base.cm__refunds USING btree (org_id, or
 --
 
 CREATE INDEX cm__refunds_org_created_ix ON base.cm__refunds USING btree (org_id, created_at DESC) WHERE (status = 'succeeded'::text);
+
+--
+-- Name: cm__refunds_paypal_pending_ix; Type: INDEX; Schema: base; Owner: -
+--
+
+CREATE INDEX cm__refunds_paypal_pending_ix ON base.cm__refunds USING btree (org_id, provider_account_id, merchant_account_id, created_at) WHERE ((payment_provider = 'paypal'::text) AND (status = 'pending'::text) AND (provider_refund_id IS NOT NULL));
 
 --
 -- Name: cm__refunds_provider_refund_ux; Type: INDEX; Schema: base; Owner: -

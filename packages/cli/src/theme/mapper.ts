@@ -1,7 +1,4 @@
-// Maps a scanned Shopify theme onto Archway: theme settings become design tokens and checkout theme hints, templates become storefront
-// routes with the Storefront GraphQL query each one needs, and `{% schema %}` blocks become section summaries with Archway field types.
-// Every list is sorted, so the same theme always yields the same plan.
-import { API_VERSION } from "../../../../src/http/api-version.ts";
+import { API_VERSION } from "../constants.ts";
 import { analyzeLiquid, analyzeScript, cmp, lineAt } from "./liquid.ts";
 import type { LiquidAnalysis, ManualItem } from "./liquid.ts";
 import type { Diagnostic, ThemeFile, ThemeScan } from "./scanner.ts";
@@ -16,21 +13,16 @@ const worst = (...values: Readiness[]): Readiness => values.reduce((a, b) => (RA
 export type Citation = { path: string; line: number };
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
-/** Generated file and identifier names. Anything a theme supplies is checked against this before it names a file. */
 export const SLUG = /^[a-z0-9][a-z0-9._-]*$/;
 export function slugOf(name: string): string | null {
   const slug = name.toLowerCase().replace(/\//g, "-");
   return SLUG.test(slug) && !slug.includes("..") ? slug : null;
 }
-/** Section and snippet names as a theme may reference them. */
 const THEME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-// ---- Storefront GraphQL ------------------------------------------------------------------------------------------------------------------
 
 const PRICE = "{ amount currencyCode }";
 const CARD = `id handle title featuredImage { url altText } priceRange { minVariantPrice ${PRICE} }`;
 
-/** The exact documents the scaffold sends to `POST /api/<version>/graphql.json`. Each is validated against src/storefront.schema.graphql in tests. */
 export const STOREFRONT_QUERIES: Record<string, string> = {
   ArticlePage: `query ArticlePage($blog: String!, $handle: String!) { blog(handle: $blog) { handle title articleByHandle(handle: $handle) { id handle title contentHtml publishedAt image { url altText } seo { title description } } } }`,
   BlogPage: `query BlogPage($handle: String!) { blog(handle: $handle) { id handle title articles(first: 20) { nodes { id handle title excerpt publishedAt image { url altText } } } } }`,
@@ -43,18 +35,12 @@ export const STOREFRONT_QUERIES: Record<string, string> = {
   SearchPage: `query SearchPage($query: String!) { search(query: $query, first: 24, types: [PRODUCT]) { nodes { ... on Product { ${CARD} } } } }`,
 };
 
-/**
- * Customer Account API documents for `POST /:shopId/account/customer/api/<version>/graphql`,
- * authenticated with a Customer Account OIDC + PKCE access token (validated against
- * `src/customer/customer-account.schema.graphql`).
- */
 export const CUSTOMER_ACCOUNT_QUERIES: Record<string, string> = {
   CustomerAccountPage: `query CustomerAccountPage { customer { id firstName lastName emailAddress { emailAddress } orders(first: 20) { nodes { id name processedAt } } } }`,
   CustomerAddressesPage: `query CustomerAddressesPage { customer { id defaultAddress { id address1 city zoneCode territoryCode zip } addresses(first: 20) { nodes { id address1 address2 city zoneCode territoryCode zip } } } }`,
   CustomerOrderPage: `query CustomerOrderPage($id: ID!) { order(id: $id) { id name processedAt totalPrice { amount currencyCode } } }`,
 };
 
-/** Where a variable's value comes from: a dynamic route segment, a search parameter, or the visitor's session (loaded client-side). */
 export type VariableSource = { from: "param" | "search" | "session"; name: string };
 export type RouteSpec = {
   path: string;
@@ -69,7 +55,6 @@ export type RouteSpec = {
 };
 
 const param = (name: string): VariableSource => ({ from: "param", name });
-/** Shopify template types (the template name before any `.alternate` suffix) and the route each becomes. */
 export const ROUTES: Record<string, RouteSpec> = {
   "404": { path: "*", nextjs: "app/not-found.tsx", hydrogen: "app/routes/$.tsx", astro: "src/pages/404.astro", query: null, variables: {}, readiness: "auto_mapped" },
   article: { path: "/blogs/[blog]/[handle]", nextjs: "app/blogs/[blog]/[handle]/page.tsx", hydrogen: "app/routes/blogs.$blog.$handle.tsx", astro: "src/pages/blogs/[blog]/[handle].astro", query: "ArticlePage", variables: { blog: param("blog"), handle: param("handle") }, readiness: "auto_mapped" },
@@ -90,11 +75,6 @@ export const ROUTES: Record<string, RouteSpec> = {
   search: { path: "/search", nextjs: "app/search/page.tsx", hydrogen: "app/routes/search.tsx", astro: "src/pages/search.astro", query: "SearchPage", variables: { query: { from: "search", name: "q" } }, readiness: "auto_mapped" },
 };
 
-// ---- Sections ----------------------------------------------------------------------------------------------------------------------------
-
-// Tables keyed by theme-supplied names are Maps, so a name such as `constructor` or `__proto__` never reads an Object.prototype member.
-
-/** Dawn section types that have an Archway landing-page section (src/content/sections/definitions.ts). */
 export const SECTION_MATCHES: ReadonlyMap<string, string> = new Map([
   ["collapsible-content", "section_faq"],
   ["collection-list", "section_collection_list"],
@@ -107,7 +87,6 @@ export const SECTION_MATCHES: ReadonlyMap<string, string> = new Map([
   ["testimonials", "section_testimonials"],
 ]);
 
-/** Shopify setting input types: the Archway metafield type that holds the value, and the TypeScript type of the prop. `null` means no equivalent. */
 export const SETTING_TYPES: ReadonlyMap<string, { archway: string | null; ts: string }> = new Map(Object.entries({
   article: { archway: "metaobject_reference", ts: "string" },
   blog: { archway: "metaobject_reference", ts: "string" },
@@ -139,7 +118,6 @@ export const SETTING_TYPES: ReadonlyMap<string, { archway: string | null; ts: st
   video: { archway: "file_reference", ts: "string" },
   video_url: { archway: "url", ts: "string" },
 } satisfies Record<string, { archway: string | null; ts: string }>));
-/** Sidebar labels in the theme editor, not inputs. */
 const DISPLAY_ONLY = new Set(["header", "paragraph"]);
 
 export type SettingPlan = { id: string; type: string; label: string | null; archwayType: string | null; tsType: string; line: number };
@@ -201,8 +179,6 @@ export type ThemePlan = {
 
 export const STOREFRONT_ENV = ["ARCHWAY_API_BASE_URL", "ARCHWAY_ORG_ID", "ARCHWAY_STOREFRONT_TOKEN"];
 
-// ---- Design tokens -----------------------------------------------------------------------------------------------------------------------
-
 const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const RGB = /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*(?:0|1|0?\.\d{1,4})\s*)?\)$/;
 const FONT_HANDLE = /^([a-z0-9]+(?:_[a-z0-9]+)*)_([nio])([1-9])$/;
@@ -222,7 +198,6 @@ function cssColor(value: unknown): string | null {
   return null;
 }
 
-/** A plain decimal under 100,000. Numbers JavaScript prints in exponent form (`1e-7`, `1e+21`) are refused: they are not CSS lengths. */
 function cssNumber(value: unknown): number | null {
   const n = typeof value === "string" && /^-?\d{1,5}(?:\.\d{1,3})?$/.test(value.trim()) ? Number(value) : value;
   return typeof n === "number" && Number.isFinite(n) && Math.abs(n) < 100_000 && !/[eE]/.test(String(n)) ? n : null;
@@ -330,7 +305,6 @@ function designTokens(files: Map<string, ThemeFile>, diagnostics: Diagnostic[]) 
   return tokens;
 }
 
-/** #RRGGBB upper case, the only colour form the Archway checkout theme accepts. */
 function checkoutHex(value: string): string | undefined {
   if (/^#[0-9a-f]{6}$/.test(value)) return value.toUpperCase();
   if (/^#[0-9a-f]{3}$/.test(value)) return `#${[...value.slice(1)].map((c) => c + c).join("")}`.toUpperCase();
@@ -366,8 +340,6 @@ function checkoutHints(tokens: ThemePlan["designTokens"]): CheckoutHints {
   return hints;
 }
 
-// ---- Templates and sections --------------------------------------------------------------------------------------------------------------
-
 function settingPlans(settings: { id: string; type: string; label: string | null; line: number }[]): SettingPlan[] {
   return settings.filter((s) => !DISPLAY_ONLY.has(s.type)).map((s) => {
     const known = SETTING_TYPES.get(s.type);
@@ -382,7 +354,6 @@ function sortJson(value: unknown): Json {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** Reads an OS 2.0 JSON template or section group: `{ sections: { id: { type, settings, blocks, block_order } }, order: [id] }`. */
 function jsonTemplate(file: ThemeFile, diagnostics: Diagnostic[], manual: ManualItem[]): SectionInstance[] {
   const json = readJson(file, diagnostics);
   if (!isObject(json) || !isObject(json.sections)) {
@@ -440,7 +411,6 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
       manual.push(...analyzeScript(file.path, file.text));
     }
   }
-  // Review items from the file analyses, grouped by file once so each template, section, snippet and layout is a lookup.
   const manualByPath = new Map<string, ManualItem[]>();
   for (const m of manual) {
     const list = manualByPath.get(m.path);
@@ -450,7 +420,6 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
   const manualIn = (path: string): ManualItem[] => manualByPath.get(path) ?? [];
   const renders = (a: LiquidAnalysis | undefined) => [...new Set((a?.references ?? []).map((r) => `${r.kind}:${r.target}`))].sort(cmp);
 
-  // Sections, by the name templates use (`sections/<type>.liquid`).
   const sectionFiles = scan.files.filter((f) => f.dir === "sections" && f.path.endsWith(".liquid"));
   const sectionByType = new Map<string, SectionPlan>();
   const slugs = new Set<string>();
@@ -498,7 +467,6 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     });
   }
 
-  // Templates.
   const routes: RoutePlan[] = [];
   const primaryFiles = new Set<string>();
   for (const file of scan.files.filter((f) => f.dir === "templates" && /\.(?:json|liquid)$/.test(f.path))) {
@@ -573,7 +541,6 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     };
   });
 
-  // Every referenced snippet must exist.
   for (const analysis of analyses.values()) {
     for (const ref of analysis.references) {
       if ((ref.kind === "render" || ref.kind === "include") && !files.has(`snippets/${ref.target}.liquid`)) {

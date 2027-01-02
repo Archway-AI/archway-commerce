@@ -128,6 +128,7 @@ The function competes in the combination pool below as a `shipping` class discou
 `paymentMethods` is the catalogue in `src/checkout/payment-methods.ts`: `card` (Credit card), `paypal`, `venmo`, `apple_pay` and `google_pay`. Each `id` is `gid://shopify/PaymentCustomizationPaymentMethod/<key>`. The result is kept on the prepared checkout as `paymentMethods`.
 
 - The Braintree page offers its methods (card, PayPal, Venmo) in the function's order, without the hidden ones. Fastlane is offered only while the card is.
+- The PayPal-primary checkout applies payment customizations to its funding options (`paypal` and `venmo`) using the persisted checkout `paymentSelection`.
 - The Adyen page offers its express wallets (Apple Pay, Google Pay, PayPal) in the function's order, without the hidden ones.
 - A `hide` applies across every placement: `placements` is validated but does not narrow it.
 - A `rename` is recorded in the result and the function's run output, but the Braintree and Adyen pages render each method by its key, so the custom label is not shown there.
@@ -190,6 +191,6 @@ Archway makes these deliberate departures from Shopify's full Functions platform
 
 1. Guest modules use the WASI preview1 stdin and stdout JSON protocol (matching Rust `wasm32-wasip1` and Javy-compiled Shopify functions) rather than Shopify's newer `shopify_function_wasm_api` custom hostcall ABI.
 2. Cart transforms (`cart.transform.run`) and cart & checkout validations (`cart.validations.generate.run`) are supported alongside discounts, delivery customizations, and payment customizations. Fulfillment constraint and order routing targets are not supported.
-3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. A Stripe hosted page and a PayPal-primary checkout choose their own methods and ignore payment customizations. An Adyen page loaded again for an open checkout offers its wallets without the customization, because the result is not stored on the checkout row.
+3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. PayPal-primary checkout applies payment customizations to its funding options (`paypal` and `venmo`), while Stripe hosted checkout (`CHECKOUT_UI=hosted`) chooses its own methods on Stripe's hosted page and ignores payment customizations.
 4. With custom shipping profiles, a delivery customization hide and a delivery option discount apply to the shop's own rate ids, not to the combined options the profiles build.
 5. Management is exposed via Admin REST (`/admin/v1/orgs/:orgId/functions`), the Merchant Admin UI (**Settings → Apps → Functions**), and Shopify-compatible Admin GraphQL queries and mutations backed by the same storage and governed executors.

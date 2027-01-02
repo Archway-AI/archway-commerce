@@ -1,8 +1,8 @@
-# Merchant-side parity gaps (updated 26 Dec 2026)
+# Merchant-side parity gaps (updated 31 Dec 2026)
 
 Question: what would a Shopify merchant miss on day one running a store on Archway, in the back of house? Storefront API parity is tracked separately under `conformance/COVERAGE.md`.
 
-Originally audited 6 Dec 2026 at `08c40b0`. This review covers schema `db/0900` (including notifications parity, `db/0871` through `db/0899` parity additions, `archway.app.v1` GitHub-repo apps in `0900`, and the merchant admin UIs). Implementation status and live activation are tracked separately.
+Originally audited 6 Dec 2026 at `08c40b0`. This review covers schema `db/0944` (including notifications parity, `db/0871` through `db/0900` parity additions, `archway.app.v1` GitHub-repo apps in `0900`, `db/0901` through `db/0944` Shopify `2026-10` parity & PostgreSQL 18 forced RLS, and the merchant admin UIs). Implementation status and live activation are tracked separately.
 
 **Status:** done = available through the API and merchant admin where applicable. partial = core capability shipped with documented remaining gaps. missing = not built yet. out = intentionally out of scope (B2B companies, POS, Shopify Flow).
 **Size:** S under a day with no new table, M a few days or a migration, L a sprint or more.
@@ -107,7 +107,7 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 
 **89 baseline rows** · 83 done, 4 partial, 0 missing, 2 out of scope.
 
-## Post-0870 Parity & Extensibility Additions (`db/0871`–`db/0900`)
+## Post-0870 Parity & Extensibility Additions (`db/0871`–`db/0944`)
 
 | Area | Capability | Status | Evidence |
 | --- | --- | --- | --- |
@@ -117,19 +117,21 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Checkout | Post-purchase one-click upsells | done | `db/0882_post_purchase_upsells.sql`, `src/checkout/post-purchase.ts`, `apps/admin/src/app/(admin)/settings/checkout/theme/` (checkout block and post-purchase upsell offer UI) |
 | Email | Resend/SES bounce & complaint suppressions and triggered notifications | done | `db/0884_email_suppressions_and_triggers.sql`, `src/email/triggers.ts` |
 | Domains & Shipping | Self-serve custom domains & Archway Shipping wallet | done | `db/0885_self_serve_domains_and_wallet.sql` |
-| Functions | Expanded Wasm function targets (shipping discounts, delivery & payment customizations) | done | `db/0886_functions_expanded_targets.sql`, `docs/functions.md` |
-| International | Multi-language translations | done | `db/0887_translations.sql` |
+| Functions | Expanded 8-target Wasm Functions (discounts, cart transforms, validations, delivery & payment customizations, app UI metadata) | done | `db/0886_functions_expanded_targets.sql`, `db/0933`–`db/0939`, `docs/functions.md` |
+| International | Multi-language translations (including metafield translations) | done | `db/0887_translations.sql`, `db/0916_metafield_translations.sql` |
 | Channels | Sales channels & catalog publications | done | `db/0888_sales_channels_publications.sql` |
 | Analytics | Custom reports builder | done | `db/0889_custom_reports.sql` |
 | Products | Digital downloads | done | `db/0890_digital_downloads.sql`, `docs/digital-downloads.md` |
 | Discovery | Search merchandising & back-in-stock waitlists | done | `db/0891_search_merchandising.sql`, `db/0892_back_in_stock_waitlist.sql` |
-| Fulfillment | Split shipping & carrier inbound webhooks | done | `db/0893_split_shipping.sql`, `db/0896_fulfillment_carrier_inbound.sql` |
-| API & Bulk | Shopify `2026-10` Bulk Operations | done | `db/0894_bulk_operations.sql` |
-| Orders | Pre-orders, deposits & deferred balance collection | done | `db/0895_preorder_deposits.sql`, `src/orders/deferred-balance.ts` |
-| Operations | Scheduled store backups & high-scale Admin/hot-path indexes | done | `db/0876`–`db/0881`, `db/0897_store_backups.sql`, `db/0898`, `db/0899` |
+| Fulfillment | Split shipping, inbound shipments & carrier inbound webhooks | done | `db/0893_split_shipping.sql`, `db/0896_fulfillment_carrier_inbound.sql`, `db/0907`–`db/0908` |
+| API & Bulk | Shopify `2026-10` Bulk Operations & saved searches | done | `db/0894_bulk_operations.sql`, `db/0914_saved_searches.sql` |
+| Orders | Pre-orders, deposits, manual payment terms & deferred balance collection | done | `db/0895_preorder_deposits.sql`, `db/0925`–`db/0926`, `src/orders/deferred-balance.ts` |
+| Returns | Reverse deliveries, return dispositions, cancellations & inspection resolution | done | `db/0906`, `db/0927`–`db/0932` |
+| Taxonomy & Metafields | Standard product taxonomy hierarchy, attributes, category constraints & standard metafield templates | done | `db/0940`–`db/0943` |
+| Operations & Security | Scheduled store backups, high-scale indexes, config receipts & PostgreSQL 18 `base.archway_org_id()` forced RLS with table comments | done | `db/0876`–`db/0881`, `db/0897`–`db/0899`, `db/0901`, `db/0944_rls_org_helper_and_table_comments.sql` |
 | Apps | Zero-marketplace GitHub-repo apps (`archway.app.v1`) with SHA-pinned upgrades & atomic cascade uninstall | done | `db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-install.ts`, `docs/apps.md` |
 
-## Remaining concrete gaps (26 Dec 2026)
+## Remaining concrete gaps (31 Dec 2026)
 
 1. **Live vendor checks & Phase 1 adapter gating.** Phase 1 enables **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** by default. All other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos) are gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` until verified via `scripts/verify-vendor-sandboxes.ts` with approved sandbox credentials; shipping BYOK preview adapters (ShipEngine, EasyPost, ShipBob, ShipStation) likewise require live merchant sandbox verification. For [Archway Shipping](../archway-shipping.md), confirm the referral account response and signed webhook routing.
 2. **Payment activation.** Obtain staging sign-off for [Connect, manual capture, and 3DS verification](../payments-wave4-connect-capture-3ds-adr.md) and verify the applicable live seller, wallet, and dispute flows in the [express checkout and PayPal verification checklist](../payments-wave5-express-paypal-polish-adr.md) before rollout.

@@ -6,7 +6,7 @@ import type { Params } from "../governance/port.ts";
 import { personOnly } from "../governance/person-only.ts";
 import type { Executors } from "../governance/run.ts";
 import { installFunctionInput } from "./admin-input.ts";
-import { installFunction, setFunctionEnabled } from "./store.ts";
+import { deleteFunction, installFunction, setFunctionEnabled } from "./store.ts";
 
 const body = (p: Params) => object(p.body ?? {}, "body");
 const id = (p: Params) => uuid(p.id, "id");
@@ -20,5 +20,6 @@ export function functionExecutors(write: Write): Executors {
     })),
     "cm.function.enable": write(200, (tx, org, p) => setFunctionEnabled(tx, org, id(p), version(p), true)),
     "cm.function.disable": write(200, (tx, org, p) => setFunctionEnabled(tx, org, id(p), version(p), false)),
+    "cm.function.delete": write(200, (tx, org, p) => deleteFunction(tx, org, id(p), p.expectedVersion === undefined ? undefined : version(p))),
   };
 }

@@ -12,7 +12,6 @@ import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
 import type { ShellProps } from "@archwayai/ui/shell";
 
 import { requestLeave } from "./save-bar.tsx";
-import { TooltipProvider } from "./ui/tooltip.tsx";
 import { FrameSlotsProvider, type PageNotice, type FramePageState } from "./frame-page.tsx";
 import { SettingsReturnProvider, useSettingsReturnHref } from "./settings-return.tsx";
 import { useConsoleFrame, type ConsoleFrameState } from "../lib/console-frame.ts";
@@ -346,71 +345,69 @@ function AdminShellFrame({
       };
 
   return (
-    <TooltipProvider>
-      <FrameSlotsProvider setNotice={setNotice} actions={actions} badges={badges} setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore} storeStatusLoading={consoleFrame === "loading"}>
-        <LargeCounts.Provider value={{
-          ...(ordersBadge === "999+" ? { "/orders": `${formatInt(openOrdersCount)} open unfulfilled orders` } : {}),
-          ...(approvalsBadge === "999+" ? { [PENDING_APPROVALS]: `${formatInt(pendingApprovalsCount)} pending approvals` } : {}),
-        }}>
-        <AppFrame
-          {...(notice && !isShadowStore && !notice.onDismiss ? { notice: { ...notice, text: [notice.lead, notice.text].filter(Boolean).join(" ") } } : {})}
-          appSlug="commerce"
-          appName="Commerce"
-          console={consoleFrame}
-          nav={frameNav}
-          {...(consoleFrame === "loading" ? {} : { organizationName: organizationName ?? storeName })}
-          title={tab && parent && pathname !== "/subscriptions" ? parent.label : bar.title}
-          actions={{ content: <div ref={setActions} className="flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden" /> }}
-          titleBadge={<>
-            <div ref={setBadges} className="flex flex-wrap items-center gap-2 empty:hidden" />
-            {/* Console can answer after someone has aimed at a page action. Keep the switch beside the title. */}
-            {picker && showPicker && (
-              <button type="button" className="aui-frame-button max-sm:px-2!" aria-label={picker.label} title={picker.label} onClick={picker.onSelect}>
-                <span className="sm:hidden">Switch store</span>
-                <span className="hidden sm:inline">{picker.label}</span>
-              </button>
-            )}
-          </>}
-          {...(tab ? { tabs: { pages, currentId: tab.id } } : {})}
-          {...(!tab && bar.back ? { back: bar.back } : {})}
-          {...(showStore ? { store: {
-            kind: "fixed" as const, name: activeConsoleStore?.name ?? storeName, host: activeConsoleStore?.host ?? "archway",
-          } } : {})}
-          search={{
-            label: "Search Commerce",
-            shortcut: "⌘K",
-            groups: [{ heading: "Commerce search · First 50 each for returns, transfers, pages and posts", onSearchApp: search }],
-          }}
-          {...(pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
-          account={{
-            name: resolveAccountDisplayName(accountName),
-            ...(accountEmail ? { email: accountEmail } : {}),
-            theme,
-            items: [
-              ...(storeAction ? [{ ...storeAction, icon: "store" as const }] : []),
-              { label: "Sign out", icon: "arrow", onSelect: () => requestLeave(() => signOutForm.current?.requestSubmit()) },
-            ],
-          }}
-          LinkComponent={FrameLink}
-          mainId="admin-main"
-        >
-          {inSettings && !phone && !bar.back && <PageActions back={null} />}
-          {isShadowStore === null && consoleFrame !== "loading" && (
-            <PageWarning
-              lead="Store status unknown"
-              text={consoleFrame === "unavailable"
-                ? "Actions may be live. Reload when Console is back and check the store before making changes."
-                : "Actions may be live. Verify the store in Console before proceeding."}
-            />
+    <FrameSlotsProvider setNotice={setNotice} actions={actions} badges={badges} setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore} storeStatusLoading={consoleFrame === "loading"}>
+      <LargeCounts.Provider value={{
+        ...(ordersBadge === "999+" ? { "/orders": `${formatInt(openOrdersCount)} open unfulfilled orders` } : {}),
+        ...(approvalsBadge === "999+" ? { [PENDING_APPROVALS]: `${formatInt(pendingApprovalsCount)} pending approvals` } : {}),
+      }}>
+      <AppFrame
+        {...(notice && !isShadowStore && !notice.onDismiss ? { notice: { ...notice, text: [notice.lead, notice.text].filter(Boolean).join(" ") } } : {})}
+        appSlug="commerce"
+        appName="Commerce"
+        console={consoleFrame}
+        nav={frameNav}
+        {...(consoleFrame === "loading" ? {} : { organizationName: organizationName ?? storeName })}
+        title={tab && parent && pathname !== "/subscriptions" ? parent.label : bar.title}
+        actions={{ content: <div ref={setActions} className="flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden" /> }}
+        titleBadge={<>
+          <div ref={setBadges} className="flex flex-wrap items-center gap-2 empty:hidden" />
+          {/* Console can answer after someone has aimed at a page action. Keep the switch beside the title. */}
+          {picker && showPicker && (
+            <button type="button" className="aui-frame-button max-sm:px-2!" aria-label={picker.label} title={picker.label} onClick={picker.onSelect}>
+              <span className="sm:hidden">Switch store</span>
+              <span className="hidden sm:inline">{picker.label}</span>
+            </button>
           )}
-          {isShadowStore && <PageWarning lead="Test store" text="Live emails, shipments and events are paused." />}
-          {notice && (isShadowStore || notice.onDismiss) && <PageWarning {...notice} />}
-          {children}
-        </AppFrame>
-        </LargeCounts.Provider>
-        <form ref={signOutForm} method="post" action={signOutAction} hidden />
-      </FrameSlotsProvider>
-    </TooltipProvider>
+        </>}
+        {...(tab ? { tabs: { pages, currentId: tab.id } } : {})}
+        {...(!tab && bar.back ? { back: bar.back } : {})}
+        {...(showStore ? { store: {
+          kind: "fixed" as const, name: activeConsoleStore?.name ?? storeName, host: activeConsoleStore?.host ?? "archway",
+        } } : {})}
+        search={{
+          label: "Search Commerce",
+          shortcut: "⌘K",
+          groups: [{ heading: "Commerce search · First 50 each for returns, transfers, pages and posts", onSearchApp: search }],
+        }}
+        {...(pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
+        account={{
+          name: resolveAccountDisplayName(accountName),
+          ...(accountEmail ? { email: accountEmail } : {}),
+          theme,
+          items: [
+            ...(storeAction ? [{ ...storeAction, icon: "store" as const }] : []),
+            { label: "Sign out", icon: "arrow", onSelect: () => requestLeave(() => signOutForm.current?.requestSubmit()) },
+          ],
+        }}
+        LinkComponent={FrameLink}
+        mainId="admin-main"
+      >
+        {inSettings && !phone && !bar.back && <PageActions back={null} />}
+        {isShadowStore === null && consoleFrame !== "loading" && (
+          <PageWarning
+            lead="Store status unknown"
+            text={consoleFrame === "unavailable"
+              ? "Actions may be live. Reload when Console is back and check the store before making changes."
+              : "Actions may be live. Verify the store in Console before proceeding."}
+          />
+        )}
+        {isShadowStore && <PageWarning lead="Test store" text="Live emails, shipments and events are paused." />}
+        {notice && (isShadowStore || notice.onDismiss) && <PageWarning {...notice} />}
+        {children}
+      </AppFrame>
+      </LargeCounts.Provider>
+      <form ref={signOutForm} method="post" action={signOutAction} hidden />
+    </FrameSlotsProvider>
   );
 }
 

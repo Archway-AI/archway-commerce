@@ -24,31 +24,69 @@ export function refundPlansOf({ db, orgId }: { db: Queryable; orgId: string }, o
  * when it was asked, and the return's line quantities. A refund made some other way has none.
  */
 type ReturnRefund = { requestId: string; requestedMinor: bigint; lines: Record<string, string>; returnedQuantity: Map<string, number> };
-export async function returnRefundsOf(ctx: { db: Queryable; orgId: string }, orderId: string, rows: RefundRow[], plans: { requestId: string }[]): Promise<{
-  links: Map<string, string>; allocations: ReturnRefund[];
-}> {
-  const links = new Map<string, string>();
-  const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])];
-  if (!ids.length) return { links, allocations: [] };
-  const requests = await ctx.db.select({ id: govRequests.id, returnId: returns.id, params: govRequests.params, lines: govRequests.returnLineAmounts }).from(govRequests)
-    .innerJoin(returns, and(eq(returns.orgId, govRequests.orgId), eq(returns.orderId, orderId),
-      sql`${returns.id}::text = ${govRequests.params} ->> 'returnId'`))
-    .where(and(eq(govRequests.orgId, ctx.orgId), inArray(govRequests.id, ids), eq(govRequests.action, "cm.payment.refund")));
-  const found = requests.flatMap((r) => {
-    links.set(r.id, r.returnId);
+export type OrderReturnRefunds = { links: Map<string, string>; allocations: ReturnRefund[] };
+
+export async function returnRefundsByOrderIds(
+  db: Queryable,
+  orgId: string,
+  idsByOrder: ReadonlyMap<string, readonly string[]>,
+): Promise<Map<string, OrderReturnRefunds>> {
+  const allowedByOrder = new Map<string, Set<string>>();
+  const allIds = new Set<string>();
+  for (const [orderId, ids] of idsByOrder) {
+    if (!ids.length) continue;
+    const set = new Set(ids);
+    allowedByOrder.set(orderId, set);
+    for (const id of set) allIds.add(id);
+  }
+  const out = new Map<string, OrderReturnRefunds>();
+  if (!allIds.size) return out;
+  const orderIds = [...allowedByOrder.keys()];
+  const requests = await db.select({
+    orderId: returns.orderId, id: govRequests.id, returnId: returns.id, params: govRequests.params, lines: govRequests.returnLineAmounts,
+  }).from(govRequests)
+    .innerJoin(returns, and(
+      eq(returns.orgId, govRequests.orgId),
+      inArray(returns.orderId, orderIds),
+      sql`${returns.id}::text = ${govRequests.params} ->> 'returnId'`,
+    ))
+    .where(and(eq(govRequests.orgId, orgId), inArray(govRequests.id, [...allIds]), eq(govRequests.action, "cm.payment.refund")));
+  const byOrder = new Map<string, { links: Map<string, string>; found: { id: string; returnId: string; requestedMinor: bigint; lines: Record<string, string> }[] }>();
+  const returnIds = new Set<string>();
+  for (const r of requests) {
+    if (!allowedByOrder.get(r.orderId)?.has(r.id)) continue;
+    let bucket = byOrder.get(r.orderId);
+    if (!bucket) byOrder.set(r.orderId, (bucket = { links: new Map(), found: [] }));
+    bucket.links.set(r.id, r.returnId);
     const params = r.params as { amountMinor?: unknown };
-    return typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length
-      ? [{ id: r.id, returnId: r.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines }] : [];
-  });
-  if (!found.length) return { links, allocations: [] };
-  const returned = await ctx.db.select({ returnId: returnLines.returnId, orderLineId: returnLines.orderLineId, quantity: returnLines.quantity }).from(returnLines)
-    .where(and(eq(returnLines.orgId, ctx.orgId), eq(returnLines.orderId, orderId), inArray(returnLines.returnId, found.map((f) => f.returnId))));
-  const allocations = found.map((f) => {
-    const returnedQuantity = new Map<string, number>();
-    for (const l of returned) if (l.returnId === f.returnId) returnedQuantity.set(l.orderLineId, (returnedQuantity.get(l.orderLineId) ?? 0) + l.quantity);
-    return { requestId: f.id, requestedMinor: f.requestedMinor, lines: f.lines, returnedQuantity };
-  });
-  return { links, allocations };
+    if (typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length) {
+      bucket.found.push({ id: r.id, returnId: r.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines });
+      returnIds.add(r.returnId);
+    }
+  }
+  const returned = returnIds.size
+    ? await db.select({ returnId: returnLines.returnId, orderLineId: returnLines.orderLineId, quantity: returnLines.quantity })
+      .from(returnLines)
+      .where(and(eq(returnLines.orgId, orgId), inArray(returnLines.orderId, orderIds), inArray(returnLines.returnId, [...returnIds])))
+    : [];
+  const returnedByReturn = Map.groupBy(returned, (l) => l.returnId);
+  for (const [oid, bucket] of byOrder) {
+    const allocations = bucket.found.map((f) => {
+      const returnedQuantity = new Map<string, number>();
+      for (const l of returnedByReturn.get(f.returnId) ?? []) {
+        returnedQuantity.set(l.orderLineId, (returnedQuantity.get(l.orderLineId) ?? 0) + l.quantity);
+      }
+      return { requestId: f.id, requestedMinor: f.requestedMinor, lines: f.lines, returnedQuantity };
+    });
+    out.set(oid, { links: bucket.links, allocations });
+  }
+  return out;
+}
+
+export async function returnRefundsOf(ctx: { db: Queryable; orgId: string }, orderId: string, rows: RefundRow[], plans: { requestId: string }[]): Promise<OrderReturnRefunds> {
+  const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])];
+  if (!ids.length) return { links: new Map(), allocations: [] };
+  return (await returnRefundsByOrderIds(ctx.db, ctx.orgId, new Map([[orderId, ids]]))).get(orderId) ?? { links: new Map(), allocations: [] };
 }
 
 /**
