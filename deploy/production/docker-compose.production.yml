@@ -14,7 +14,7 @@ name: archway-commerce-prod
 
 services:
   app:
-    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-0.1.0-beta.13}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG}}}"
     restart: unless-stopped
     stop_grace_period: 30s
     security_opt:
@@ -121,7 +121,7 @@ services:
       - commerce_internal
 
   admin:
-    image: "${ARCHWAY_ADMIN_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-0.1.0-beta.13}}}"
+    image: "${ARCHWAY_ADMIN_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ADMIN_IMAGE or COMMERCE_IMAGE_TAG}}}"
     depends_on:
       app:
         condition: service_healthy
@@ -160,7 +160,7 @@ services:
       - commerce_internal
 
   cron:
-    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-0.1.0-beta.13}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG}}}"
     command: ["node", "scripts/docker-cron.ts"]
     depends_on:
       app:

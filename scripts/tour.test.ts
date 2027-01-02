@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { rewriteLoopbackRequestUrl } from "../examples/tour.ts";
 
 const TOUR_SCRIPT = fileURLToPath(new URL("../examples/tour.ts", import.meta.url));
 const CART_CHECKOUT_SCRIPT = fileURLToPath(new URL("../examples/storefront-graphql/cart-checkout.ts", import.meta.url));
@@ -22,7 +23,8 @@ type MockMode =
   | "admin_wrong_order"
   | "admin_null_financial_status"
   | "refund_mismatch"
-  | "refund_stays_paid";
+  | "refund_stays_paid"
+  | "loopback_public_port";
 
 type MockServerHandle = {
   baseUrl: string;
@@ -55,6 +57,7 @@ async function startMockEngine(
 ): Promise<MockServerHandle> {
   const requests: MockServerHandle["requests"] = [];
   let baseUrl = "";
+  const publicOrigin = () => (mode === "loopback_public_port" ? "http://127.0.0.1:1" : baseUrl);
   const cartToken = "c1-tour-token";
   const cartKey = "c1-tour-key";
   const confirmToken = "signed_review_token_abc123";
@@ -101,7 +104,7 @@ async function startMockEngine(
     const due = Math.max(0, totalWithShipping - amountUsed);
     return {
       id: `gid://shopify/Cart/${cartToken}?key=${cartKey}`,
-      checkoutUrl: `${baseUrl}/checkouts/cn/${cartToken}?key=${cartKey}`,
+      checkoutUrl: `${publicOrigin()}/checkouts/cn/${cartToken}?key=${cartKey}`,
       totalQuantity: 1,
       cost: {
         subtotalAmount: { amount: subtotal.toFixed(1), currencyCode: "CAD" },
@@ -309,7 +312,7 @@ async function startMockEngine(
       const contentType = String(req.headers["content-type"] ?? "");
       const raw = await readBody(req);
       requests.push({ method, path, origin, contentType });
-      if (origin !== baseUrl) {
+      if (origin !== publicOrigin()) {
         res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
         res.end("<p>Forbidden</p>");
         return;
@@ -326,7 +329,7 @@ async function startMockEngine(
         res.end();
         return;
       }
-      res.writeHead(303, { location: `${baseUrl}/orders/thanks?session_id=free_tour_checkout_1` });
+      res.writeHead(303, { location: `${publicOrigin()}/orders/thanks?session_id=free_tour_checkout_1` });
       res.end();
       return;
     }
@@ -792,6 +795,48 @@ describe("examples/tour.ts", () => {
       assert.match(staysPaid.stderr, /left displayFinancialStatus="PAID" \(expected "REFUNDED"\)/);
     } finally {
       await staysPaidMock.close();
+    }
+  });
+
+  test("rewrites only loopback checkout origins to apiUrl (supporting custom host COMMERCE_PORT inside Docker) and never alters non-loopback origins", async () => {
+    const apiLoopback = new URL("http://127.0.0.1:4318");
+    assert.equal(
+      rewriteLoopbackRequestUrl(new URL("http://127.0.0.1:4399/checkouts/cn/c1?key=k#frag"), apiLoopback).toString(),
+      "http://127.0.0.1:4318/checkouts/cn/c1?key=k#frag",
+    );
+    assert.equal(
+      rewriteLoopbackRequestUrl(new URL("http://localhost:4399/orders/thanks?session_id=free_1"), apiLoopback).toString(),
+      "http://127.0.0.1:4318/orders/thanks?session_id=free_1",
+    );
+    assert.equal(
+      rewriteLoopbackRequestUrl(new URL("http://[::1]:4399/checkouts/cn/c1"), apiLoopback).toString(),
+      "http://127.0.0.1:4318/checkouts/cn/c1",
+    );
+    assert.equal(
+      rewriteLoopbackRequestUrl(new URL("https://checkout.shop.example/checkouts/cn/c1?key=k"), apiLoopback).toString(),
+      "https://checkout.shop.example/checkouts/cn/c1?key=k",
+      "must never rewrite non-loopback checkout origins",
+    );
+    assert.equal(
+      rewriteLoopbackRequestUrl(new URL("http://127.0.0.1:4399/checkouts/cn/c1"), new URL("https://api.shop.example")).toString(),
+      "http://127.0.0.1:4399/checkouts/cn/c1",
+      "must never rewrite when apiUrl is non-loopback",
+    );
+
+    const mock = await startMockEngine("loopback_public_port");
+    try {
+      const run = await runScript(TOUR_SCRIPT, [], {
+        ARCHWAY_API_URL: mock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /4\. Checkout\s+\$0 order placed \(#1042\)/);
+      assert.match(run.stdout, /Thank-you URL http:\/\/127\.0\.0\.1:1\/orders\/thanks\?session_id=free_tour_checkout_1/);
+      const postReq = mock.requests.find((r) => r.method === "POST" && r.path.endsWith("/complete"));
+      assert.equal(postReq?.origin, "http://127.0.0.1:1");
+      assert.ok(mock.requests.some((r) => r.method === "GET" && r.path === "/orders/thanks"));
+    } finally {
+      await mock.close();
     }
   });
 });

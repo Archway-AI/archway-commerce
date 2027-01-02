@@ -287,6 +287,23 @@ function toMicros(amount: string): bigint {
   return BigInt(m[1]!) * MONEY_SCALE + BigInt((m[2] ?? "").padEnd(6, "0"));
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+/** Rewrites only loopback checkout origins (for example host-mapped ports inside Docker) to the reachable loopback API origin. */
+export function rewriteLoopbackRequestUrl(target: URL, apiOriginUrl: URL): URL {
+  if (
+    target.origin !== apiOriginUrl.origin &&
+    isLoopbackHost(target.hostname) &&
+    isLoopbackHost(apiOriginUrl.hostname)
+  ) {
+    return new URL(`${target.pathname}${target.search}${target.hash}`, apiOriginUrl.origin);
+  }
+  return target;
+}
+
 async function main(): Promise<void> {
   const { values: cli } = parseArgs({
     args: process.argv.slice(2),
@@ -303,6 +320,7 @@ async function main(): Promise<void> {
   const refundOrder = Boolean(cli.refund || cli.cleanup);
 
   const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
+  const apiOriginUrl = new URL(apiUrl);
   const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
   const storefrontToken = process.env.ARCHWAY_STOREFRONT_TOKEN ?? "prototype-not-a-secret";
   const rawAdminKey = process.env.ARCHWAY_OWNER_KEY ?? process.env.ARCHWAY_ADMIN_KEY;
@@ -522,8 +540,9 @@ async function main(): Promise<void> {
     );
   }
 
-  const checkoutOrigin = new URL(cart.checkoutUrl).origin;
-  const reviewRes = await fetch(cart.checkoutUrl, {
+  const checkoutUrl = new URL(cart.checkoutUrl);
+  const checkoutOrigin = checkoutUrl.origin;
+  const reviewRes = await fetch(rewriteLoopbackRequestUrl(checkoutUrl, apiOriginUrl), {
     method: "GET",
     redirect: "manual",
     headers: { accept: "text/html" },
@@ -551,7 +570,7 @@ async function main(): Promise<void> {
     throw new Error(`Refusing to submit review confirmation form to cross-origin URL ${actionUrl.origin} (expected ${checkoutOrigin})`);
   }
 
-  const confirmRes = await fetch(actionUrl.toString(), {
+  const confirmRes = await fetch(rewriteLoopbackRequestUrl(actionUrl, apiOriginUrl), {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -581,7 +600,9 @@ async function main(): Promise<void> {
   }
 
   const thanksUrl = target.toString();
-  const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
+  const thanksRes = await fetch(rewriteLoopbackRequestUrl(target, apiOriginUrl), {
+    headers: { accept: "text/html" },
+  });
   if (!thanksRes.ok) {
     throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
   }
@@ -686,9 +707,11 @@ async function main(): Promise<void> {
   }
 }
 
-try {
-  await main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

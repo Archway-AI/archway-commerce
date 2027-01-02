@@ -12,11 +12,14 @@ const DEFAULT_STOREFRONT_TOKEN = "prototype-not-a-secret";
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4321;
 const MAX_GRAPHQL_BODY_BYTES = 64 * 1024;
+const MAX_UPSTREAM_GRAPHQL_BYTES = 2 * 1024 * 1024;
+const MAX_UPSTREAM_MEDIA_BYTES = 10 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 15_000;
 
 const SAFE_API_VERSION = /^\d{4}-\d{2}$/;
+const MAX_DEMO_SEGMENT_LENGTH = 80;
 const SAFE_DEMO_FOLDER = /^[a-z0-9_-]{1,80}$/;
-const SAFE_DEMO_SLUG = /^[a-z0-9_-]{1,80}\.(?:svg|jpg|jpeg|png|webp)$/;
+const SAFE_DEMO_SLUG = /^[a-z0-9_-]+\.(?:svg|jpg|png|webp)$/;
 const SAFE_MEDIA_ORG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_MEDIA_FILE = /^[a-zA-Z0-9_-]{1,120}\.(?:svg|jpg|jpeg|png|webp|avif|gif)$/;
 
@@ -61,6 +64,12 @@ type ValidatedGraphqlBody = {
 class BodyTooLargeError extends Error {
   constructor() {
     super("Request body exceeds maximum allowed size");
+  }
+}
+
+class UpstreamTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Upstream response exceeds ${maxBytes} byte limit`);
   }
 }
 
@@ -127,7 +136,14 @@ export function validateMediaProxyPath(rawPathname: string): string | null {
   const segments = rawPathname.slice("/media/".length).split("/");
   if (segments.length === 3 && segments[0] === "demo") {
     const [, folder, slug] = segments;
-    if (folder && slug && SAFE_DEMO_FOLDER.test(folder) && SAFE_DEMO_SLUG.test(slug)) {
+    if (
+      folder &&
+      slug &&
+      folder.length <= MAX_DEMO_SEGMENT_LENGTH &&
+      slug.length <= MAX_DEMO_SEGMENT_LENGTH &&
+      SAFE_DEMO_FOLDER.test(folder) &&
+      SAFE_DEMO_SLUG.test(slug)
+    ) {
       return `/media/demo/${folder}/${slug}`;
     }
     return null;
@@ -184,12 +200,49 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
   return Buffer.concat(chunks);
 }
 
+async function readBoundedBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new UpstreamTooLargeError(maxBytes);
+  }
+  const body = response.body;
+  if (!body) {
+    return Buffer.alloc(0);
+  }
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new UpstreamTooLargeError(maxBytes);
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total);
+  } catch (err) {
+    if (!(err instanceof UpstreamTooLargeError)) {
+      await reader.cancel().catch(() => {});
+    }
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown, extraHeaders: Record<string, string> = {}): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'",
     ...extraHeaders,
   });
   res.end(body);
@@ -1677,9 +1730,12 @@ a { color: inherit; }
     if (!safe) return null;
     try {
       const parsed = new URL(safe);
+      const pubOrigin = new URL(CONFIG.publicApiUrl).origin;
+      if (parsed.origin !== CONFIG.apiOrigin && parsed.origin !== pubOrigin) {
+        return null;
+      }
       if (parsed.origin === CONFIG.apiOrigin) {
-        const pub = new URL(CONFIG.publicApiUrl);
-        return pub.origin + parsed.pathname + parsed.search + parsed.hash;
+        return pubOrigin + parsed.pathname + parsed.search + parsed.hash;
       }
       return parsed.href;
     } catch {
@@ -1710,7 +1766,7 @@ a { color: inherit; }
   }
 
   function fallbackPlaceholderSvg(label) {
-    const initials = (String(label || "AC").trim().slice(0, 2) || "AC").toUpperCase();
+    const initials = String(label || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 2) || "AC";
     return "data:image/svg+xml," + encodeURIComponent(
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><rect width="400" height="400" fill="#F0F0ED"/><rect x="36" y="36" width="328" height="328" rx="20" fill="#F8F7F5" stroke="#D4D0C8" stroke-width="2"/><text x="200" y="216" text-anchor="middle" font-family="system-ui,sans-serif" font-size="64" font-weight="600" fill="#78716C">' + initials + "</text></svg>"
     );
@@ -2427,6 +2483,7 @@ a { color: inherit; }
       els.checkoutLink.classList.remove("hidden");
       els.checkoutDisabled.classList.add("hidden");
     } else {
+      els.checkoutLink.removeAttribute("href");
       els.checkoutLink.classList.add("hidden");
       els.checkoutDisabled.classList.remove("hidden");
     }
@@ -2648,8 +2705,9 @@ async function handleStorefrontProxy(
     return;
   }
 
-  const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-  if (contentType && !contentType.includes("application/json")) {
+  const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+  const mediaType = contentType.split(";", 1)[0]?.trim() ?? "";
+  if (mediaType !== "application/json") {
     sendJson(res, 415, { error: "Content-Type must be application/json" });
     return;
   }
@@ -2686,6 +2744,7 @@ async function handleStorefrontProxy(
   try {
     upstreamRes = await fetchImpl(upstreamUrl, {
       method: "POST",
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         accept: "application/json",
@@ -2710,11 +2769,50 @@ async function handleStorefrontProxy(
   }
 
   const latencyMs = Math.max(0, Math.round(performance.now() - started));
-  const responseText = await upstreamRes.text();
+  const timingHeaders = {
+    "x-archway-latency-ms": String(latencyMs),
+    "server-timing": `storefront;dur=${latencyMs}`,
+  };
+
+  if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+    await upstreamRes.body?.cancel().catch(() => {});
+    sendJson(
+      res,
+      502,
+      { error: `Upstream Storefront GraphQL returned unexpected redirect (HTTP ${upstreamRes.status})` },
+      timingHeaders,
+    );
+    return;
+  }
+
+  const upstreamContentType = (upstreamRes.headers.get("content-type") ?? "").toLowerCase();
+  if (upstreamContentType && !upstreamContentType.includes("json")) {
+    await upstreamRes.body?.cancel().catch(() => {});
+    sendJson(
+      res,
+      502,
+      { error: `Upstream Storefront GraphQL returned non-JSON response (HTTP ${upstreamRes.status})` },
+      timingHeaders,
+    );
+    return;
+  }
+
+  let responseBytes: Buffer;
+  try {
+    responseBytes = await readBoundedBytes(upstreamRes, MAX_UPSTREAM_GRAPHQL_BYTES);
+  } catch (err) {
+    const message = err instanceof UpstreamTooLargeError
+      ? `Upstream Storefront GraphQL response exceeded ${MAX_UPSTREAM_GRAPHQL_BYTES} byte limit`
+      : "Failed to read upstream Storefront GraphQL response";
+    sendJson(res, 502, { error: message }, timingHeaders);
+    return;
+  }
+
   const headers: Record<string, string> = {
-    "content-type": upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8",
+    "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'",
     "x-archway-latency-ms": String(latencyMs),
     "server-timing": `storefront;dur=${latencyMs}`,
     "x-shopify-api-version": upstreamRes.headers.get("x-shopify-api-version") ?? config.apiVersion,
@@ -2723,7 +2821,7 @@ async function handleStorefrontProxy(
   if (requestId) headers["x-request-id"] = requestId;
 
   res.writeHead(upstreamRes.status, headers);
-  res.end(responseText);
+  res.end(responseBytes);
 }
 
 async function handleMediaProxy(
@@ -2753,6 +2851,7 @@ async function handleMediaProxy(
   try {
     upstreamRes = await fetchImpl(`${config.apiUrl}${safePath}`, {
       method: req.method,
+      redirect: "manual",
       headers: upstreamHeaders,
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
@@ -2761,23 +2860,39 @@ async function handleMediaProxy(
     return;
   }
 
+  if (upstreamRes.status >= 300 && upstreamRes.status < 400 && upstreamRes.status !== 304) {
+    await upstreamRes.body?.cancel().catch(() => {});
+    sendJson(res, 502, { error: `Upstream media service returned unexpected redirect (HTTP ${upstreamRes.status})` });
+    return;
+  }
+
   const contentType = upstreamRes.headers.get("content-type") ?? "application/octet-stream";
   const outHeaders: Record<string, string> = {
     "content-type": contentType,
     "cache-control": upstreamRes.headers.get("cache-control") ?? "public, max-age=3600",
     "x-content-type-options": "nosniff",
-    "content-security-policy": contentType.includes("svg") ? "default-src 'none'; sandbox" : "default-src 'none'",
+    "content-security-policy": contentType.toLowerCase().includes("svg") ? "default-src 'none'; sandbox" : "default-src 'none'",
   };
   const etag = upstreamRes.headers.get("etag");
   if (etag) outHeaders.etag = etag;
 
   if (upstreamRes.status === 304 || req.method === "HEAD") {
+    await upstreamRes.body?.cancel().catch(() => {});
     res.writeHead(upstreamRes.status, outHeaders);
     res.end();
     return;
   }
 
-  const body = Buffer.from(await upstreamRes.arrayBuffer());
+  let body: Buffer;
+  try {
+    body = await readBoundedBytes(upstreamRes, MAX_UPSTREAM_MEDIA_BYTES);
+  } catch (err) {
+    const message = err instanceof UpstreamTooLargeError
+      ? `Upstream media response exceeded ${MAX_UPSTREAM_MEDIA_BYTES} byte limit`
+      : "Failed to read upstream media response";
+    sendJson(res, 502, { error: message });
+    return;
+  }
   res.writeHead(upstreamRes.status, outHeaders);
   res.end(body);
 }

@@ -47,6 +47,7 @@ const base = compose("docker-compose.prebuilt.yml");
 const devCompose = compose("docker-compose.yml");
 const prodOverlay = compose("deploy/self-hosted/docker-compose.prod.yml");
 const production = compose("deploy/production/docker-compose.production.yml");
+const productionMigrate = compose("deploy/production/docker-compose.migrate.yml");
 const render: { databases: Record<string, unknown>[]; services: Web[] } = parseYaml(read("deploy/render/render.yaml"));
 const caddy = read("deploy/vps/Caddyfile").replace(/#.*$/gm, "");
 const sharedSecrets = ["CRON_SECRET", "ARCHWAY_WEBHOOK_KEY", "ARCHWAY_CUSTOMER_SECRET"];
@@ -262,7 +263,7 @@ test("Docker Compose accepts all templates with unset optional vars and renders 
     }
     return env;
   };
-  const renderCompose = (composePaths: readonly string[], extraArgs: readonly string[], overrides: Record<string, string> = {}) => {
+  const runCompose = (composePaths: readonly string[], extraArgs: readonly string[], overrides: Record<string, string> = {}) => {
     const env: Record<string, string | undefined> = { ...process.env, ...placeholderEnv(composePaths), COMPOSE_DISABLE_ENV_FILE: "1" };
     for (const key of [
       "ARCHWAY_IMAGE_TAG",
@@ -286,6 +287,11 @@ test("Docker Compose accepts all templates with unset optional vars and renders 
     const result = spawnSync("docker", args, { cwd: root, encoding: "utf8", env });
     if (result.error && "code" in result.error && result.error.code === "ENOENT") return null;
     assert.ifError(result.error);
+    return result;
+  };
+  const renderCompose = (composePaths: readonly string[], extraArgs: readonly string[], overrides: Record<string, string> = {}) => {
+    const result = runCompose(composePaths, extraArgs, overrides);
+    if (result === null) return null;
     assert.equal(result.status, 0, result.stderr);
     return result;
   };
@@ -294,7 +300,7 @@ test("Docker Compose accepts all templates with unset optional vars and renders 
   const engineDigest = "ghcr.io/archway-ai/archway-commerce@sha256:1111111111111111111111111111111111111111111111111111111111111111";
   const adminDigest = "ghcr.io/archway-ai/archway-commerce-admin@sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
-  for (const composePath of ["docker-compose.prebuilt.yml", file, "deploy/production/docker-compose.production.yml"]) {
+  for (const composePath of ["docker-compose.prebuilt.yml", file]) {
     const defaultCfg = renderCompose([composePath], []);
     if (defaultCfg === null) return t.skip("Docker CLI unavailable");
     assert.equal(defaultCfg.stderr.trim(), "", `${composePath}: expected zero compose warnings when optional vars are unset`);
@@ -321,13 +327,76 @@ test("Docker Compose accepts all templates with unset optional vars and renders 
     assert.equal(pinned.some(img => img.startsWith("ghcr.io/archway-ai/archway-commerce-admin:")), false, composePath);
   }
 
-  // Production template preserves COMMERCE_IMAGE_REPO backwards compatibility.
-  const customRepo = renderCompose(["deploy/production/docker-compose.production.yml"], ["--images"], {
+  // Production runtime and migration stacks must fail closed when neither digest nor image tag is pinned.
+  const prodPath = "deploy/production/docker-compose.production.yml";
+  const migratePath = "deploy/production/docker-compose.migrate.yml";
+
+  const prodUnpinned = runCompose([prodPath], []);
+  if (prodUnpinned === null) return t.skip("Docker CLI unavailable");
+  assert.notEqual(prodUnpinned.status, 0, `${prodPath}: must fail closed when no digest or image tag is set`);
+  assert.match(prodUnpinned.stderr, /ARCHWAY_(?:ENGINE|ADMIN)_IMAGE or COMMERCE_IMAGE_TAG/);
+
+  const prodEngineOnly = runCompose([prodPath], [], { ARCHWAY_ENGINE_IMAGE: engineDigest })!;
+  assert.notEqual(prodEngineOnly.status, 0, `${prodPath}: must fail closed when admin image and tag are both unset`);
+  assert.match(prodEngineOnly.stderr, /ARCHWAY_ADMIN_IMAGE or COMMERCE_IMAGE_TAG/);
+
+  const prodAdminOnly = runCompose([prodPath], [], { ARCHWAY_ADMIN_IMAGE: adminDigest })!;
+  assert.notEqual(prodAdminOnly.status, 0, `${prodPath}: must fail closed when engine image and tag are both unset`);
+  assert.match(prodAdminOnly.stderr, /ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG/);
+
+  const migrateUnpinned = runCompose([migratePath], [])!;
+  assert.notEqual(migrateUnpinned.status, 0, `${migratePath}: must fail closed when no digest or image tag is set`);
+  assert.match(migrateUnpinned.stderr, /ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG/);
+
+  for (const [key, tag] of [
+    ["ARCHWAY_IMAGE_TAG", "0.1.0-beta.99"],
+    ["COMMERCE_IMAGE_TAG", "0.1.0-beta.88"],
+  ] as const) {
+    const overrides: Record<string, string> = { [key]: tag };
+    const prodCfg = renderCompose([prodPath], [], overrides)!;
+    assert.equal(prodCfg.stderr.trim(), "", `${prodPath}: expected zero compose warnings`);
+    const prodImages = renderCompose([prodPath], ["--images"], overrides)!.stdout.trim().split("\n").filter(Boolean);
+    assert.ok(prodImages.includes(`ghcr.io/archway-ai/archway-commerce:${tag}`), prodPath);
+    assert.ok(prodImages.includes(`ghcr.io/archway-ai/archway-commerce-admin:${tag}`), prodPath);
+
+    const migCfg = renderCompose([migratePath], [], overrides)!;
+    assert.equal(migCfg.stderr.trim(), "", `${migratePath}: expected zero compose warnings`);
+    const migImages = renderCompose([migratePath], ["--images"], overrides)!.stdout.trim().split("\n").filter(Boolean);
+    assert.deepEqual(migImages, [`ghcr.io/archway-ai/archway-commerce:${tag}`], migratePath);
+  }
+
+  const prodDigestCfg = renderCompose([prodPath], [], {
+    ARCHWAY_ENGINE_IMAGE: engineDigest,
+    ARCHWAY_ADMIN_IMAGE: adminDigest,
+  })!;
+  assert.equal(prodDigestCfg.stderr.trim(), "", `${prodPath}: digest-pinned config must emit zero warnings`);
+  const prodDigestImages = renderCompose([prodPath], ["--images"], {
+    ARCHWAY_ENGINE_IMAGE: engineDigest,
+    ARCHWAY_ADMIN_IMAGE: adminDigest,
+  })!.stdout.trim().split("\n").filter(Boolean);
+  assert.ok(prodDigestImages.includes(engineDigest), prodPath);
+  assert.ok(prodDigestImages.includes(adminDigest), prodPath);
+  assert.equal(prodDigestImages.some(img => img.startsWith("ghcr.io/archway-ai/archway-commerce:")), false, prodPath);
+  assert.equal(prodDigestImages.some(img => img.startsWith("ghcr.io/archway-ai/archway-commerce-admin:")), false, prodPath);
+
+  const migrateDigestImages = renderCompose([migratePath], ["--images"], {
+    ARCHWAY_ENGINE_IMAGE: engineDigest,
+  })!.stdout.trim().split("\n").filter(Boolean);
+  assert.deepEqual(migrateDigestImages, [engineDigest], migratePath);
+
+  // Production templates preserve COMMERCE_IMAGE_REPO backwards compatibility.
+  const customRepo = renderCompose([prodPath], ["--images"], {
     COMMERCE_IMAGE_REPO: "registry.example.org/archway/commerce",
     COMMERCE_IMAGE_TAG: "sha-1234567",
   })!.stdout.trim().split("\n").filter(Boolean);
   assert.ok(customRepo.includes("registry.example.org/archway/commerce:sha-1234567"));
   assert.ok(customRepo.includes("registry.example.org/archway/commerce-admin:sha-1234567"));
+
+  const customMigrateRepo = renderCompose([migratePath], ["--images"], {
+    COMMERCE_IMAGE_REPO: "registry.example.org/archway/commerce",
+    COMMERCE_IMAGE_TAG: "sha-1234567",
+  })!.stdout.trim().split("\n").filter(Boolean);
+  assert.deepEqual(customMigrateRepo, ["registry.example.org/archway/commerce:sha-1234567"]);
 
   // Local dev stack and self-hosted prod overlay render cleanly with start_interval and --check-health.
   for (const combo of [
@@ -339,6 +408,35 @@ test("Docker Compose accepts all templates with unset optional vars and renders 
     assert.ok(rendered);
     assert.equal(rendered.stderr.trim(), "", `${combo.join(" + ")}: expected zero compose warnings`);
   }
+});
+
+test("Compose templates forward ARCHWAY_PLATFORM_ADMIN_KEY, ADMIN_PORT, and ARCHWAY_ADMIN_ORIGIN and fail closed on production image pinning", () => {
+  assert.equal(devCompose.app.environment.ARCHWAY_PLATFORM_ADMIN_KEY, "${ARCHWAY_PLATFORM_ADMIN_KEY:-}");
+  assert.equal(base.app.environment.ARCHWAY_PLATFORM_ADMIN_KEY, "${ARCHWAY_PLATFORM_ADMIN_KEY:-}");
+  assert.equal(prodOverlay.app.environment.ARCHWAY_PLATFORM_ADMIN_KEY, "${ARCHWAY_PLATFORM_ADMIN_KEY:-}");
+  for (const [name, stack] of [["docker-compose.yml", devCompose], ["docker-compose.prebuilt.yml", base]] as const) {
+    assert.equal(stack.app.environment.ADMIN_PORT, "${ADMIN_PORT:-3713}", name);
+    assert.equal(stack.app.environment.ARCHWAY_ADMIN_ORIGIN, "${ARCHWAY_ADMIN_ORIGIN:-}", name);
+  }
+  assert.match(productionMigrate.migrator.image, /\$\{ARCHWAY_ENGINE_IMAGE:-/);
+  assert.match(productionMigrate.migrator.image, /:\?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG/);
+  assert.match(production.app.image, /:\?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG/);
+  assert.match(production.admin.image, /:\?set ARCHWAY_ADMIN_IMAGE or COMMERCE_IMAGE_TAG/);
+  assert.match(production.cron.image, /:\?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG/);
+});
+
+test("VPS, Render, and Production READMEs document accurate create-shop and migration invocations", () => {
+  const vpsReadme = read("deploy/vps/README.md");
+  assert.match(vpsReadme, /docker compose --env-file \.env -f deploy\/vps\/docker-compose\.caddy\.yml exec -T app \\\n\s+node scripts\/create-shop\.ts/);
+  assert.doesNotMatch(vpsReadme, /On a host running Node 26 directly/);
+
+  const renderReadme = read("deploy/render/README.md");
+  assert.match(renderReadme, /export ARCHWAY_PLATFORM_ADMIN_KEY=/);
+  assert.match(renderReadme, /set `ARCHWAY_PLATFORM_ADMIN_KEY` in `\.env`/i);
+
+  const prodReadme = read("deploy/production/README.md");
+  assert.match(prodReadme, /--expect-host db\.example\.internal/);
+  assert.doesNotMatch(prodReadme, /--expect-host <pg-host>/);
 });
 
 test("VPS README passes --env-file .env to every Compose command", () => {

@@ -15,7 +15,7 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 
 ## Quickstart
 
-Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`.
+Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl`.
 
 1. Clone the repository and boot the prebuilt GHCR stack (`29.7 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)).
 

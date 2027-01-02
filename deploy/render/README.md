@@ -76,13 +76,22 @@ Use the assigned service URLs or your verified custom domains. Render generates 
 
 ## Create the first owner
 
-In a private shell on `archway-commerce-engine` (which already holds `ARCHWAY_PLATFORM_ADMIN_KEY`), choose a permanent shop handle and run `scripts/create-shop.ts` once. Save the response in a secret manager. A replay omits credentials.
+Choose a permanent shop handle and run `scripts/create-shop.ts` once. Save the response in a secret manager. A replay omits credentials.
 
 ```sh
+# Inside a private Render Shell on archway-commerce-engine (already holds ARCHWAY_PLATFORM_ADMIN_KEY):
 node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "First shop" --handle first-shop
+
+# Or from a private workstation against your hosted Render engine HTTPS URL:
+export ARCHWAY_PLATFORM_ADMIN_KEY='cmplat_...'
+node scripts/create-shop.ts --api-url "https://your-engine.onrender.com" --name "First shop" --handle first-shop
 ```
 
-On a Docker Compose host, run the same script inside the `app` container with `docker compose exec -T app node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "First shop" --handle first-shop`.
+On a Docker Compose host, set `ARCHWAY_PLATFORM_ADMIN_KEY` in `.env` and start (or recreate) `app` so the engine enables `/platform/*`, then run the script inside the `app` container:
+
+```sh
+docker compose exec -T app node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "First shop" --handle first-shop
+```
 
 Use the returned `cmk_` staff key (`staffKey`) to sign in to admin. Keep the platform credential separate. See [shop provisioning](../../docs/multi-shop.md#provision-a-shop) and [Day-2 operations](../../docs/self-hosting.md#day-2-operations).
 

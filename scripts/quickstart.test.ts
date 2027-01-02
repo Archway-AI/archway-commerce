@@ -356,3 +356,31 @@ test("quickstart.sh --prebuilt keeps --prebuilt in the container tour, MCP, and 
   assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
   assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
 });
+
+test("quickstart.sh includes ARCHWAY_API_URL in host and container tour next-steps when COMMERCE_PORT is customized", () => {
+  const localRun = runQuickstartWithStubs([], `${FILLED_ENV}COMMERCE_PORT=4399\n`);
+  assert.equal(localRun.status, 0, localRun.stdout + localRun.stderr);
+  assert.match(
+    localRun.stdout,
+    /1\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/tour\.ts /m,
+  );
+  assert.match(
+    localRun.stdout,
+    /docker compose exec -T -e ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4318 -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+  );
+  assert.match(
+    localRun.stdout,
+    /3\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/storefront-graphql\/cart-checkout\.ts$/m,
+  );
+
+  const prebuiltRun = runQuickstartWithStubs(["--prebuilt"], `${FILLED_ENV}COMMERCE_PORT=4399\n`);
+  assert.equal(prebuiltRun.status, 0, prebuiltRun.stdout + prebuiltRun.stderr);
+  assert.match(
+    prebuiltRun.stdout,
+    /1\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/tour\.ts /m,
+  );
+  assert.match(
+    prebuiltRun.stdout,
+    /docker compose -f docker-compose\.prebuilt\.yml exec -T -e ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4318 -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+  );
+});

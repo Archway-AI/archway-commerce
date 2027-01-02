@@ -53,8 +53,6 @@ docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml exec -T ap
   node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "My shop" --handle my-shop
 ```
 
-On a host running Node 26 directly with `ARCHWAY_PLATFORM_ADMIN_KEY` exported, run `node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "My shop" --handle my-shop`.
-
 Save the `orgId`, owner `staffKey`, and storefront tokens in your password manager. The engine returns the credentials only once. Sign in at your HTTPS admin hostname with the `cmk_...` owner key.
 
 For an existing shop, mint a separate owner key with its organization UUID.

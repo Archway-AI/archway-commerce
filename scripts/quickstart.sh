@@ -393,13 +393,23 @@ main() {
   fi
 
   stop_cmd="docker compose down"
-  container_tour_cmd='docker compose exec -T -e ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" app node examples/tour.ts'
+  host_api_prefix=""
+  container_tour_env=""
+  if [ "$commerce_port" != "4318" ]; then
+    host_api_prefix="ARCHWAY_API_URL=${api_url} "
+    container_tour_env="-e ARCHWAY_API_URL=http://127.0.0.1:4318 "
+  fi
+  container_tour_cmd="docker compose exec -T ${container_tour_env}-e ARCHWAY_OWNER_KEY=\"\$ARCHWAY_OWNER_KEY\" app node examples/tour.ts"
   if [ "$PREBUILT" -eq 1 ]; then
     stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
-    container_tour_cmd='docker compose -f docker-compose.prebuilt.yml exec -T -e ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" app node examples/tour.ts'
+    container_tour_cmd="docker compose -f docker-compose.prebuilt.yml exec -T ${container_tour_env}-e ARCHWAY_OWNER_KEY=\"\$ARCHWAY_OWNER_KEY\" app node examples/tour.ts"
   fi
 
-  tour_step="node examples/tour.ts                     # 5-second end-to-end \$0 order + Admin GraphQL verification (no pnpm install)"
+  if [ "$commerce_port" != "4318" ]; then
+    tour_step="${host_api_prefix}node examples/tour.ts  # 5-second end-to-end \$0 order + Admin GraphQL verification (no pnpm install)"
+  else
+    tour_step="node examples/tour.ts                     # 5-second end-to-end \$0 order + Admin GraphQL verification (no pnpm install)"
+  fi
   if [ "$ready_missing" -eq 0 ]; then
     tour_step="${tour_step}
      # No Node 26 on host? Run the tour inside the container instead:
@@ -445,7 +455,7 @@ examples:
 Next steps:
   1. ${tour_step}
   2. pnpm install --frozen-lockfile && pnpm doctor --demo
-  3. node examples/storefront-graphql/cart-checkout.ts
+  3. ${host_api_prefix}node examples/storefront-graphql/cart-checkout.ts
   4. ${mcp_step}
 
 EOF

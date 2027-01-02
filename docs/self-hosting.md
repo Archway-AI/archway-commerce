@@ -1,6 +1,6 @@
 # Self-host Archway Commerce
 
-Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on one host. The stack has five services (four long-running plus the one-shot `db-init` bootstrapper).
+Use Docker Engine >= 25.0 with BuildKit and Docker Compose >= v2.20.2 (required for healthcheck `start_interval`) to run Archway Commerce on one host. The stack has five services (four long-running plus the one-shot `db-init` bootstrapper).
 
 | Service | Purpose | Address on the host |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up
 | `ARCHWAY_REQUIRE_TENANT_RLS` | Startup posture check refusing superuser or `BYPASSRLS` logins and unforced tenant tables. Defaults to `1`. |
 | `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
 | `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
-| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. Outside production, leaving it empty disables the scheduler, which logs `cron.disabled` and exits while the other services keep running. |
+| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. Outside production, leaving it empty skips the `cron` service (it logs `cron.disabled` and exits `0`), so run `docker compose up -d --wait app admin` instead of `up -d --wait` across all services. |
 | `ADMIN_SESSION_SECRET` | Secret that encrypts admin sign-in cookies. Sign-in fails without it. Changing it signs everyone out. |
 | `COMMERCE_PORT` | Host port for the engine, published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
 | `ADMIN_PORT` | Host port for the admin app, published on loopback. It defaults to `3713`. |
@@ -93,7 +93,7 @@ Each call logs one JSON line with `route`, `status`, `durationMs` and `ok`. `sta
 docker compose logs --tail 20 cron
 ```
 
-When `CRON_SECRET` is empty and `NODE_ENV` is not `production`, the scheduler logs `cron.disabled` once and exits with status `0`. Compose leaves it stopped, and the engine and admin app keep running. A production scheduler refuses to start without `CRON_SECRET`, and so does a live engine. `--once` always needs it.
+When `CRON_SECRET` is empty and `NODE_ENV` is not `production`, the scheduler logs `cron.disabled` once and exits with status `0`, skipping the `cron` service while the engine and admin app keep running. Do not combine an empty `CRON_SECRET` with `docker compose up -d --wait` across all services because Compose waits for `cron` to report healthy; start `app` and `admin` explicitly (`docker compose up -d --wait app admin`) or set `CRON_SECRET`. A production scheduler refuses to start without `CRON_SECRET`, and so does a live engine. `--once` always needs it.
 
 On the demo shop, if `ARCHWAY_WEBHOOK_KEY` or `ARCHWAY_STOREFRONT_WEBHOOK_URL` + `SHOPIFY_WEBHOOK_SECRET` are unset, the scheduler logs `/internal/webhooks/deliver` and `/internal/outbox/deliver` at `info` level with `"skipped": "not_configured"` and `"ok": true` while the remaining jobs run normally. Real 503 failures on those or any other routes still log at `error` level and fail `--once`.
 
