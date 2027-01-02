@@ -1,4 +1,4 @@
-import { act, createElement, type ReactNode } from "react";
+import { act, createElement, type ReactElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocationActions } from "../../src/app/(admin)/settings/locations/location-detail.tsx";
@@ -6,8 +6,8 @@ import { locationChanges, locationValues } from "../../src/app/(admin)/settings/
 import { DocShim } from "./dom-shim.ts";
 
 type Press = { disabled?: boolean; onClick?: () => void };
-type Choice = { value: string; onChange: (event: { target: { value: string } }) => void };
-const state = vi.hoisted(() => ({ run: vi.fn(), deactivate: null as unknown, select: null as unknown }));
+type Choice = { value: string; children: ReactElement<{ value: string; children: string }>[]; onChange: (event: { target: { value: string } }) => void };
+const state = vi.hoisted(() => ({ run: vi.fn(), open: null as unknown, deactivate: null as unknown, select: null as unknown }));
 vi.mock("../../src/components/use-settings-write.ts", () => ({
   useSettingsWrite: () => ({ run: state.run, busy: false, notice: null }),
 }));
@@ -17,7 +17,12 @@ vi.mock("../../src/components/ui/dialog.tsx", () => {
 });
 vi.mock("../../src/components/ui/dropdown-menu.tsx", () => {
   const contents = ({ children }: { children: ReactNode }) => children;
-  return { DropdownMenu: contents, DropdownMenuContent: contents, DropdownMenuTrigger: contents, DropdownMenuItem: () => null };
+  // "Deactivate location" is the destructive item. Selecting it opens the dialog.
+  const DropdownMenuItem = (props: { destructive?: boolean; onSelect?: () => void }) => {
+    if (props.destructive) state.open = props.onSelect;
+    return null;
+  };
+  return { DropdownMenu: contents, DropdownMenuContent: contents, DropdownMenuTrigger: contents, DropdownMenuItem };
 });
 vi.mock("../../src/components/ui/button.tsx", () => ({
   Button: (props: Press & { "data-archway-action"?: string }) => {
@@ -122,5 +127,99 @@ describe("Deactivate location and its transfer destinations", () => {
     await show([], true, { ...stocked, stock: { onHand: 0 } });
     await press();
     expect(sent()).toEqual([to("warehouse"), to("depot"), ["/locations/loc/deactivate", {}]]);
+  });
+
+  const annex = { id: "annex", name: "Annex" };
+  const lost = "The location chosen before became unavailable.";
+  const open = async () => act(async () => (state.open as () => void)());
+  const names = () => select().children.map((option) => option.props.children);
+  // The name a person reads in the closed select. With no matching option, React selects the first one.
+  const shown = () => (select().children.find((option) => option.props.value === select().value) ?? select().children[0]!).props.children;
+  const expectNoChoice = async () => {
+    expect(shown()).toBe("Select a location");
+    expect(text()).toContain(lost);
+    expect(button().disabled).toBe(true);
+    await press();
+    expect(sent()).toEqual([]);
+  };
+
+  it("picks no other location when the chosen one leaves the list, also if it comes back", async () => {
+    await show([warehouse, depot]);
+    await open();
+    await choose("depot");
+    expect(shown()).toBe("Depot");
+    await show([warehouse]);
+    await expectNoChoice();
+    await show([warehouse, depot]);
+    await expectNoChoice();
+  });
+
+  it("sends the location the person picks after the chosen one left", async () => {
+    await show([warehouse, depot]);
+    await open();
+    await choose("depot");
+    await show([annex, warehouse]);
+    expect(names()).toEqual(["Select a location", "Annex", "Warehouse"]);
+    await expectNoChoice();
+    await choose("warehouse");
+    expect(shown()).toBe("Warehouse");
+    expect(names()).toEqual(["Annex", "Warehouse"]);
+    expect(text()).not.toContain(lost);
+    await press();
+    expect(sent()).toEqual([to("warehouse")]);
+  });
+
+  it("does not replace a preselected location that the open dialog showed", async () => {
+    await show([warehouse, depot]);
+    await open();
+    expect(shown()).toBe("Warehouse");
+    await show([depot]);
+    await expectNoChoice();
+  });
+
+  it("picks no other location when a later good list lacks the chosen one after a failed or empty read", async () => {
+    await show([warehouse, depot]);
+    await open();
+    await choose("depot");
+    await show([], true);
+    expect(text()).toContain("Could not load transfer destinations.");
+    expect(text()).not.toContain(lost);
+    await show([warehouse]);
+    await expectNoChoice();
+    await show([]);
+    expect(text()).toContain("Activate another location first.");
+    await show([annex]);
+    await expectNoChoice();
+  });
+
+  it("keeps the chosen location when the list is re-ordered and gets a new first one", async () => {
+    await show([warehouse, depot]);
+    await open();
+    await choose("depot");
+    await show([annex, depot, warehouse]);
+    expect(shown()).toBe("Depot");
+    await press();
+    expect(sent()).toEqual([to("depot")]);
+  });
+
+  it("keeps the location it showed after a failed first read, when a later list starts with another", async () => {
+    await show([], true);
+    await open();
+    await show([warehouse, depot]);
+    expect(shown()).toBe("Warehouse");
+    await show([annex, warehouse, depot]);
+    expect(shown()).toBe("Warehouse");
+    await press();
+    expect(sent()).toEqual([to("warehouse")]);
+  });
+
+  it("opens on a listed location without a warning when the list changed before the first open", async () => {
+    await show([warehouse, depot]);
+    await show([annex, depot]);
+    await open();
+    expect(shown()).toBe("Annex");
+    expect(text()).not.toContain(lost);
+    await press();
+    expect(sent()).toEqual([to("annex")]);
   });
 });

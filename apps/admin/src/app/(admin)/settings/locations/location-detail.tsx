@@ -99,9 +99,14 @@ export function LocationActions({ location, targets = [], targetsUnavailable = f
   const [open, setOpen] = useState(false);
   // A location that holds stock moves it to the one chosen here (the engine's locationDeactivate refuses a location that holds stock when no destination is sent).
   const hasStock = onHand > 0;
-  const [chosen, setChosen] = useState(targets[0]?.id ?? "");
+  const [preselected] = useState(targets[0]?.id);
+  // The destination that the open dialog showed or the person picked. null: none yet. "": it left the list, so only the person can pick again.
+  const [chosen, setChosen] = useState<string | null>(null);
+  const listed = (targetId: string | null | undefined) => targets.find((t) => t.id === targetId)?.id;
   // Send only a destination that is in the list on screen. A refresh can keep this component mounted while its list fails or changes.
-  const destination = (targets.find((t) => t.id === chosen) ?? targets[0])?.id ?? "";
+  const destination = (chosen === null ? listed(preselected) ?? targets[0]?.id : listed(chosen)) ?? "";
+  // A failed read says nothing about the chosen destination, so only a good list can take the choice away.
+  if (!targetsUnavailable && (chosen === null ? open && hasStock && destination !== "" : chosen !== destination)) setChosen(destination);
   const { run, busy, notice } = useSettingsWrite(retry);
   const finished = notice?.kind === "ok" || notice?.kind === "pending";
   return (
@@ -130,8 +135,10 @@ export function LocationActions({ location, targets = [], targetsUnavailable = f
             {notice && <NoticeBanner notice={notice} />}
             {!finished && <p className="text-sm">Deactivate {name}? This location will stop fulfilling orders.</p>}
             {!finished && hasStock && (targets.length > 0 ? (
-              <Field id="deactivate-destination" label={`Move its ${onHand.toLocaleString("en-US")} units on hand to`}>
-                <SelectInput id="deactivate-destination" value={destination} onChange={setChosen} options={targets.map((t) => ({ value: t.id, label: t.name }))} />
+              <Field id="deactivate-destination" label={`Move its ${onHand.toLocaleString("en-US")} units on hand to`}
+                error={destination ? undefined : "The location chosen before became unavailable."}>
+                <SelectInput id="deactivate-destination" value={destination} onChange={setChosen}
+                  options={[...(destination ? [] : [{ value: "", label: "Select a location" }]), ...targets.map((t) => ({ value: t.id, label: t.name }))]} />
               </Field>
             ) : (
               <p className="text-sm text-danger">
