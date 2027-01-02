@@ -7,7 +7,7 @@ import { PlainBadge } from "../../../components/badges.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { ModalDialog } from "../../../components/modal-dialog.tsx";
 import { Button } from "../../../components/ui/button.tsx";
-import { formatMoney, minorToInput } from "../../../lib/format.ts";
+import { formatMoney, minorToInput, supportedCurrencyCode } from "../../../lib/format.ts";
 import type { MarketRecord } from "../../../lib/markets.ts";
 
 type CatalogProductRow = {
@@ -51,6 +51,29 @@ type MarketPricesResponse = {
   prices: MarketFixedPriceRow[];
 };
 
+function validMinor(value: unknown): value is number | string {
+  return (typeof value === "string" ? /^\d+$/.test(value) : typeof value === "number" && value >= 0)
+    && Number.isSafeInteger(Number(value));
+}
+
+function priceInputs(response: MarketPricesResponse | null, market: MarketRecord, shopCurrency: string) {
+  const currency = supportedCurrencyCode(response?.currency);
+  if (!response || !Array.isArray(response.prices) || !currency ||
+    currency !== supportedCurrencyCode(market.currencySettings.baseCurrency) ||
+    !supportedCurrencyCode(shopCurrency) || supportedCurrencyCode(response.shopCurrency) !== supportedCurrencyCode(shopCurrency) ||
+    (response.marketId !== market.id && response.marketId !== market.uuid)) {
+    throw Error("Prices unavailable");
+  }
+  const byVariant = new Map<string, MarketFixedPriceRow>();
+  const inputs: Record<string, string> = {};
+  for (const row of response.prices) {
+    if (!row.variantId || byVariant.has(row.variantId) || !validMinor(row.priceMinor)) throw Error("Price unavailable");
+    byVariant.set(row.variantId, row);
+    inputs[row.variantId] = minorToInput(row.priceMinor, currency);
+  }
+  return { byVariant, inputs };
+}
+
 const inputCls =
   "w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg placeholder:text-muted focus:border-fg focus:outline-none";
 
@@ -70,6 +93,9 @@ export function MarketCatalogDialog({
   const [catalogView, setCatalogView] = useState<"all" | "included" | "excluded">("all");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(Boolean(market));
+  const [failedRead, setFailedRead] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [refreshNeeded, setRefreshNeeded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
@@ -92,23 +118,21 @@ export function MarketCatalogDialog({
     ])
       .then(([cat, pr, prods]) => {
         if (cancelled) return;
-        const excl = new Set(cat?.excludedProductIds ?? []);
+        if (!cat || !Array.isArray(cat.excludedProductIds) || !cat.excludedProductIds.every(id => typeof id === "string" && id) ||
+          (cat.marketId !== market.id && cat.marketId !== market.uuid) || !Array.isArray(prods?.products)) {
+          throw Error("Market catalog unavailable");
+        }
+        const { byVariant, inputs } = market.primary ? { byVariant: new Map<string, MarketFixedPriceRow>(), inputs: {} } : priceInputs(pr, market, shopCurrency);
+        const excl = new Set(cat.excludedProductIds);
         setSavedExcluded(excl);
         setDraftExcluded(new Set(excl));
-        setProducts(prods?.products ?? []);
-        const byVariant = new Map<string, MarketFixedPriceRow>();
-        const initialInputs: Record<string, string> = {};
-        const priceCurrency = (pr?.currency ?? market.currencySettings.baseCurrency ?? shopCurrency).toUpperCase();
-        for (const p of pr?.prices ?? []) {
-          byVariant.set(p.variantId, p);
-          initialInputs[p.variantId] = minorToInput(p.priceMinor, priceCurrency);
-        }
+        setProducts(prods.products);
         setFixedPrices(byVariant);
-        setPriceDrafts(initialInputs);
+        setPriceDrafts(inputs);
         setPendingResets(new Set());
       })
       .catch(() => {
-        if (!cancelled) setFeedback({ kind: "error", message: "Could not load market catalog and prices." });
+        if (!cancelled) setFailedRead(true);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -117,7 +141,7 @@ export function MarketCatalogDialog({
     return () => {
       cancelled = true;
     };
-  }, [market, shopCurrency]);
+  }, [market, shopCurrency, attempt]);
 
   const marketCurrency = market?.currencySettings.baseCurrency.toUpperCase() ?? shopCurrency;
 
@@ -144,66 +168,79 @@ export function MarketCatalogDialog({
     });
   }, [products, draftExcluded, catalogView, search]);
 
-  const variantRows = useMemo(() => {
-    const needle = search.trim().toLowerCase();
+  const allVariants = useMemo(() => {
     const list: {
       variantId: string;
       variantGid: string | null;
       productTitle: string;
       variantTitle: string;
       sku: string | null;
-      shopPriceMinor: string;
+      shopPriceMinor: string | null;
       fixed: MarketFixedPriceRow | null;
     }[] = [];
     for (const p of products) {
       for (const v of p.variants ?? []) {
         const fixed = fixedPrices.get(v.id) ?? null;
         const variantGid = fixed?.variantGid ?? v.gid ?? (typeof v.legacyId === "number" ? `gid://shopify/ProductVariant/${v.legacyId}` : null);
-        if (needle && !`${p.title} ${v.title ?? ""} ${v.sku ?? ""}`.toLowerCase().includes(needle)) continue;
         list.push({
           variantId: v.id,
           variantGid,
           productTitle: p.title,
           variantTitle: v.title ?? "Default",
           sku: v.sku ?? null,
-          shopPriceMinor: String(v.priceMinor ?? "0"),
+          shopPriceMinor: validMinor(v.priceMinor) ? String(v.priceMinor) : null,
           fixed,
         });
       }
     }
     for (const fixed of fixedPrices.values()) {
       if (list.some((item) => item.variantId === fixed.variantId)) continue;
-      if (needle && !`${fixed.productTitle} ${fixed.variantTitle} ${fixed.sku ?? ""}`.toLowerCase().includes(needle)) continue;
       list.push({
         variantId: fixed.variantId,
         variantGid: fixed.variantGid,
         productTitle: fixed.productTitle,
         variantTitle: fixed.variantTitle,
         sku: fixed.sku,
-        shopPriceMinor: fixed.shopPriceMinor,
+        shopPriceMinor: validMinor(fixed.shopPriceMinor) ? fixed.shopPriceMinor : null,
         fixed,
       });
     }
     return list;
-  }, [products, fixedPrices, search]);
+  }, [products, fixedPrices]);
+
+  const variantRows = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    if (!needle) return allVariants;
+    return allVariants.filter(row =>
+      `${row.productTitle} ${row.variantTitle} ${row.sku ?? ""}`.toLowerCase().includes(needle));
+  }, [allVariants, search]);
 
   const priceChanges = useMemo(() => {
     const toSet: { variantId: string; variantGid: string; amount: string }[] = [];
     const toRemove: string[] = [];
-    for (const row of variantRows) {
+    const visible = new Set(variantRows.map(row => row.variantId));
+    let hidden = 0;
+    for (const row of allVariants) {
       if (!row.variantGid) continue;
       if (pendingResets.has(row.variantId)) {
-        if (row.fixed) toRemove.push(row.variantGid);
+        if (row.fixed) {
+          toRemove.push(row.variantGid);
+          if (!visible.has(row.variantId)) hidden++;
+        }
         continue;
       }
       const typed = (priceDrafts[row.variantId] ?? "").trim();
       const saved = row.fixed ? minorToInput(row.fixed.priceMinor, marketCurrency) : "";
       if (typed && typed !== saved) {
+        if (!visible.has(row.variantId)) hidden++;
         toSet.push({ variantId: row.variantId, variantGid: row.variantGid, amount: typed });
       }
     }
-    return { toSet, toRemove, dirty: toSet.length > 0 || toRemove.length > 0 };
-  }, [variantRows, priceDrafts, pendingResets, marketCurrency]);
+    return { toSet, toRemove, hidden, dirty: toSet.length > 0 || toRemove.length > 0 };
+  }, [allVariants, variantRows, priceDrafts, pendingResets, marketCurrency]);
+
+  const blocked = loading || failedRead || saving || refreshNeeded;
+  const dirty = catalogDiff.dirty || priceChanges.dirty;
 
   function toggleProduct(productId: string) {
     setDraftExcluded((prev) => {
@@ -227,7 +264,7 @@ export function MarketCatalogDialog({
   }
 
   async function saveCatalog() {
-    if (!market || !canEdit || !catalogDiff.dirty || saving) return;
+    if (!market || !canEdit || !catalogDiff.dirty || blocked) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -259,7 +296,7 @@ export function MarketCatalogDialog({
   }
 
   async function savePrices() {
-    if (!market || !canEdit || !priceChanges.dirty || saving) return;
+    if (!market || !canEdit || !priceChanges.dirty || priceChanges.hidden > 0 || blocked) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -300,34 +337,37 @@ export function MarketCatalogDialog({
         }
       }
 
-      const refreshed = await fetch(`/api/admin/markets/${encodeURIComponent(market.uuid)}/prices`).then((r) =>
-        r.ok ? (r.json() as Promise<MarketPricesResponse>) : null,
-      );
-      if (refreshed) {
-        const byVariant = new Map<string, MarketFixedPriceRow>();
-        const inputs: Record<string, string> = {};
-        const refreshedCurrency = (refreshed.currency ?? marketCurrency).toUpperCase();
-        for (const p of refreshed.prices) {
-          byVariant.set(p.variantId, p);
-          inputs[p.variantId] = minorToInput(p.priceMinor, refreshedCurrency);
-        }
-        setFixedPrices(byVariant);
-        setPriceDrafts(inputs);
-      }
-      setPendingResets(new Set());
-      setFeedback({ kind: "ok", message: "Fixed prices saved." });
+      await readSavedPrices(market);
       router.refresh();
     } finally {
       setSaving(false);
     }
   }
 
-  const includedCount = Math.max(0, products.length - draftExcluded.size);
+  async function readSavedPrices(current: MarketRecord) {
+    try {
+      const response = await fetch(`/api/admin/markets/${encodeURIComponent(current.uuid)}/prices`);
+      const { byVariant, inputs } = priceInputs(response.ok ? await response.json() : null, current, shopCurrency);
+      setFixedPrices(byVariant);
+      setPriceDrafts(inputs);
+      setPendingResets(new Set());
+      setRefreshNeeded(false);
+      setFeedback({ kind: "ok", message: "Fixed prices saved." });
+    } catch {
+      setRefreshNeeded(true);
+      setFeedback({ kind: "unknown", message: "The save was accepted. Check the latest prices before making more changes." });
+    }
+  }
+
+  const excludedCount = products.filter(p => draftExcluded.has(p.id)).length;
+  const includedCount = products.length - excludedCount;
 
   return (
     <ModalDialog
       open={Boolean(market)}
-      onClose={onClose}
+      onClose={() => {
+        if (!saving && (!dirty || window.confirm("Close and discard the local catalog and price changes?"))) onClose();
+      }}
       title={market ? `${market.name}: Catalog & fixed prices` : "Market catalog"}
       size="wide"
     >
@@ -339,7 +379,7 @@ export function MarketCatalogDialog({
               onClick={() => setTab("catalog")}
               className={`rounded px-3 py-1 font-medium ${tab === "catalog" ? "bg-primary text-on-primary" : "text-muted hover:text-fg"}`}
             >
-              Products ({includedCount} included · {draftExcluded.size} excluded)
+              Products{!loading && !failedRead && <> ({includedCount} included · {excludedCount} excluded on this page)</>}
             </button>
             {!market?.primary && (
               <button
@@ -347,7 +387,7 @@ export function MarketCatalogDialog({
                 onClick={() => setTab("prices")}
                 className={`rounded px-3 py-1 font-medium ${tab === "prices" ? "bg-primary text-on-primary" : "text-muted hover:text-fg"}`}
               >
-                Fixed prices ({fixedPrices.size} customized)
+                Fixed prices{!loading && !failedRead && !refreshNeeded && <> ({fixedPrices.size} customized)</>}
               </button>
             )}
           </div>
@@ -368,6 +408,21 @@ export function MarketCatalogDialog({
 
         {loading ? (
           <p className="py-6 text-center text-sm text-muted">Loading catalog and pricing…</p>
+        ) : failedRead ? (
+          <div role="alert" className="space-y-2 text-sm">
+            <p>Could not verify the market catalog and prices. Editing is unavailable.</p>
+            <Button type="button" variant="secondary" onClick={() => {
+              setFailedRead(false);
+              setLoading(true);
+              setAttempt(value => value + 1);
+            }}>Try again</Button>
+          </div>
+        ) : refreshNeeded ? (
+          <Button type="button" variant="secondary" disabled={saving} onClick={async () => {
+            if (!market || saving) return;
+            setSaving(true);
+            try { await readSavedPrices(market); } finally { setSaving(false); }
+          }}>Check latest prices</Button>
         ) : tab === "catalog" ? (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -400,7 +455,7 @@ export function MarketCatalogDialog({
                       <div className="flex shrink-0 items-center gap-2">
                         <PlainBadge label={excluded ? "Excluded" : "Included"} tone={excluded ? "neutral" : "success"} />
                         {canEdit && (
-                          <Button type="button" variant="secondary" size="sm" onClick={() => toggleProduct(p.id)}>
+                          <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => toggleProduct(p.id)}>
                             {excluded ? "Include" : "Exclude"}
                           </Button>
                         )}
@@ -419,7 +474,7 @@ export function MarketCatalogDialog({
               </span>
               <div className="flex items-center gap-2">
                 {catalogDiff.dirty && (
-                  <Button type="button" variant="secondary" size="sm" onClick={() => setDraftExcluded(new Set(savedExcluded))}>
+                  <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => setDraftExcluded(new Set(savedExcluded))}>
                     Discard
                   </Button>
                 )}
@@ -434,6 +489,12 @@ export function MarketCatalogDialog({
             <p className="text-xs text-muted">
               Variants without a fixed price automatically inherit the converted {marketCurrency} price. Resetting a fixed price queues an explicit undoable reset until you save.
             </p>
+            {priceChanges.hidden > 0 && (
+              <div role="status" className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>Search hides {priceChanges.hidden} unsaved price {priceChanges.hidden === 1 ? "change" : "changes"}. Review before saving.</span>
+                <Button type="button" variant="secondary" onClick={() => setSearch("")}>Show all variants</Button>
+              </div>
+            )}
             {variantRows.length === 0 ? (
               <p className="py-6 text-center text-xs text-muted">No product variants found.</p>
             ) : (
@@ -461,7 +522,7 @@ export function MarketCatalogDialog({
                             </div>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 tabular-nums text-muted">
-                            {formatMoney(row.shopPriceMinor, shopCurrency)}
+                            {row.shopPriceMinor === null ? "Unavailable" : formatMoney(row.shopPriceMinor, shopCurrency)}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2">
                             {isResetting ? (
@@ -476,7 +537,7 @@ export function MarketCatalogDialog({
                             <input
                               type="text"
                               inputMode="decimal"
-                              disabled={!canEdit || !row.variantGid || isResetting}
+                              disabled={!canEdit || saving || !row.variantGid || isResetting}
                               aria-label={`Fixed price for ${row.productTitle} ${row.variantTitle}`}
                               placeholder="Inherited"
                               value={isResetting ? "" : (priceDrafts[row.variantId] ?? "")}
@@ -489,12 +550,12 @@ export function MarketCatalogDialog({
                           <td className="whitespace-nowrap px-3 py-2 text-right">
                             {canEdit && row.fixed ? (
                               isResetting ? (
-                                <Button type="button" variant="secondary" size="sm" onClick={() => undoReset(row.variantId)}>
+                                <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => undoReset(row.variantId)}>
                                   <Undo2 className="size-3" aria-hidden />
                                   Undo
                                 </Button>
                               ) : (
-                                <Button type="button" variant="secondary" size="sm" onClick={() => markReset(row.variantId)}>
+                                <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => markReset(row.variantId)}>
                                   <RotateCcw className="size-3" aria-hidden />
                                   Reset to default
                                 </Button>
@@ -523,6 +584,7 @@ export function MarketCatalogDialog({
                     type="button"
                     variant="secondary"
                     size="sm"
+                    disabled={saving || priceChanges.hidden > 0}
                     onClick={() => {
                       const resetInputs: Record<string, string> = {};
                       for (const [vid, row] of fixedPrices) resetInputs[vid] = minorToInput(row.priceMinor, marketCurrency);
@@ -533,7 +595,7 @@ export function MarketCatalogDialog({
                     Discard
                   </Button>
                 )}
-                <Button type="button" variant="default" size="sm" disabled={!canEdit || !priceChanges.dirty || saving} onClick={() => void savePrices()}>
+                <Button type="button" variant="default" size="sm" disabled={!canEdit || !priceChanges.dirty || saving || priceChanges.hidden > 0} onClick={() => void savePrices()}>
                   {saving ? "Saving…" : "Save price overrides"}
                 </Button>
               </div>

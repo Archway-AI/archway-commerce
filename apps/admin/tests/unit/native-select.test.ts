@@ -25,12 +25,12 @@ describe("NativeSelect", () => {
   it("lets a dense toolbar ask for a shorter control", () => {
     const html = render({ className: "h-7" });
     expect(html).toContain("h-7");
-    expect(html).not.toContain("h-8");
+    expect(html).not.toContain("h-9");
   });
 
   it("leaves a list box to the browser", () => {
     const html = render({ size: 6 });
     expect(html).not.toContain("appearance-none");
-    expect(html).not.toContain("h-8");
+    expect(html).not.toContain("h-9");
   });
 });

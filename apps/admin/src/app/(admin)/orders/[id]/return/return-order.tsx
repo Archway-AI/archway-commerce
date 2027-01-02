@@ -227,7 +227,7 @@ export function ReturnOrder({
                 <dd>{est.netMinor === 0n ? "Even" : money(est.netMinor > 0n ? est.netMinor : -est.netMinor)}</dd>
               </div>
             </dl>
-            <p className="mt-2 text-xs text-muted">An estimate. The final figures are set when the return is made.</p>
+            <p className="mt-2 text-[13px] text-muted">An estimate. The final figures are set when the return is made.</p>
           </section>
 
           <section className={card} aria-label="Return note">

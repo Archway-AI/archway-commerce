@@ -1394,8 +1394,8 @@ export function RefundOrder({
                           <tr key={l.selectionKey}>
                             <td className="py-2.5 pr-4">
                               <p className="font-medium text-fg">{l.productTitle}</p>
-                              {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
-                              {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                              {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-[13px] text-muted">{l.variantTitle}</p>}
+                              {l.sku && <p className="font-mono text-[13px] text-muted">{l.sku}</p>}
                               {splitLineIds.has(l.id) && (
                                 <p className="text-xs text-muted">
                                   {card.status === "fulfilled" ? "Shipped units (RETURN)" : "Unshipped units (CANCEL)"}
@@ -1412,7 +1412,7 @@ export function RefundOrder({
                                   setQuantities({ ...quantities, [l.selectionKey]: clamped });
                                 }}
                               />
-                              <span className="ml-1 text-xs text-muted">/ {effectiveMax}</span>
+                              <span className="ml-1 text-[13px] text-muted">/ {effectiveMax}</span>
                             </td>
                             <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
                           </tr>
@@ -1475,7 +1475,7 @@ export function RefundOrder({
 
           <Card title="Reason for refund">
             <input aria-label="Reason for refund" disabled={coordinatedLocked} className={`${field} w-full`} value={reason} onChange={(e) => setReason(e.target.value)} />
-            <p className="mt-1 text-xs text-muted">Only you and other staff can see this reason.</p>
+            <p className="mt-1 text-[13px] text-muted">Only you and other staff can see this reason.</p>
           </Card>
         </div>
 
@@ -1540,7 +1540,7 @@ export function RefundOrder({
                 </div>
               )}
               {recalculating && (
-                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-xs text-muted">
+                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-[13px] text-muted">
                   Recalculating refund quote for the current selection…
                 </p>
               )}

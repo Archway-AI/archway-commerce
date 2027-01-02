@@ -153,17 +153,24 @@ function firstName(order: ThanksOrder): string | null {
 
 // ---- the thank-you page -------------------------------------------------------------------------
 
-function detailsHtml(order: ThanksOrder): string {
+function shippingMinor(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  return typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : null;
+}
+
+function detailsHtml(order: ThanksOrder, stage: ReturnType<typeof thanksStage>): string {
   const m = (minor: bigint) => esc(formatMoney(minor, order.currency));
   const row = (label: string, value: string, cls = "") => `<div${cls ? ` class="${cls}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
   // The contact row spans both columns on a wide screen (checkout.css), so an ordinary email is not broken across lines.
   const rows = [row("Contact information", lines([...(order.email ? [order.email] : []), ...(order.phone ? [order.phone] : [])]), "contact")];
   const shipTo = addressLines(order.shippingAddress);
   if (shipTo.length) rows.push(row("Shipping address", lines(shipTo)));
-  const method = order.shippingMethod as { title?: string; amountMinor?: string } | null | undefined;
+  const method = order.shippingMethod as { title?: string; amountMinor?: unknown } | null | undefined;
   if (method?.title) {
-    const cost = method.amountMinor !== undefined && BigInt(method.amountMinor) > 0n ? ` &middot; ${m(BigInt(method.amountMinor))}` : " &middot; Free";
-    rows.push(row("Shipping method", `${esc(method.title)}${cost}`));
+    const amount = shippingMinor(method.amountMinor);
+    const cost = amount === null ? "Not known" : amount === 0n ? "Free" : m(amount);
+    rows.push(row("Shipping method", `${esc(method.title)} &middot; ${cost}`));
   }
   // The payment: each tender, what it was made with when we know, and what it took. Nothing is said of money that was not taken.
   const gifts = order.giftCards ?? [];
@@ -175,7 +182,11 @@ function detailsHtml(order: ThanksOrder): string {
     const how = order.paymentMethod ? esc(describePaymentMethod(order.paymentMethod)) : "";
     tenders.push([how, charged > 0n ? m(charged) : ""].filter(Boolean).join(" &middot; "));
   }
-  if (tenders.length) rows.push(row("Payment method", tenders.join("<br>")));
+  if (tenders.length) {
+    const amountLabel = stage === "confirmed" ? "Amount charged" : "Amount";
+    const hasMethod = order.paymentMethod || gifts.length > 0 || storeCredit > 0n;
+    rows.push(row(hasMethod ? "Payment method" : amountLabel, tenders.join("<br>")));
+  }
   const bought = order.purchasedGiftCards ?? [];
   if (bought.length) rows.push(row("Gift cards you bought", bought.map((g) => `<code>${esc(g.code)}</code> &middot; ${m(g.amountMinor)}`).join("<br>")));
   const billTo = addressLines(order.billingAddress);
@@ -196,6 +207,9 @@ const TICK = '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"
 export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
   const stage = thanksStage(order);
   const name = firstName(order);
+  const heading = stage === "confirmed"
+    ? `<span class="tick">${TICK}</span><div><p class="eyebrow">Confirmation ${esc(displayOrderName(order))}</p><h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1></div>`
+    : `<h1>Order ${esc(displayOrderName(order))}</h1>`;
   const total = esc(formatMoney(order.totalMinor, order.currency));
   const summary = summaryHtml({
     currency: order.currency,
@@ -213,9 +227,9 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
   const analytics = ctx.blocks?.events.length ? { ...ctx.analytics, blockPlacements: ctx.blocks.events } : ctx.analytics;
   const body = `<div class="layout thanks" id="thanks-root"${ctx.analytics ? ` data-analytics="${esc(JSON.stringify(analytics))}" data-email="${esc(order.email ?? "")}"${ctx.assumeConsent ? ` data-assume-consent="1"` : ""}${ctx.consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${pixels ? ` data-pixels="${esc(JSON.stringify(pixels))}"` : ""}` : ""}>
 <main id="main" class="form-col"><div class="thanks-col">
-<header class="thanks-head"><span class="tick">${TICK}</span><div><p class="eyebrow">Confirmation ${esc(displayOrderName(order))}</p><h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1></div></header>
+<header class="thanks-head">${heading}</header>
 <section class="box" aria-labelledby="status-h"><h2 id="status-h">${STAGE_TITLE[stage]}</h2><p class="lead">${thanksLead(order)}</p>${mail}</section>
-<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${ctx.blocks?.html.thank_you_after_details ?? ""}
+<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order, stage)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${ctx.blocks?.html.thank_you_after_details ?? ""}
 <div class="thanks-foot"><p class="help">${help}</p><a class="button primary" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
 </div></main>
 <aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">

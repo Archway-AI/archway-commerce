@@ -190,7 +190,7 @@ export function LinkForm({ mode, link }: { mode: "create" | "edit"; link?: Check
             </Field>
             <div>
               <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="cl-max" className="text-xs font-medium text-fg">Max uses (optional)</label>
+                <label htmlFor="cl-max" className="text-[13px] font-medium text-fg">Max uses (optional)</label>
                 <button type="button" data-testid="creator-sample-preset" onClick={() => setS(withCreatorSamplePreset)} className="cursor-pointer text-xs text-fg underline underline-offset-4">Creator $0 sample preset</button>
               </div>
               <input id="cl-max" type="number" min={1} value={s.maxUses} onChange={(e) => set({ maxUses: e.target.value })} placeholder="No limit" className={`${inputCls} w-40 tabular-nums`} />

@@ -3,6 +3,7 @@
 // Small form, dialog and menu parts shared by the customer form, the address book, the consent and tax card and the account card.
 // Kept in one file of the customers folder so the shared admin components stay untouched.
 
+import { Disclosure } from "@archwayai/ui/ui";
 import { Ellipsis, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { callAdminApi } from "../../../components/governed-notice.tsx";
@@ -18,14 +19,14 @@ import { NativeSelect } from "../../../components/ui/native-select.tsx";
 
 // ---- look ----------------------------------------------------------------------------------------------------------------------------------
 
-const BTN = "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 min-h-8 py-1 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50";
+const BTN = "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 min-h-8 py-1 text-[13px] leading-[18px] font-medium focus-visible:ring-2 focus-visible:ring-focus max-sm:min-h-11 disabled:cursor-not-allowed disabled:opacity-50";
 export const btnPrimary = `${BTN} bg-primary text-on-primary hover:bg-primary-hover`;
 export const btnSecondary = `${BTN} border border-line-strong bg-surface text-fg hover:bg-hover`;
 export const btnDanger = `${BTN} bg-danger text-bg hover:opacity-90`;
 export const btnLink = "text-sm font-medium text-fg underline underline-offset-4 hover:text-muted disabled:opacity-50";
 
 const inputClass = (invalid: boolean) =>
-  `w-full rounded-[var(--radius-sm)] border bg-bg px-3 py-1.5 text-sm text-fg placeholder:text-dim disabled:cursor-not-allowed disabled:opacity-60 ${
+  `min-h-9 w-full min-w-0 rounded-[var(--radius-sm)] border bg-surface px-3 py-1.5 text-sm leading-5 text-fg placeholder:text-dim focus-visible:ring-2 focus-visible:ring-focus max-sm:min-h-11 disabled:cursor-not-allowed disabled:opacity-60 ${
     invalid ? "border-danger" : "border-line-strong"
   }`;
 
@@ -65,17 +66,17 @@ function FieldFrame({
   children: ReactNode;
 }) {
   return (
-    <div>
-      <label htmlFor={id} className={hideLabel ? "sr-only" : "mb-1 block text-xs font-medium text-muted"}>
+    <div className="min-w-0">
+      <label htmlFor={id} className={hideLabel ? "sr-only" : "mb-1 block text-[13px] font-medium text-fg"}>
         {label}
       </label>
       {children}
       {hint && !error && (
-        <p id={`${id}-hint`} className="mt-1 text-xs text-dim">
+        <p id={`${id}-hint`} className="mt-1 text-[13px] text-muted">
           {hint}
         </p>
       )}
-      <p id={`${id}-error`} aria-live="polite" className="mt-1 text-xs text-danger empty:hidden">
+      <p id={`${id}-error`} aria-live="polite" className="mt-1 text-[13px] text-danger empty:hidden">
         {error}
       </p>
     </div>
@@ -235,26 +236,25 @@ export function CheckboxField({
   const id = useId();
   return (
     <div>
-      <div className="flex items-start gap-2">
+      <label htmlFor={id} className="flex w-fit items-center gap-2.5 text-sm max-sm:min-h-11">
         <input
           id={id}
           type="checkbox"
+          aria-invalid={error ? true : undefined}
           checked={checked}
           disabled={disabled}
           onChange={(e) => onChange(e.target.checked)}
           aria-describedby={describedBy(!!hint && `${id}-hint`, !!error && `${id}-error`)}
-          className="mt-0.5 size-4 rounded border-line-strong accent-[var(--color-primary)] disabled:opacity-50"
+          className="size-4 shrink-0 rounded border-line-strong accent-[var(--color-primary)] disabled:opacity-50"
         />
-        <label htmlFor={id} className={`text-sm ${disabled ? "text-dim" : "text-fg"}`}>
-          {label}
-        </label>
-      </div>
+        <span className={disabled ? "text-muted" : "text-fg"}>{label}</span>
+      </label>
       {hint && (
-        <p id={`${id}-hint`} className="ml-6 mt-1 text-xs text-dim">
+        <p id={`${id}-hint`} className="ml-6 mt-1 text-[13px] text-muted">
           {hint}
         </p>
       )}
-      <p id={`${id}-error`} aria-live="polite" className="ml-6 mt-1 text-xs text-danger empty:hidden">
+      <p id={`${id}-error`} aria-live="polite" className="ml-6 mt-1 text-[13px] text-danger empty:hidden">
         {error}
       </p>
     </div>
@@ -268,18 +268,20 @@ export function SwitchField({
   onChange,
   disabled,
   description,
+  error,
 }: {
   label: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean | undefined;
   description?: string | undefined;
+  error?: string | undefined;
 }) {
   const id = useId();
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
-        <p id={`${id}-label`} className="text-sm font-medium text-fg">
+        <p id={`${id}-label`} className="text-sm text-fg">
           {label}
         </p>
         <button
@@ -287,24 +289,23 @@ export function SwitchField({
           role="switch"
           aria-checked={checked}
           aria-labelledby={`${id}-label`}
-          aria-describedby={description ? `${id}-desc` : undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy(!!description && `${id}-desc`, !!error && `${id}-error`)}
           disabled={disabled}
           onClick={() => onChange(!checked)}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-            checked ? "border-primary bg-primary" : "border-line-strong bg-surface-strong"
-          }`}
+          className="inline-flex shrink-0 items-center justify-end rounded-[var(--radius-sm)] focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-50 max-sm:size-11"
         >
-          <span
-            aria-hidden="true"
-            className={`block size-3.5 rounded-full shadow transition-transform ${checked ? "translate-x-[1.125rem] bg-on-primary" : "translate-x-0.5 bg-muted"}`}
-          />
+          <span aria-hidden="true" className={`inline-flex h-[18px] w-8 items-center rounded-full transition-colors ${checked ? "bg-primary" : "bg-line-strong"}`}>
+            <span className={`size-3.5 rounded-full shadow transition-transform ${checked ? "translate-x-4 bg-on-primary" : "translate-x-0.5 bg-surface"}`} />
+          </span>
         </button>
       </div>
       {description && (
-        <p id={`${id}-desc`} className="mt-1 text-xs text-muted">
+        <p id={`${id}-desc`} className="mt-2 text-[13px] text-muted">
           {description}
         </p>
       )}
+      <p id={`${id}-error`} aria-live="polite" className="mt-1 text-[13px] text-danger empty:hidden">{error}</p>
     </div>
   );
 }
@@ -330,6 +331,7 @@ export function ErrorList({ messages }: { messages: readonly string[] }) {
  * Look up errors by `${errorPrefix}${field}`.
  */
 export function AddressFields({
+  compact = false,
   values,
   onChange,
   errors,
@@ -337,6 +339,7 @@ export function AddressFields({
   countries,
   loaded,
 }: {
+  compact?: boolean;
   values: AddressFormValues;
   onChange: (patch: Partial<AddressFormValues>) => void;
   errors: Record<string, string>;
@@ -347,8 +350,30 @@ export function AddressFields({
   const err = (k: keyof AddressFormValues) => errors[`${errorPrefix}${k}`];
   const country = countries.find((c) => c.code === values.countryCode);
   const provinces = loaded && country ? country.provinces.map((p) => ({ value: p, label: p })) : [];
+  const extraFields = [values.firstName, values.lastName, values.company, values.address2, values.phone];
+  const filled = extraFields.filter((value) => value.trim()).length;
+  const recipient = (
+    <>
+      <TextField label="First name" value={values.firstName} onChange={(v) => onChange({ firstName: v })} error={err("firstName")} autoComplete="off" />
+      <TextField label="Last name" value={values.lastName} onChange={(v) => onChange({ lastName: v })} error={err("lastName")} autoComplete="off" />
+      <div className="sm:col-span-2">
+        <TextField label="Company" value={values.company} onChange={(v) => onChange({ company: v })} error={err("company")} autoComplete="off" />
+      </div>
+    </>
+  );
+  const apartment = (
+    <div className="sm:col-span-2">
+      <TextField label="Apartment, suite, etc." value={values.address2} onChange={(v) => onChange({ address2: v })} error={err("address2")} autoComplete="off" />
+    </div>
+  );
+  const postalCode = (
+    <TextField label="Postal code" placeholder="Postal code" value={values.zip} onChange={(v) => onChange({ zip: v })} error={err("zip")} autoComplete="off" />
+  );
+  const phone = (
+    <TextField label="Phone" type="tel" inputMode="tel" value={values.phone} onChange={(v) => onChange({ phone: v })} error={err("phone")} autoComplete="off" />
+  );
   return (
-    <div className="grid gap-4 sm:grid-cols-2">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div className="sm:col-span-2">
         <SelectField
           label="Country/region"
@@ -359,25 +384,41 @@ export function AddressFields({
           error={err("countryCode")}
         />
       </div>
-      <TextField label="First name" value={values.firstName} onChange={(v) => onChange({ firstName: v })} error={err("firstName")} autoComplete="off" />
-      <TextField label="Last name" value={values.lastName} onChange={(v) => onChange({ lastName: v })} error={err("lastName")} autoComplete="off" />
+      {!compact && recipient}
       <div className="sm:col-span-2">
-        <TextField label="Company" value={values.company} onChange={(v) => onChange({ company: v })} error={err("company")} autoComplete="off" />
+        <TextField label="Address" placeholder="Street and number" value={values.address1} onChange={(v) => onChange({ address1: v })} error={err("address1")} autoComplete="off" />
       </div>
-      <div className="sm:col-span-2">
-        <TextField label="Address" value={values.address1} onChange={(v) => onChange({ address1: v })} error={err("address1")} autoComplete="off" />
-      </div>
-      <div className="sm:col-span-2">
-        <TextField label="Apartment, suite, etc." value={values.address2} onChange={(v) => onChange({ address2: v })} error={err("address2")} autoComplete="off" />
-      </div>
-      <TextField label="City" value={values.city} onChange={(v) => onChange({ city: v })} error={err("city")} autoComplete="off" />
+      {!compact && apartment}
+      <TextField label="City" placeholder="City" value={values.city} onChange={(v) => onChange({ city: v })} error={err("city")} autoComplete="off" />
+      {compact && postalCode}
       {provinces.length > 0 ? (
         <SelectField label="Province or state" value={values.provinceCode} onChange={(v) => onChange({ provinceCode: v })} options={provinces} placeholder="Select" error={err("provinceCode")} />
       ) : (
         <TextField label="Province or state" value={values.provinceCode} onChange={(v) => onChange({ provinceCode: v })} error={err("provinceCode")} autoComplete="off" />
       )}
-      <TextField label="Postal code" value={values.zip} onChange={(v) => onChange({ zip: v })} error={err("zip")} autoComplete="off" />
-      <TextField label="Phone" type="tel" inputMode="tel" value={values.phone} onChange={(v) => onChange({ phone: v })} error={err("phone")} autoComplete="off" />
+      {compact ? (
+        <Disclosure
+          className="sm:col-span-2"
+          summary={
+            <span className="inline-flex flex-col justify-center gap-0.5 text-left max-sm:min-h-11">
+              <span>{filled ? `More address details (${filled} filled in)` : "More address details"}</span>
+              <span className="text-[13px] font-normal text-muted">Recipient, company, apartment and phone</span>
+            </span>
+          }
+          openOnError
+        >
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {recipient}
+            {apartment}
+            {phone}
+          </div>
+        </Disclosure>
+      ) : (
+        <>
+          {postalCode}
+          {phone}
+        </>
+      )}
     </div>
   );
 }

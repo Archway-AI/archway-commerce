@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { CustomerImportPreview } from "../../src/components/customer-import-preview.tsx";
 import { Preview } from "../../src/app/(admin)/settings/checkout/theme/checkout-preview.tsx";
 import {
   buildMarketPreview,
@@ -299,6 +300,44 @@ describe("generic CSV import parser for products and customers", () => {
     expect(bad.items).toHaveLength(1);
     expect(bad.items[0]!.status).toBe("unlisted");
     expect(bad.errors).toHaveLength(3);
+  });
+
+  it("previews source line numbers, recognized columns and skipped duplicates without changing submitted fields", () => {
+    const result = parseCustomersCsv([
+      "Email address,First_Name,Last Name,Note,Marketing",
+      'hana@example.com,Hana,Ito,"two',
+      'lines",unsubscribed',
+      "invalid,Bad,Row,,",
+      "",
+      "dee@example.com,Dee,Marsh,,",
+      "HANA@example.com,Duplicate,Row,,",
+    ].join("\r\n"));
+    expect(result.items.map((item) => item.rowNumber)).toEqual([2, 6]);
+    expect(result.items[0]!.body).toEqual({
+      email: "hana@example.com", source: "import", firstName: "Hana", lastName: "Ito",
+      note: "two\r\nlines", emailMarketingConsent: { marketingState: "UNSUBSCRIBED" },
+    });
+    expect(result.errors.map((error) => error.row)).toEqual([4, 7]);
+    expect(result.errors[1]!.message).toContain("row 2");
+    const html = renderToStaticMarkup(createElement(CustomerImportPreview, { result }));
+    expect(html).toContain("email address");
+    expect(html).toContain("first_name");
+    const rowHeaders = Array.from(html.matchAll(/<th scope="row"[^>]*>(.*?)<\/th>/g), (match) =>
+      match[1]!.replace(/<[^>]+>/g, "").trim(),
+    );
+    expect(rowHeaders).toEqual(["Row 2", "Row 6"]);
+    expect(html).toContain("Unsubscribed");
+    expect(html).not.toContain("Duplicate");
+    expect(html).not.toContain("Bad Row");
+  });
+
+  it("keeps the original header priority and identifies unmapped columns", () => {
+    const result = parseCustomersCsv("Customer Email,Email,Email,First,Last\nignored@example.com,used@example.com,other@example.com,Test,Name");
+    expect(result.columns).toEqual({ email: "email", firstName: undefined, lastName: undefined });
+    expect(result.items[0]!.body).toEqual({ email: "used@example.com", source: "import" });
+    const html = renderToStaticMarkup(createElement(CustomerImportPreview, { result }));
+    expect(html.match(/Not mapped/g)).toHaveLength(2);
+    expect(html).not.toContain("ignored@example.com");
   });
 
   it("parses customer CSV sample, preserves unsubscribed state, unescapes formula-guarded phones, and catches invalid rows", () => {

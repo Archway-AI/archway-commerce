@@ -8,6 +8,7 @@ import { useCallback, useState, type ReactNode } from "react";
 import { callAdminApi } from "./governed-notice.tsx";
 import { errorsByField, landedValues, type UserError } from "../lib/settings-form.ts";
 import { unknownOutcomeMessage } from "../lib/settings-write.ts";
+import { INPUT, LABEL } from "./form-styles.ts";
 import { NativeSelect } from "./ui/native-select.tsx";
 
 export type SaveOutcome =
@@ -153,20 +154,18 @@ export function useSettingsForm<T extends Record<string, unknown>>(opened: T, sa
   return { values, base, set, changed, dirty: changed.length > 0, busy, outcome: stale ? CONFLICT : outcome, submit, discard, reload, fieldErrors };
 }
 
-const INPUT = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg";
-
 export function Field({ id, label, help, error, children }: { id: string; label: string; help?: string | undefined; error?: string | undefined; children: ReactNode }) {
   return (
     <div>
-      <label htmlFor={id} className="mb-1 block text-xs font-medium text-fg">{label}</label>
+      <label htmlFor={id} className={LABEL}>{label}</label>
       {children}
-      {error ? <p id={`${id}-error`} className="mt-1 text-xs text-danger">{error}</p> : help ? <p className="mt-1 text-xs text-muted">{help}</p> : null}
+      {error ? <p id={`${id}-error`} className="mt-1 text-[13px] leading-[18px] text-danger">{error}</p> : help ? <p className="mt-1 text-[13px] leading-[18px] text-muted">{help}</p> : null}
     </div>
   );
 }
 
 export function TextInput({ id, value, onChange, error, placeholder, type = "text", disabled }: { id: string; value: string; onChange: (v: string) => void; error?: string | undefined; placeholder?: string | undefined; type?: string; disabled?: boolean }) {
-  return <input id={id} type={type} value={value} disabled={disabled} placeholder={placeholder} aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined} onChange={(e) => onChange(e.target.value)} className={`${INPUT} ${error ? "border-danger" : ""} disabled:opacity-60`} />;
+  return <input id={id} type={type} value={value} disabled={disabled} placeholder={placeholder} aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined} onChange={(e) => onChange(e.target.value)} className={`${INPUT} max-sm:min-h-11 ${error ? "border-danger" : ""} disabled:opacity-60`} />;
 }
 
 export function SelectInput({ id, value, onChange, options }: { id: string; value: string; onChange: (v: string) => void; options: readonly { value: string; label: string }[] }) {
@@ -181,13 +180,13 @@ export function SelectInput({ id, value, onChange, options }: { id: string; valu
 export function RadioGroup<V extends string>({ name, legend, value, onChange, options }: { name: string; legend: string; value: V; onChange: (v: V) => void; options: readonly { value: V; label: string; help?: string }[] }) {
   return (
     <fieldset className="space-y-2.5">
-      <legend className="mb-1 text-xs font-medium text-fg">{legend}</legend>
+      <legend className={LABEL}>{legend}</legend>
       {options.map((o) => (
         <label key={o.value} className="flex cursor-pointer items-start gap-2.5">
           <input type="radio" name={name} value={o.value} checked={value === o.value} onChange={() => onChange(o.value)} className="mt-0.5 h-4 w-4 accent-[var(--ds-primary,currentColor)]" />
           <span>
             <span className="block text-sm text-fg">{o.label}</span>
-            {o.help ? <span className="block text-xs text-muted">{o.help}</span> : null}
+            {o.help ? <span className="block text-[13px] leading-[18px] text-muted">{o.help}</span> : null}
           </span>
         </label>
       ))}
@@ -201,7 +200,7 @@ export function CheckboxRow({ id, checked, onChange, label, help }: { id: string
       <input id={id} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="mt-0.5 h-4 w-4 accent-[var(--ds-primary,currentColor)]" />
       <span>
         <span className="block text-sm text-fg">{label}</span>
-        {help ? <span className="block text-xs text-muted">{help}</span> : null}
+        {help ? <span className="block text-[13px] leading-[18px] text-muted">{help}</span> : null}
       </span>
     </label>
   );

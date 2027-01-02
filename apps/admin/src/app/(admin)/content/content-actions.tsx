@@ -115,7 +115,7 @@ export function ContentWriteForms({ tab }: { tab: "menus" | "redirects" }) {
             />
           </div>
           <div>
-            <label htmlFor="menu-item-title" className="mb-1 block text-xs font-medium text-fg">
+            <label htmlFor="menu-item-title" className="mb-1 block text-[13px] font-medium text-fg">
               First link label
             </label>
             <input
@@ -127,7 +127,7 @@ export function ContentWriteForms({ tab }: { tab: "menus" | "redirects" }) {
             />
           </div>
           <div>
-            <label htmlFor="menu-item-type" className="mb-1 block text-xs font-medium text-fg">
+            <label htmlFor="menu-item-type" className="mb-1 block text-[13px] font-medium text-fg">
               First link type
             </label>
             <SimpleSelect
@@ -146,7 +146,7 @@ export function ContentWriteForms({ tab }: { tab: "menus" | "redirects" }) {
           </div>
           {menuItemType === "HTTP" && (
             <div className="sm:col-span-2 lg:col-span-4">
-              <label htmlFor="menu-item-url" className="mb-1 block text-xs font-medium text-fg">
+              <label htmlFor="menu-item-url" className="mb-1 block text-[13px] font-medium text-fg">
                 External URL (must be absolute http/https)
               </label>
               <input

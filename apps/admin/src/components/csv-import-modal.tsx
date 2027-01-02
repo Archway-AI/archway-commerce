@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Download, Upload } from "lucide-react";
 import { callAdminApi } from "./governed-notice.tsx";
+import { CustomerImportPreview } from "./customer-import-preview.tsx";
 import { BUTTON_SECONDARY } from "./page.tsx";
 import { Button } from "./ui/button.tsx";
 import {
@@ -23,7 +24,7 @@ import {
   sampleCsvFor,
   type CsvImportResource,
   type ParsedCsvResult,
-  type ParsedCustomerImport,
+  type CustomerCsvResult,
   type ParsedProductImport,
 } from "../lib/csv-import.ts";
 
@@ -54,7 +55,7 @@ export default function CsvImportModal({
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
   const [parsedProducts, setParsedProducts] = useState<ParsedCsvResult<ParsedProductImport> | null>(null);
-  const [parsedCustomers, setParsedCustomers] = useState<ParsedCsvResult<ParsedCustomerImport> | null>(null);
+  const [parsedCustomers, setParsedCustomers] = useState<CustomerCsvResult | null>(null);
 
   const parsed = resource === "products" ? parsedProducts : parsedCustomers;
   const validCount = parsed?.items.length ?? 0;
@@ -309,38 +310,7 @@ export default function CsvImportModal({
                 </div>
               )}
 
-              {resource === "customers" && parsedCustomers && parsedCustomers.items.length > 0 && (
-                <div className="min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-sm)] border border-line">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-line bg-surface-strong/50 text-muted">
-                        <th className="px-2.5 py-1.5">Name</th>
-                        <th className="px-2.5 py-1.5">Email</th>
-                        <th className="px-2.5 py-1.5">Marketing</th>
-                        <th className="px-2.5 py-1.5 text-right">Tags</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {parsedCustomers.items.slice(0, 5).map((c) => (
-                        <tr key={c.email}>
-                          <td className="px-2.5 py-1.5 font-medium text-fg">{c.displayName}</td>
-                          <td className="px-2.5 py-1.5 text-muted">{c.email}</td>
-                          <td className="px-2.5 py-1.5">
-                            {c.marketingState === "SUBSCRIBED"
-                              ? "Subscribed"
-                              : c.marketingState === "UNSUBSCRIBED"
-                                ? "Unsubscribed"
-                                : c.marketingState === "NOT_SUBSCRIBED"
-                                  ? "Not subscribed"
-                                  : "Unchanged"}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-right tabular-nums">{c.tagsCount}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              {resource === "customers" && parsedCustomers && <CustomerImportPreview result={parsedCustomers} />}
 
               {parsed.errors.length > 0 && (
                 <div role="alert" className="banner banner-warn space-y-1 text-xs">

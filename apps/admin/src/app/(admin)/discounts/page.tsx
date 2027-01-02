@@ -63,7 +63,7 @@ export default async function DiscountsPage({ searchParams }: { searchParams: Pr
         title: (
           <span className="block min-w-[220px]">
             <RowLink href={`/discounts/${d.id}`}>{d.code ? <span className="font-mono">{d.code}</span> : name}</RowLink>
-            <span className="block max-w-[420px] truncate text-xs text-muted">{summaryOf(d, session.principal.currency)}</span>
+            <span className="block max-w-[420px] truncate text-[13px] text-muted">{summaryOf(d, session.principal.currency)}</span>
           </span>
         ),
         status: <DiscountStatusBadge status={statusOf(d, now)} />,

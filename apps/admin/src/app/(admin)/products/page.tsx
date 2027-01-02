@@ -16,16 +16,37 @@ import { savedViewsFor } from "../../../lib/views.ts";
 export const metadata: Metadata = { title: "Products" };
 export const dynamic = "force-dynamic";
 
-/** "59 in stock for 6 variants", "0 in stock" in the critical colour, or "Inventory not tracked". In stock is what can be sold: on hand minus what is committed and reserved. */
-function inventoryCell(variants: { onHand?: number | null; available?: number | null }[] | undefined) {
-  if (!variants || variants.length === 0) return "";
-  const { tracked, total } = stockTotal(variants);
-  if (tracked === 0) return <span className="text-muted">Inventory not tracked</span>;
-  const tail = variants.length > 1 ? ` for ${formatInt(variants.length)} variants` : "";
+type VariantStock = { onHand?: number | null; available?: number | null };
+
+function inventoryCell(variants: VariantStock[] | undefined) {
+  if (!variants?.length) return <span className="text-muted">Inventory unavailable</span>;
+
+  // On hand can include reserved stock. Keep it separate when only some variants report availability.
+  const variantCount = variants.length;
+  const sellable = variants.filter(v => Number.isSafeInteger(v.available));
+  const onHand = variants.filter(v => v.available == null && Number.isSafeInteger(v.onHand));
+  const untracked = variants.filter(v => v.available === null && v.onHand === null).length;
+  const missing = variantCount - sellable.length - onHand.length - untracked;
+  if (untracked === variantCount) return <span className="text-muted">Inventory not tracked</span>;
+
+  function quantity(rows: VariantStock[], label: string) {
+    if (!rows.length) return null;
+    const { total } = stockTotal(rows);
+    if (!Number.isSafeInteger(total)) return <span className="block text-muted">Inventory unavailable</span>;
+    const tail = variantCount > 1 ? ` for ${formatInt(rows.length)} ${rows.length === 1 ? "variant" : "variants"}` : "";
+    return (
+      <span className="block">
+        <span className={total <= 0 ? "text-danger" : ""}>{formatInt(total)} {label}</span>
+        {tail}
+      </span>
+    );
+  }
   return (
-    <span className="whitespace-nowrap tabular-nums">
-      <span className={total <= 0 ? "text-danger" : ""}>{formatInt(total)} in stock</span>
-      {tail}
+    <span className="block max-w-52 whitespace-normal wrap-anywhere tabular-nums">
+      {quantity(sellable, "in stock")}
+      {quantity(onHand, "on hand")}
+      {untracked > 0 && <span className="block text-muted">{formatInt(untracked)} {untracked === 1 ? "variant" : "variants"} not tracked</span>}
+      {missing > 0 && <span className="block text-muted">Inventory unavailable for {formatInt(missing)} {missing === 1 ? "variant" : "variants"}</span>}
     </span>
   );
 }
@@ -42,6 +63,8 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
   const items = loaded.items;
 
   const rows: IndexRow[] = items.map((p) => {
+    const variants = p.variants ?? [];
+    const subtitle = variants.length > 1 ? `${formatInt(variants.length)} variants` : variants[0]?.title?.trim();
     const categoryLabel = p.categoryName ?? p.categoryId ?? "";
     const categoryTitle = p.categoryFullName && p.categoryFullName !== categoryLabel ? p.categoryFullName : categoryLabel;
     return {
@@ -68,7 +91,12 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
             ) : (
               <span className="block size-7 shrink-0 rounded-[var(--radius-sm)] border border-line bg-surface-strong" aria-hidden />
             )}
-            <RowLink href={`/products/${p.id}`} strong={false}>{p.title}</RowLink>
+            <span className="min-w-0 max-w-96 whitespace-normal wrap-anywhere">
+              <RowLink href={`/products/${p.id}`} strong={false}>{p.title}</RowLink>
+              {subtitle && subtitle !== p.title && subtitle !== "Default Title" && (
+                <span className="block text-xs text-muted">{subtitle}</span>
+              )}
+            </span>
           </span>
         ),
         status: <ProductStatusBadge status={p.status} />,
@@ -78,8 +106,8 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
             {categoryLabel}
           </span>
         ) : "",
-        channels: p.status === "active" ? "1" : "0",
-        catalogs: "0",
+        channels: <span className="text-muted">Not reported</span>,
+        catalogs: <span className="text-muted">Not reported</span>,
         type: p.productType ?? "",
         vendor: p.vendor ?? "",
       },

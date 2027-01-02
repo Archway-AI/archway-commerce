@@ -45,7 +45,8 @@ it("shows received event names and the engine's custom pixel availability", asyn
   } });
   const out = html(await CustomerEventsPage());
   expect(out).toContain("1 event in the last 7 days");
-  expect(out).toContain("checkout_started");
+  expect(out).toContain(">Checkout started</td>");
+  expect(out).not.toContain("checkout_started");
   expect(out).toContain("Only the built-in pixel is available.");
 });
 

@@ -1,4 +1,4 @@
-import { formatMoney } from "./format.ts";
+import { formatRefundAmount } from "./format.ts";
 
 export type OnceValue = {
   field: "giftCardCode";
@@ -35,7 +35,7 @@ function replacementCardLabel(body: Record<string, unknown>): string {
   const refund = asRecord(body.refund);
   const currency = typeof refund?.currency === "string" ? refund.currency : undefined;
   if (replacement && (typeof replacement.amountMinor === "string" || typeof replacement.amountMinor === "number")) {
-    const amount = formatMoney(replacement.amountMinor, currency ?? "USD");
+    const amount = formatRefundAmount(replacement.amountMinor, currency) ?? "Amount unavailable";
     return `Replacement gift card code (${amount})`;
   }
   return "Replacement gift card code";
@@ -52,10 +52,10 @@ export function extractReplacementGiftCard(body: unknown): OnceValue | null {
   };
 }
 
-function formatAllocationItem(item: RefundAllocation, currency: string): string | null {
+function formatAllocationItem(item: RefundAllocation, currency: unknown): string | null {
   if (!item || typeof item !== "object") return null;
   const amount = typeof item.amountMinor === "string" || typeof item.amountMinor === "number"
-    ? formatMoney(item.amountMinor, currency)
+    ? formatRefundAmount(item.amountMinor, currency) ?? "Amount unavailable"
     : null;
   const tail = typeof item.lastCharacters === "string" && item.lastCharacters ? ` ····${item.lastCharacters}` : "";
   if (item.tender === "replacement_gift_card") return `Replacement gift card${tail}${amount ? ` (${amount})` : ""}`;
@@ -77,7 +77,7 @@ function formatPlainValue(v: unknown): string {
 }
 
 /** Plain summary rows for `result.body` returned by /approvals/:id/execute or /approve, excluding one-time secrets shown separately. */
-export function summarizeResultBody(body: unknown): { rows: { label: string; value: string }[]; error: string | null } {
+export function summarizeResultBody(body: unknown, refundOnly = false): { rows: { label: string; value: string }[]; error: string | null } {
   const rec = asRecord(body);
   if (!rec) return { rows: [], error: null };
   const error = typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : null;
@@ -86,14 +86,13 @@ export function summarizeResultBody(body: unknown): { rows: { label: string; val
   const refund = asRecord(rec.refund);
   const order = asRecord(rec.order);
   if (refund) {
-    const currency = typeof refund.currency === "string" ? refund.currency : "USD";
+    const currency = refund.currency;
     if (order && (typeof order.number === "number" || typeof order.number === "string")) {
       rows.push({ label: "Order", value: `#${order.number}` });
     }
-    if (typeof refund.amountMinor === "number" || typeof refund.amountMinor === "string") {
-      const status = typeof refund.status === "string" ? ` (${refund.status})` : "";
-      rows.push({ label: "Refund", value: `${formatMoney(refund.amountMinor, currency)}${status}` });
-    }
+    const status = typeof refund.status === "string" ? ` (${refund.status})` : "";
+    const amount = formatRefundAmount(refund.amountMinor, currency) ?? "Amount unavailable";
+    rows.push({ label: "Refund", value: `${amount}${status}` });
     if (Array.isArray(rec.allocation)) {
       const parts = (rec.allocation as RefundAllocation[])
         .map((a) => formatAllocationItem(a, currency))
@@ -103,6 +102,8 @@ export function summarizeResultBody(body: unknown): { rows: { label: string; val
     return { rows, error };
   }
 
+  // A refund error may contain private fields. Never fall back to listing its raw response.
+  if (refundOnly) return { rows, error };
   for (const [k, v] of Object.entries(rec)) {
     if (ONCE_FIELDS.has(k) || k === "error" || k === "userErrors") continue;
     const label = k.replace(/([A-Z])/g, " $1").replace(/_/g, " ").trim();

@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AdminShell, findActiveConsoleStore, formatNavCount, type AdminShellClientProps } from "../../src/components/admin-shell.tsx";
+import { HomeSetupCollapsedPill } from "../../src/components/home-setup-guide.tsx";
 import type { ConsoleFrameState } from "../../src/lib/console-frame.ts";
 import { navForRole, titleBarForPath } from "../../src/lib/nav.ts";
 import type { Role } from "../../src/lib/session.ts";
@@ -10,6 +11,7 @@ import type { Role } from "../../src/lib/session.ts";
 const place = vi.hoisted(() => ({ pathname: "/products", search: "" }));
 const mockConsoleFrame = vi.hoisted(() => ({ value: undefined as ConsoleFrameState | undefined }));
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
   usePathname: () => place.pathname,
   useSearchParams: () => new URLSearchParams(place.search),
 }));
@@ -75,25 +77,45 @@ const title = (html: string) => [...html.matchAll(/<h1[^>]*>([^<]*)/g)].map((m) 
 const entries = (html: string) => [...html.matchAll(/class="aui-frame__item[^"]*"[^>]*>(.*?)<\/a>/g)].map((m) => m[1]!.replace(/<svg.*?<\/svg>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
 
 describe("the shared menu", () => {
+  test("names the subscriptions workspace within Products", () => {
+    expect(title(firstPaint("/subscriptions"))).toEqual(["Subscriptions"]);
+  });
+
   test("names the page, the app and the store in the first paint, and says nothing about Console", () => {
     const html = firstPaint("/products");
     expect(title(html)).toEqual(["Products"]);
     expect(html).toContain("Commerce");
     expect(html).toContain("Archway Goods");
+    expect(html).not.toContain("aui-store-icon");
+    const separate = firstPaint("/products", { organizationName: "Other organization" });
+    expect(separate).toContain("Other organization");
+    expect(separate).toContain("Archway Goods");
+    expect(separate).toContain("aui-store-icon");
     expect(html).not.toMatch(/Console|Loading organization|Organization unavailable/);
   });
 
   test("holds Console's place while it is asked, for a person who came in through Console", () => {
     const html = firstPaint("/products", { consoleSession: "shop_1:key_1" });
     expect(html).toContain("Loading organization");
-    expect(entries(html)).toContain("Orders");
+    expect(entries(html)).toContain("Orders …");
   });
 
-  test("lists the open entry's pages, counts open orders and keeps settings last", () => {
-    expect(entries(firstPaint("/collections", { openOrdersCount: 5 }))).toEqual([
-      "Home", "Orders 5", "Products", "Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles",
-      "Customers", "Marketing", "Discounts", "Content", "Markets", "Finance", "Analytics", "Store settings",
+  test("links the open entry’s tabs separately, counts open orders and keeps settings last", () => {
+    const html = firstPaint("/collections", { openOrdersCount: 5 });
+    for (const href of ["/products", "/collections", "/inventory", "/gift-cards"]) expect(html).toContain(`href="${href}"`);
+    expect(html).toContain('href="/subscriptions"');
+    expect(html).toContain('href="/bundles"');
+    expect(entries(html)).toEqual([
+      "Home", "Orders 5", "Products",
+      "Customers", "Discounts", "Content", "Markets", "Marketing", "Finance", "Analytics", "Store settings",
     ]);
+  });
+
+  test("distinguishes a pending sidebar count from an empty list", () => {
+    expect(firstPaint("/orders")).toContain('aria-label="Orders, count loading"');
+    const empty = firstPaint("/orders", { openOrdersCount: 0 });
+    expect(entries(empty)).toContain("Orders");
+    expect(empty).not.toContain("Orders, count loading");
   });
 
   test("caps large sidebar counts at 999+ while exposing the exact formatted total via tooltip and aria-label", () => {
@@ -114,17 +136,21 @@ describe("the shared menu", () => {
   test("shows Approvals only while one is waiting, and always to an agent, who has no settings", () => {
     expect(entries(firstPaint("/", { pendingApprovalsCount: 2 })).slice(-2)).toEqual(["Approvals 2", "Store settings"]);
     expect(entries(firstPaint("/"))).not.toContain("Approvals");
-    expect(entries(firstPaint("/", { role: "agent" })).at(-1)).toBe("Approvals");
+    expect(entries(firstPaint("/", { role: "agent" })).at(-1)).toBe("Approvals …");
+    const agent = entries(firstPaint("/approvals", { role: "agent", pendingApprovalsCount: 3, openOrdersCount: 0 }));
+    expect(agent).toContain("Approvals 3");
+    expect(agent).not.toContain("Store settings");
+    expect(agent).not.toContain("Payments");
   });
 
   test("gives the column to the settings list on every settings page", () => {
-    for (const path of ["/settings", "/settings/billing", "/users", "/keys", "/approvals"]) {
+    for (const path of ["/settings", "/settings/billing", "/users", "/keys"]) {
       const html = firstPaint(path);
       expect(html, path).toContain('<nav aria-label="Settings" class="aui-frame__list">');
       expect(entries(html), path).toEqual([]);
     }
-    // An agent has no settings list, so its Approvals page keeps the menu.
-    expect(entries(firstPaint("/approvals", { role: "agent" }))).toContain("Orders");
+    expect(entries(firstPaint("/approvals"))).toContain("Orders …");
+    expect(entries(firstPaint("/approvals", { role: "agent" }))).toContain("Orders …");
   });
 
   test("renders the amber Shadow banner only when the active Console store has isShadow=true", () => {
@@ -148,8 +174,9 @@ describe("the shared menu", () => {
       consoleStoreId: "store_shadow",
       storeName: "Storybook Press (Shadow)",
     });
-    expect(shadowHtml).toContain('data-testid="shadow-store-banner"');
-    expect(shadowHtml).toContain("Shadow store — live emails, shipments, and webhooks are fenced.");
+    expect(shadowHtml).toContain("aui-frame__notice");
+    expect(shadowHtml).toContain("<strong>Test store</strong>");
+    expect(shadowHtml).toContain("Live emails, shipments and events are paused.");
   });
 
   test("renders Tag and Document glyphs for Discounts and Content instead of chart icons", () => {
@@ -177,6 +204,41 @@ describe("the shared menu", () => {
 });
 
 describe("findActiveConsoleStore", () => {
+  const shadow = { id: "shadow", name: " Goods ", host: "archway", isShadow: true } as const;
+  const live = { id: "live", name: "GOODS", host: "archway", isShadow: false } as const;
+
+  test("resolves duplicate names only by explicit ID or a unique Commerce installation", () => {
+    for (const stores of [[shadow, live], [live, shadow]]) {
+      const frame = makeConsoleFrame(stores);
+      expect(findActiveConsoleStore(frame, "Goods")).toBeNull();
+      expect(findActiveConsoleStore(frame, "Goods", "shadow")).toBe(shadow);
+      expect(findActiveConsoleStore(frame, "Goods", "missing")).toBeNull();
+      expect(findActiveConsoleStore(makeConsoleFrame(stores, ["live"]), "Goods")).toBe(live);
+    }
+    const excluded = makeConsoleFrame([shadow, { ...live, name: "Books" }], ["live"]);
+    expect(findActiveConsoleStore(excluded, "Goods")).toBeNull();
+    expect(findActiveConsoleStore(makeConsoleFrame([shadow], []), "Goods")).toBeNull();
+  });
+
+  test("keeps setup accessible without claiming a store status until the store is identified", () => {
+    const props = {
+      storeName: "Goods",
+      consoleSession: "shop_1:key_1",
+      children: createElement(HomeSetupCollapsedPill, { inspectHref: "/?setup=1" }),
+    };
+    for (const state of ["loading", "unavailable", makeConsoleFrame([{ id: "legacy", host: "archway", name: "Goods" }]), makeConsoleFrame([shadow, live])] as const) {
+      mockConsoleFrame.value = state;
+      const html = firstPaint("/", props);
+      expect(html).toContain("Inspect setup");
+      expect(html).not.toMatch(/Store active|Test store|Shadow store|events are paused/);
+      expect(html.includes("Store status unknown")).toBe(state !== "loading");
+    }
+    expect(firstPaint("/", { ...props, consoleStoreId: "shadow" })).toContain("Test store");
+    expect(firstPaint("/", { ...props, consoleStoreId: "live" })).toContain("Store active");
+    mockConsoleFrame.value = "none";
+    expect(firstPaint("/", { ...props, consoleSession: null })).toContain("Store active");
+  });
+
   test("matches by consoleStoreId first, then Archway store name, then single Archway store fallback", () => {
     expect(findActiveConsoleStore("none", "Storybook Press")).toBeNull();
     expect(findActiveConsoleStore("loading", "Storybook Press")).toBeNull();

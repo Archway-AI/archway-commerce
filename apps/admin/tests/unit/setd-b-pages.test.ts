@@ -73,8 +73,20 @@ describe("group b pages", () => {
   it("Pickup in store: On while an option is active", async () => {
     engine();
     const out = html(await PickupPage());
-    expect(out).toContain("On. Customers can choose these options at checkout.");
+    expect(out).toContain("On. Active pickup options apply to the whole store.");
     expect(out).toContain("Add pickup option");
+  });
+
+  it("Pickup in store: Off while every option is inactive", async () => {
+    engine({ "/shipping": { fallbackFlatMinor: "500", zones: [zone], pickup: [rate({ id: "p1", zoneId: null, kind: "pickup", name: "Pickup in store", amountMinor: "0", active: false })] } });
+    const out = html(await PickupPage());
+    expect(out).toContain("Off. Edit an option to turn it on or add a new one for the whole store.");
+  });
+
+  it("Pickup in store: Off with no options", async () => {
+    engine({ "/shipping": { fallbackFlatMinor: "500", zones: [zone], pickup: [] } });
+    const out = html(await PickupPage());
+    expect(out).toContain("Off. Add a pickup option for the whole store.");
   });
 
   it("Taxes and duties: Tax service row, Tax regions table, per-market tax display, no Save tax mode", async () => {

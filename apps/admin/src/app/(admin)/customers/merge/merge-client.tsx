@@ -682,7 +682,7 @@ function NoteRow({
           <button type="button" onClick={() => onDraft([aNote, bNote].filter(Boolean).join("\n\n"))} className={`${plainButton} mt-2`}>
             Keep both notes
           </button>
-          <label htmlFor={`${id}-note`} className="mb-1 mt-3 block text-xs font-medium text-fg">
+          <label htmlFor={`${id}-note`} className="mb-1 mt-3 block text-[13px] font-medium text-fg">
             Note for the merged customer
           </label>
           <textarea

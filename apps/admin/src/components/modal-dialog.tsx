@@ -50,11 +50,11 @@ export function ModalDialog({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className={`m-auto ${size === "wide" ? "max-h-[calc(100vh-4rem)] w-[min(64rem,calc(100vw-2rem))] overflow-y-auto" : "w-[min(30rem,calc(100vw-2rem))]"} rounded-[var(--radius-lg)] border border-line bg-surface p-0 text-fg backdrop:bg-black/40`}
+      className={`m-auto ${size === "wide" ? "max-h-[calc(100vh-4rem)] w-[min(64rem,calc(100vw-2rem))] overflow-y-auto" : "w-[min(30rem,calc(100vw-2rem))]"} rounded-[var(--radius-lg)] border border-line bg-surface p-0 text-fg backdrop:bg-dialog-scrim`}
     >
       {open && (
-        <div className="p-5">
-          <h2 id={titleId} className="text-base font-semibold text-fg">
+        <div className="[--aui-dialog-pad:1.25rem] p-[var(--aui-dialog-pad)]">
+          <h2 id={titleId} className="text-lg leading-6 font-semibold text-fg">
             {title}
           </h2>
           <div className="mt-3">{children}</div>

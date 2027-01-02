@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownUp, Boxes, ChevronDown, ChevronLeft, ChevronRight, Columns3, FileEdit, FileText, Gift, Link2, ListFilter, Menu as MenuIcon, MoreHorizontal, Package, Percent, Plus, Repeat, RotateCcw, Search, ShieldCheck,
   ShoppingBag, Users, X, Landmark, ShieldAlert,
 } from "lucide-react";
+import { captureReport, CaptureResults, type CaptureReport } from "./capture-results.tsx";
+import type { Answer } from "../lib/action-outcome.ts";
+import { APPROVER_HINT } from "../lib/format.ts";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "./governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "./page.tsx";
 import { Badge } from "./ui/badge.tsx";
@@ -18,10 +21,8 @@ import { NativeSelect } from "./ui/native-select.tsx";
 import { SimpleTooltip, TooltipProvider } from "./ui/tooltip.tsx";
 import { activeView, filterQuery, nextServerSort, parseServerSort, tabHrefWithSort, type SavedView } from "../lib/index-query.ts";
 import {
-  buildStorePagePath,
+  readStoreSelection,
   DEFAULT_STORE_SELECTION_MAX,
-  extractStorePageItems,
-  mergeStoreSelected,
   type SelectAllConfig,
   type StoreSelectedItem,
 } from "../lib/index-selection.ts";
@@ -81,6 +82,7 @@ export type SelectionLink = {
 export type EmptyConfig = {
   icon: EmptyIcon;
   text: string;
+  filteredText?: string | undefined;
   actionLabel?: string | undefined;
   actionHref?: string | undefined;
   actionName?: string | undefined;
@@ -144,8 +146,19 @@ export function IndexTable(props: IndexTableProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [storeSelection, setStoreSelection] = useState<{ items: StoreSelectedItem[]; capped: boolean } | null>(null);
   const [selectingStore, setSelectingStore] = useState(false);
+  const selectionRequest = useRef<AbortController | null>(null);
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
-  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const [result, setFeedback] = useState<ActionFeedback | CaptureReport | null>(null);
+  const feedback = result?.kind === "captures" ? null : result;
+  // Orders is keyed by store, staff and grants. A fresh marker prevents a
+  // remount from resuming the old batch. Leave any request already sent alone.
+  const captureView = useRef<AbortSignal | null>(null);
+  useLayoutEffect(() => {
+    if (resource !== "orders") return;
+    const view = new AbortController();
+    captureView.current = view.signal;
+    return () => view.abort();
+  }, [resource, staffId]);
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -226,48 +239,68 @@ export function IndexTable(props: IndexTableProps) {
   const allSelected = rows.length > 0 && selected.size === rows.length;
   const tabMatch = tabs.find((t) => (serverSort ? t.query === currentWithoutSort : t.query === current));
 
+  function cancelStoreSelection() {
+    selectionRequest.current?.abort();
+    selectionRequest.current = null;
+    setSelectingStore(false);
+  }
+
+  // Erasing customers or removing a filtered tag can change the page during refresh.
+  // Keep the result and any in-flight action, but never reuse a confirmation or a store-wide selection.
+  const customerRows = resource === "customers" ? JSON.stringify(rows.map(row => row.id)) : null;
+  const [previousRows, setPreviousRows] = useState(customerRows);
+  if (previousRows !== customerRows) {
+    setPreviousRows(customerRows);
+    setSelected(new Set(storeSelection ? [] : rows.filter(row => selected.has(row.id)).map(row => row.id)));
+    setStoreSelection(null);
+    setShowSelectedOnly(false);
+    setConfirmAction(null);
+    setTagAction(null);
+    setCollectionAction(null);
+  }
+  useLayoutEffect(() => cancelStoreSelection, [customerRows]);
+
+  function selectPage() {
+    cancelStoreSelection();
+    setStoreSelection(null);
+    setSelected(new Set(rows.map((r) => r.id)));
+  }
+
   function clearAllSelection() {
+    cancelStoreSelection();
     setSelected(new Set());
     setStoreSelection(null);
     setShowSelectedOnly(false);
   }
 
   async function selectAllMatchingInStore() {
-    if (!props.selectAllConfig || selectingStore) return;
+    if (!props.selectAllConfig || selectionRequest.current || busy || confirmAction || tagAction || collectionAction) return;
+    const request = new AbortController();
+    selectionRequest.current = request;
     setSelectingStore(true);
-    setFeedback(null);
-    const max = props.selectAllConfig.max ?? DEFAULT_STORE_SELECTION_MAX;
-    let collected: StoreSelectedItem[] = rows.map((r) => ({
+    if (result?.kind !== "captures") setFeedback(null);
+    const pageItems = rows.map((r) => ({
       id: r.id,
       version: r.version ?? 1,
       ...(r.linkValue ? { linkValue: r.linkValue } : {}),
     }));
-    let capped = false;
-    let cursor: string | null = null;
     try {
-      for (let page = 0; page < 10; page += 1) {
-        const path = buildStorePagePath(props.selectAllConfig, cursor, Math.min(100, max));
-        const res = await callAdminApi<Record<string, unknown>>(path, { method: "GET" });
-        if (!res.ok || !res.data) {
-          setFeedback({ kind: "error", message: res.error ?? "Could not load matching items across pages." });
-          return;
-        }
-        const extracted = extractStorePageItems(res.data, props.selectAllConfig);
-        const merged = mergeStoreSelected(collected, extracted.items, max);
-        collected = merged.items;
-        if (merged.capped || (extracted.nextCursor && collected.length >= max)) {
-          capped = true;
-          break;
-        }
-        if (!extracted.nextCursor) break;
-        cursor = extracted.nextCursor;
+      const result = await readStoreSelection(
+        props.selectAllConfig, pageItems, request.signal,
+        path => callAdminApi<Record<string, unknown>>(path, { method: "GET" }),
+      );
+      if (request.signal.aborted || !result) return;
+      if ("error" in result) {
+        setFeedback({ kind: "error", message: result.error });
+        return;
       }
       setSelected(new Set(rows.map((r) => r.id)));
-      setStoreSelection({ items: collected, capped });
-    } catch {
-      setFeedback({ kind: "error", message: "Could not load matching items across pages." });
+      setStoreSelection(result);
     } finally {
-      setSelectingStore(false);
+      if (!request.signal.aborted) {
+        selectionRequest.current = null;
+        setSelectingStore(false);
+      }
     }
   }
 
@@ -301,6 +334,9 @@ export function IndexTable(props: IndexTableProps) {
   }
 
   async function executeBulk(a: BulkAction, tagsList?: string[], pickedCollection?: CollectionOption) {
+    const capture = resource === "orders" && a.action === "cm.orders.capture";
+    const view = capture ? captureView.current : null;
+    if (capture && (!view || view.aborted)) return;
     setBusy(true);
     setFeedback(null);
     const activeItems: StoreSelectedItem[] = storeSelection
@@ -310,6 +346,7 @@ export function IndexTable(props: IndexTableProps) {
           return { id, version: row?.version ?? 1, ...(row?.linkValue ? { linkValue: row.linkValue } : {}) };
         });
     const ids = activeItems.map((x) => x.id);
+    const captureReplies: Answer[] | null = capture ? [] : null;
     let done = false;
 
     try {
@@ -379,30 +416,37 @@ export function IndexTable(props: IndexTableProps) {
             ...(a.body !== undefined ? { body: a.body } : {}),
             idempotencyKey: `ui-bulk-${a.action}-${item.id}-${crypto.randomUUID()}`,
           });
+          if (view?.aborted) return;
+          captureReplies?.push(res);
           if (res.pending) {
             pending += 1;
             firstPending ??= res.pending;
           } else if (res.ok) ok += 1;
           else errors.push(res.error ?? "failed");
         }
-        if (errors.length > 0) setFeedback({ kind: "error", message: `${errors.length} of ${ids.length} failed: ${errors[0]}` });
+        if (captureReplies) setFeedback(captureReport(staffId, activeItems, captureReplies));
+        else if (errors.length > 0) setFeedback({ kind: "error", message: `${errors.length} of ${ids.length} failed: ${errors[0]}` });
         else if (pending > 0 && firstPending) setFeedback({ kind: "pending", ...firstPending, reason: `${pending} sent for approval. ${firstPending.reason}` });
         else setFeedback({ kind: "ok", message: `${a.label}: ${ok} done.` });
         done = errors.length === 0;
       }
     } catch {
+      if (view?.aborted) return;
       // The request never got an answer (the network dropped): say so, and keep the selection so a retry does not mean picking the rows again.
-      setFeedback({ kind: "error", message: `${a.label} did not get an answer. Check the list before you try again: some rows may have changed.` });
+      if (captureReplies) setFeedback(captureReport(staffId, activeItems, captureReplies));
+      else setFeedback({ kind: "error", message: `${a.label} did not get an answer. Check the list before you try again: some rows may have changed.` });
     } finally {
       setBusy(false);
       setConfirmAction(null);
       setTagAction(null);
       setCollectionAction(null);
-      if (done) {
-        clearAllSelection();
+      if (!view?.aborted) {
+        if (done) clearAllSelection();
+        router.refresh();
+        requestAnimationFrame(() => {
+          if (!view?.aborted) feedbackRef.current?.focus();
+        });
       }
-      router.refresh();
-      requestAnimationFrame(() => feedbackRef.current?.focus());
     }
   }
 
@@ -497,6 +541,7 @@ export function IndexTable(props: IndexTableProps) {
   const tab = (active: boolean) =>
     `inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] font-medium ${active ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover"}`;
 
+  const activeFilter = adding ? filters.find(f => f.key === adding) : undefined;
   const gate = "text-[13px]";
   const iconBtn = "inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg";
   const someSelected = selected.size > 0 && !allSelected;
@@ -509,10 +554,7 @@ export function IndexTable(props: IndexTableProps) {
         ref={(el) => { if (el) el.indeterminate = someSelected; }}
         onChange={() => {
           if (allSelected) clearAllSelection();
-          else {
-            setStoreSelection(null);
-            setSelected(new Set(rows.map((r) => r.id)));
-          }
+          else selectPage();
         }}
       />
       {props.selectAllConfig && (
@@ -521,19 +563,14 @@ export function IndexTable(props: IndexTableProps) {
             <button
               type="button"
               aria-label="Selection options"
-              disabled={selectingStore}
+              disabled={selectingStore || busy}
               className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted hover:bg-hover hover:text-fg"
             >
               <ChevronDown className="size-3" aria-hidden />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
-            <DropdownMenuItem
-              onSelect={() => {
-                setStoreSelection(null);
-                setSelected(new Set(rows.map((r) => r.id)));
-              }}
-            >
+            <DropdownMenuItem onSelect={selectPage}>
               Select this page ({rows.length})
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => void selectAllMatchingInStore()}>
@@ -714,6 +751,13 @@ export function IndexTable(props: IndexTableProps) {
         </Dialog>
       )}
 
+      {result?.kind === "captures" && resource === "orders" && result.staffId === staffId &&
+        bulkActions.some(a => a.action === "cm.orders.capture") && (
+          <div ref={feedbackRef} tabIndex={-1} className="m-3 outline-none">
+            <CaptureResults report={result} approverHint={APPROVER_HINT} />
+          </div>
+        )}
+
       {/* One line: view tabs, search, filter, columns, sort. */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-2 py-1.5">
         <div role="tablist" aria-label="Saved views" className="flex flex-wrap items-center gap-0.5">
@@ -862,52 +906,48 @@ export function IndexTable(props: IndexTableProps) {
               </button>
             );
           })}
-          {adding && (() => {
-            const f = filters.find((x) => x.key === adding);
-            if (!f) return null;
-            return (
-              <span className="flex items-center gap-1.5 rounded-[var(--radius-md)] border border-line-strong bg-bg px-2 py-1">
-                <span className="text-xs text-muted">{f.label}</span>
-                {f.type === "select" ? (
-                  <NativeSelect
-                    aria-label={f.label}
-                    ref={(field) => { filterFieldRef.current = field; }}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    className="h-7 w-40 border border-line bg-surface px-2 text-xs"
-                  >
-                    <option value="">Any</option>
-                    {f.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                  </NativeSelect>
-                ) : (
-                  <Input
-                    aria-label={f.label}
-                    ref={(field) => { filterFieldRef.current = field; }}
-                    type={f.type === "date" ? "date" : "text"}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        setAdding(null);
-                      } else if (e.key === "Enter") {
-                        e.preventDefault();
-                        go({ ...filterOnly(), [f.key]: draft });
-                        setAdding(null);
-                      }
-                    }}
-                    className="h-7 w-40 text-xs"
-                  />
-                )}
-                <Button type="button" size="sm" data-archway-action="admin.filter.apply" onClick={() => { go({ ...filterOnly(), [f.key]: draft }); setAdding(null); }}>
-                  Apply
-                </Button>
-                <button type="button" aria-label="Cancel filter" onClick={() => setAdding(null)} className="rounded p-1 hover:bg-hover cursor-pointer">
-                  <X className="size-3" aria-hidden />
-                </button>
-              </span>
-            );
-          })()}
+          {activeFilter && (
+            <span className="flex items-center gap-1.5 rounded-[var(--radius-md)] border border-line-strong bg-bg px-2 py-1">
+              <span className="text-xs text-muted">{activeFilter.label}</span>
+              {activeFilter.type === "select" ? (
+                <NativeSelect
+                  aria-label={activeFilter.label}
+                  ref={(field) => { filterFieldRef.current = field; }}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  className="h-7 w-40 border border-line bg-surface px-2 text-xs"
+                >
+                  <option value="">Any</option>
+                  {activeFilter.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </NativeSelect>
+              ) : (
+                <Input
+                  aria-label={activeFilter.label}
+                  ref={(field) => { filterFieldRef.current = field; }}
+                  type={activeFilter.type === "date" ? "date" : "text"}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setAdding(null);
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      go({ ...filterOnly(), [activeFilter.key]: draft });
+                      setAdding(null);
+                    }
+                  }}
+                  className="h-7 w-40 text-xs"
+                />
+              )}
+              <Button type="button" size="sm" data-archway-action="admin.filter.apply" onClick={() => { go({ ...filterOnly(), [activeFilter.key]: draft }); setAdding(null); }}>
+                Apply
+              </Button>
+              <button type="button" aria-label="Cancel filter" onClick={() => setAdding(null)} className="rounded p-1 hover:bg-hover cursor-pointer">
+                <X className="size-3" aria-hidden />
+              </button>
+            </span>
+          )}
           {chips.length > 0 && <button type="button" onClick={() => go(params.q ? { q: params.q } : {})} className="text-xs text-muted underline cursor-pointer">Clear all</button>}
           {current !== "" && !matched && (!tabMatch || Boolean(activeSortParam)) && !saving && (
             <button type="button" data-archway-action="admin.view.save" onClick={() => setSaving(true)} className="ml-auto inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-0.5 text-xs font-medium text-muted hover:bg-hover cursor-pointer">
@@ -939,12 +979,18 @@ export function IndexTable(props: IndexTableProps) {
           <button type="button" onClick={() => router.refresh()} className="cursor-pointer font-medium underline">Try again</button>
         </div>
       )}
+      {selectingStore && (
+        <div className="m-3 flex flex-wrap items-center gap-2 text-sm" role="status">
+          Loading matching items…
+          <button type="button" onClick={cancelStoreSelection} className="cursor-pointer underline max-sm:min-h-11">Cancel selection</button>
+        </div>
+      )}
       {feedback && <div ref={feedbackRef} tabIndex={-1} className="m-3 outline-none"><GovernedFeedback feedback={feedback} /></div>}
 
       {props.error && rows.length === 0 ? null : rows.length === 0 ? (
         <div className="flex flex-col items-center gap-2 px-6 py-14 text-center" data-testid="index-empty">
           <EmptyIconC className="size-9 text-dim" aria-hidden />
-          <p className="max-w-sm text-sm text-fg">{current !== "" ? "No results match these filters." : empty.text}</p>
+          <p className="max-w-sm text-sm text-fg">{current !== "" ? (empty.filteredText ?? "No results match these filters.") : empty.text}</p>
           {current === "" && empty.actionLabel && empty.actionHref && (
             <Link href={empty.actionHref} prefetch={false} data-archway-action={empty.actionName ?? `${resource}.create`} className={`${BUTTON_PRIMARY} mt-2`}>{empty.actionLabel}</Link>
           )}
@@ -970,7 +1016,7 @@ export function IndexTable(props: IndexTableProps) {
                       {allSelectionLinks
                         .filter((link) => (link.min === undefined || activeSelectionCount >= link.min) && (link.max === undefined || activeSelectionCount <= link.max))
                         .map((link) =>
-                          !busy ? (
+                          !busy && !selectingStore ? (
                             <Link
                               key={link.action + link.label}
                               prefetch={false}
@@ -988,7 +1034,7 @@ export function IndexTable(props: IndexTableProps) {
                           type="button"
                           size="sm"
                           variant={a.tone === "danger" ? "destructive-outline" : "secondary"}
-                          disabled={busy}
+                          disabled={busy || selectingStore}
                           data-archway-action={a.action}
                           onClick={() => requestBulk(a)}
                         >
@@ -998,7 +1044,7 @@ export function IndexTable(props: IndexTableProps) {
                       {overflowBulkActions.length > 0 && (
                         <DropdownMenu modal={false}>
                           <DropdownMenuTrigger asChild>
-                            <Button type="button" size="sm" variant="secondary" disabled={busy} aria-label="More bulk actions">
+                            <Button type="button" size="sm" variant="secondary" disabled={busy || selectingStore} aria-label="More bulk actions">
                               <MoreHorizontal className="size-4" aria-hidden />
                             </Button>
                           </DropdownMenuTrigger>
@@ -1006,6 +1052,7 @@ export function IndexTable(props: IndexTableProps) {
                             {overflowBulkActions.map((a) => (
                               <DropdownMenuItem
                                 key={a.action + a.label}
+                                disabled={busy || selectingStore}
                                 destructive={a.tone === "danger"}
                                 data-archway-action={a.action}
                                 onSelect={() => requestBulk(a)}
@@ -1050,7 +1097,7 @@ export function IndexTable(props: IndexTableProps) {
                           All {rows.length} item(s) on this page are selected.{" "}
                           <button
                             type="button"
-                            disabled={selectingStore}
+                            disabled={selectingStore || busy}
                             onClick={() => void selectAllMatchingInStore()}
                             className="cursor-pointer font-medium text-fg underline"
                           >
@@ -1085,6 +1132,7 @@ export function IndexTable(props: IndexTableProps) {
                     {hasSelection && (
                       <input type="checkbox" aria-label={`Select ${r.label ?? "row"}`} checked={selected.has(r.id)}
                         onChange={() => {
+                          cancelStoreSelection();
                           setStoreSelection(null);
                           const n = new Set(selected);
                           if (n.has(r.id)) n.delete(r.id);
@@ -1100,13 +1148,13 @@ export function IndexTable(props: IndexTableProps) {
             </tbody>
           </table>
         </div>
-        {(prevHref || nextHref) && (
-          <nav aria-label="Pagination" className="flex items-center justify-center gap-1 border-t border-line py-1.5">
-            {prevHref ? <Link href={prevHref} prefetch={false} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Previous page" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
-            {nextHref ? <Link href={nextHref} prefetch={false} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Next page" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
-          </nav>
-        )}
         </>
+      )}
+      {(rows.length > 0 || (!props.error && empty.filteredText)) && (prevHref || nextHref) && (
+        <nav aria-label="Pagination" className="flex items-center justify-center gap-1 border-t border-line py-1.5">
+          {prevHref ? <Link href={prevHref} prefetch={false} aria-label="Previous page" className={iconBtn}><ChevronLeft className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Previous page" className={`${iconBtn} opacity-30`}><ChevronLeft className="size-4" aria-hidden /></span>}
+          {nextHref ? <Link href={nextHref} prefetch={false} aria-label="Next page" className={iconBtn}><ChevronRight className="size-4" aria-hidden /></Link> : <span aria-disabled="true" aria-label="Next page" className={`${iconBtn} opacity-30`}><ChevronRight className="size-4" aria-hidden /></span>}
+        </nav>
       )}
     </div>
   );

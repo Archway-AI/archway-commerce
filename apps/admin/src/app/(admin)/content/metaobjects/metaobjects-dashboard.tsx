@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { Layers, Plus, Search } from "lucide-react";
 import { PlainBadge } from "../../../../components/badges.tsx";
-import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
+import { callAdminApi } from "../../../../components/governed-notice.tsx";
 import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { Card } from "../../../../components/ui.tsx";
 import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
@@ -18,6 +18,7 @@ import {
   type MetaobjectEntryView,
 } from "../../../../lib/metaobjects.ts";
 import { relativeDate } from "../../../../lib/relative.ts";
+import { BulkResults, useBulkScope, type BulkResult } from "../bulk-results.tsx";
 
 export function MetaobjectsDashboard({
   definitions,
@@ -45,7 +46,8 @@ export function MetaobjectsDashboard({
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const bulk = useBulkScope();
+  const [result, setResult] = useState<BulkResult | null>(null);
 
   const summary = useMemo(() => summarizeMetaobjects(definitions, entries), [definitions, entries]);
   const defsByType = useMemo(() => new Map(definitions.map((d) => [d.type, d])), [definitions]);
@@ -98,33 +100,33 @@ export function MetaobjectsDashboard({
     });
   }
 
+  function chosenEntries() {
+    return entries
+      .filter((entry) => selectedIds.includes(entry.id))
+      .map(({ id, version, type, handle }) => ({ id, version, label: `${type} / ${handle}` }));
+  }
+
+  function finishBulk(next: BulkResult) {
+    setResult(next);
+    if (next.interrupted) return;
+    setSelectedIds([]);
+    setShowSelectedOnly(false);
+    router.refresh();
+  }
+
   async function runBulkDelete() {
     setConfirmDelete(false);
     setBusy(true);
-    setFeedback(null);
-    const chosen = entries.filter((e) => selectedIds.includes(e.id));
-    let deleted = 0;
-    let pending = 0;
-    const failed: string[] = [];
+    setResult(null);
     try {
-      for (const entry of chosen) {
-        const res = await callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}?expectedVersion=${entry.version}`, {
+      await bulk.run(
+        "Delete entries",
+        chosenEntries(),
+        (entry) => callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}?expectedVersion=${entry.version}`, {
           method: "DELETE",
-        });
-        if (res.pending) pending++;
-        else if (res.ok) deleted++;
-        else failed.push(entry.handle);
-      }
-      setSelectedIds([]);
-      setShowSelectedOnly(false);
-      if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Deleted ${deleted}; failed on ${failed.join(", ")}.` });
-      } else if (pending > 0) {
-        setFeedback({ kind: "error", message: `${pending} deletion(s) require owner approval.` });
-      } else {
-        setFeedback({ kind: "ok", message: `Deleted ${deleted} ${deleted === 1 ? "entry" : "entries"}.` });
-      }
-      router.refresh();
+        }),
+        finishBulk,
+      );
     } finally {
       setBusy(false);
     }
@@ -132,30 +134,18 @@ export function MetaobjectsDashboard({
 
   async function runBulkStatus(nextStatus: "active" | "draft") {
     setBusy(true);
-    setFeedback(null);
-    const chosen = entries.filter((e) => selectedIds.includes(e.id));
-    let updated = 0;
-    const failed: string[] = [];
+    setResult(null);
     try {
-      for (const entry of chosen) {
-        const res = await callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}`, {
+      const title = nextStatus === "active" ? "Set active" : "Set draft";
+      await bulk.run(
+        title,
+        chosenEntries(),
+        (entry) => callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}`, {
           method: "PATCH",
           body: { expectedVersion: entry.version, status: nextStatus },
-        });
-        if (res.ok) updated++;
-        else failed.push(entry.handle);
-      }
-      setSelectedIds([]);
-      setShowSelectedOnly(false);
-      if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Updated ${updated}; failed on ${failed.join(", ")}.` });
-      } else {
-        setFeedback({
-          kind: "ok",
-          message: `Set ${updated} ${updated === 1 ? "entry" : "entries"} to ${nextStatus}.`,
-        });
-      }
-      router.refresh();
+        }),
+        finishBulk,
+      );
     } finally {
       setBusy(false);
     }
@@ -184,7 +174,7 @@ export function MetaobjectsDashboard({
         </div>
       </div>
 
-      <GovernedFeedback feedback={feedback} />
+      <BulkResults result={result} />
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
         <div role="tablist" aria-label="Metaobjects views" className="flex items-center gap-1">

@@ -18,7 +18,7 @@ export function SelectTrigger({
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       className={cn(
-        "flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-[13px] text-fg shadow-none transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1 cursor-pointer",
+        "flex h-9 max-sm:min-h-11 min-w-0 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1 text-sm font-normal text-fg aria-invalid:border-danger shadow-none transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1 cursor-pointer",
         className,
       )}
       {...props}
@@ -35,10 +35,11 @@ export function SelectContent({
   className,
   children,
   position = "popper",
+  container,
   ...props
-}: React.ComponentProps<typeof SelectPrimitive.Content>) {
+}: React.ComponentProps<typeof SelectPrimitive.Content> & { container?: HTMLElement | null }) {
   return (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal container={container}>
       <SelectPrimitive.Content
         data-slot="select-content"
         position={position}
@@ -70,7 +71,7 @@ export function SelectItem({
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        "relative flex w-full cursor-pointer select-none items-center rounded-[var(--radius-sm)] py-1.5 pl-2.5 pr-7 text-[13px] text-fg outline-none focus:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+        "relative flex max-sm:min-h-11 w-full cursor-pointer select-none items-center rounded-[var(--radius-sm)] py-1.5 pl-2.5 pr-7 text-sm font-normal text-fg outline-none focus:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
         className,
       )}
       {...props}
@@ -94,6 +95,8 @@ export function SimpleSelect({
   id,
   name,
   ariaLabel,
+  invalid,
+  describedBy,
   value,
   onValueChange,
   options,
@@ -103,6 +106,8 @@ export function SimpleSelect({
 }: {
   id?: string | undefined;
   name?: string | undefined;
+  invalid?: boolean | undefined;
+  describedBy?: string | undefined;
   ariaLabel?: string | undefined;
   value: string;
   onValueChange: (value: string) => void;
@@ -111,16 +116,31 @@ export function SimpleSelect({
   disabled?: boolean | undefined;
   className?: string | undefined;
 }) {
+  // showModal makes the rest of the document inert, including body-level portals.
+  const [dialog, setDialog] = React.useState<HTMLDialogElement | null>(null);
+  const findDialog = React.useCallback((button: HTMLButtonElement | null) => {
+    setDialog(button?.closest("dialog") ?? null);
+  }, []);
+  const selected = options.find((option) => option.value === value);
   const encode = (v: string) => (v === "" ? EMPTY_SENTINEL : v);
   const decode = (v: string) => (v === EMPTY_SENTINEL ? "" : v);
   return (
     <>
       {name && <input type="hidden" name={name} value={value} />}
       <Select value={encode(value)} onValueChange={(v) => onValueChange(decode(v))} disabled={disabled}>
-        <SelectTrigger id={id} aria-label={ariaLabel} className={className}>
-          <SelectValue placeholder={placeholder} />
+        <SelectTrigger
+          ref={findDialog}
+          id={id}
+          aria-label={ariaLabel}
+          aria-invalid={invalid || undefined}
+          aria-describedby={describedBy}
+          className={className}
+        >
+          <SelectValue placeholder={placeholder}>
+            {selected?.label ?? (value === "" ? <span className="text-dim">{placeholder}</span> : "Current value unavailable")}
+          </SelectValue>
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent container={dialog}>
           {options.map((opt) => (
             <SelectItem key={encode(opt.value)} value={encode(opt.value)}>
               {opt.label}

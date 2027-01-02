@@ -168,6 +168,7 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
 
   const transitPreset = TRANSIT_PRESETS.find((t) => t.key === transit);
   const previewPriceMinor = money(price) ?? 0;
+  const needsPrice = price.trim() === "" || !Number.isSafeInteger(previewPriceMinor) || previewPriceMinor < 0;
   const previewFreeOverMinor = money(freeOver);
   const previewOrderMinor = money(sampleOrder) ?? 0;
   const previewWeightGrams = whole(sampleWeight) ?? 0;
@@ -225,6 +226,7 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   return (
     <WriteDialog open={open} onOpenChange={onOpenChange} title={rate ? (pickup ? "Edit pickup option" : "Edit rate") : (pickup ? "Add pickup option" : "Add rate")}
       action={rate ? "cm.shipping_rate.update" : "cm.shipping_rate.create"} submitLabel={rate ? "Save rate" : pickup ? "Add pickup option" : "Add rate"} busy={busy} notice={notice} onSubmit={submit}>
+      {pickup && <p className="text-sm text-muted">This pickup option applies to the whole store.</p>}
       <Field label="Rate name" htmlFor={`${id}-name`} >
         <input id={`${id}-name`} className={inputClass} value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
       </Field>
@@ -280,7 +282,9 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
             </label>
           )}
         </div>
-        {qualifies ? (
+        {needsPrice ? (
+          <p className="text-muted" role="status">Enter a price to see the estimate. Use 0 for free.</p>
+        ) : qualifies ? (
           <div className="flex items-center justify-between rounded border border-line bg-surface px-2.5 py-2">
             <div>
               <p className="font-medium text-fg">{name.trim() || "Shipping rate"}</p>

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { menuColumn, openSettings, SHOTS_DIR } from "./helpers.ts";
+import { openSettings, SHOTS_DIR } from "./helpers.ts";
 
 type Fixture = {
   orgId: string;
@@ -120,15 +120,14 @@ test.describe("Archway Commerce Admin E2E", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
 
-    // Orders expands inline and Content lists four sub-items.
-    const nav = menuColumn(page);
+    // Orders and Content show their sub-pages as tabs under the page title.
+    const ordersPages = page.getByRole("navigation", { name: "Orders pages" });
     await page.goto("/orders");
-    // The menu lists an entry's pages while the entry or one of its pages is open.
-    await expect(nav.getByRole("link", { name: "Drafts" })).toBeVisible();
-    await expect(nav.getByRole("link", { name: "Abandoned checkouts" })).toBeVisible();
+    await expect(ordersPages.getByRole("link", { name: "Drafts" })).toBeVisible();
+    await expect(ordersPages.getByRole("link", { name: "Abandoned checkouts" })).toBeVisible();
     await page.goto("/content/menus");
-    for (const name of ["Pages", "Blog posts", "Menus", "URL redirects"]) {
-      await expect(nav.getByRole("link", { name, exact: true })).toBeVisible();
+    for (const name of ["Pages", "Blog posts", "Menus", "Redirects"]) {
+      await expect(page.getByRole("navigation", { name: "Content pages" }).getByRole("link", { name, exact: true })).toBeVisible();
     }
 
     // Two throwaway discounts to act on (cm.discount.create through the BFF, like the form).
@@ -198,14 +197,15 @@ test.describe("Archway Commerce Admin E2E", () => {
   test("home: date-range picker and sales, orders, sessions and conversion cards", async ({ page }) => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
-    for (const label of ["Total sales", "Orders", "Sessions", "Conversion rate"]) {
+    for (const label of ["Sales", "Orders", "Visits", "Visits that buy"]) {
       await expect(page.getByText(label, { exact: true }).first()).toBeVisible();
     }
-    const picker = page.getByRole("navigation", { name: "Date range" });
-    await expect(picker.getByRole("link", { name: "Last 7 days" })).toHaveAttribute("aria-current", "true");
-    await picker.getByRole("link", { name: "Last 30 days" }).click();
+    const picker = page.getByRole("combobox", { name: "Date range" });
+    await expect(picker).toHaveText("Last 7 days");
+    await picker.click();
+    await page.getByRole("option", { name: "Last 30 days" }).click();
     await expect(page).toHaveURL(/range=30d/);
-    await expect(picker.getByRole("link", { name: "Last 30 days" })).toHaveAttribute("aria-current", "true");
+    await expect(picker).toHaveText("Last 30 days");
     // The seeded shop has orders, so the setup guide is hidden.
     await expect(page.getByTestId("setup-guide")).toHaveCount(0);
 
@@ -237,7 +237,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page.getByRole("heading", { name: `#${fx.plainOrder.number}` })).toBeVisible();
     // The order header includes Refund and More actions.
     await expect(main.getByTestId("page-actions").getByText("Refund", { exact: true })).toBeVisible();
-    await main.getByTestId("page-actions").getByText("More actions").click();
+    await main.getByTestId("page-actions").getByRole("button", { name: "More actions" }).click();
     await expect(page.locator('[data-archway-action="cm.order.cancel"]').first()).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(main.getByLabel(/Also cancel the subscription/i)).toHaveCount(0);
@@ -266,7 +266,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Subscription-linked order detail: checkbox shows and sends cancelSubscription: true.
     await page.goto(`/orders/${fx.subOrder.number}`);
     await expect(page.getByRole("heading", { name: `#${fx.subOrder.number}` })).toBeVisible();
-    await main.getByTestId("page-actions").getByText("More actions").click();
+    await main.getByTestId("page-actions").getByRole("button", { name: "More actions" }).click();
     // The More actions menu renders in a portal, outside page-actions.
     await page.getByRole("menu").getByRole("menuitem", { name: "Cancel order" }).click();
     const cancelSubCheckbox = page.getByLabel(/Also cancel the subscription/i);
@@ -315,7 +315,8 @@ test.describe("Archway Commerce Admin E2E", () => {
     await main.getByRole("button", { name: "Create product" }).click();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+/);
     await expect(page.getByRole("heading", { name: "Merino Wool Beanie" })).toBeVisible();
-    await expect(main.getByTestId("save-bar")).toHaveCount(0);
+    await expect(main.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
+    await expect(main.getByTestId("save-bar").getByRole("button", { name: "Save" })).toBeDisabled();
 
     // Capture Products edit screenshots at 1440 and 390.
     const editUrl = page.url();
@@ -324,9 +325,9 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Update product & add variant.
     // Contextual save bar: appears on the first edit, Discard restores, leaving while dirty asks first.
     await main.getByLabel("Description", { exact: true }).fill("Soft 100% merino knit.");
-    await expect(main.getByTestId("save-bar")).toBeVisible();
+    await expect(main.getByRole("region", { name: "Unsaved changes" })).toBeVisible();
     await main.getByRole("button", { name: "Discard" }).click();
-    await expect(main.getByTestId("save-bar")).toHaveCount(0);
+    await expect(main.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
     // Description is a rich-text editor (contenteditable) since 0e382f6d, so it has text, not a value.
     await expect(main.getByLabel("Description", { exact: true })).toHaveText("");
     await main.getByLabel("Description", { exact: true }).fill("Soft 100% merino knit.");
@@ -339,7 +340,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+/);
     await main.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
     await expect(main.getByRole("status").filter({ hasText: "Saved product changes" })).toBeVisible();
-    await expect(main.getByTestId("save-bar")).toHaveCount(0);
+    await expect(main.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
 
     // Each variant's fields are labelled by the variant ("SKU for Default Title"), and variants come from options, saved with the save bar (0e382f6d).
     await main.getByLabel("SKU for Default Title", { exact: true }).fill("BEANIE-OS-NVY");
@@ -365,7 +366,8 @@ test.describe("Archway Commerce Admin E2E", () => {
 
     // Inventory: adjust stock on seeded variant, then restore 25 so later specs observe the seeded baseline.
     await page.goto(`/inventory?variantId=${fx.variantAId}`);
-    await expect(page.getByRole("heading", { name: "Inventory" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Products pages" }).getByRole("link", { name: "Inventory", exact: true })).toHaveAttribute("aria-current", "page");
     await main.getByLabel("On-hand quantity").fill("42");
     await main.getByRole("button", { name: "Set on-hand stock" }).click();
     await expect(main.getByRole("status").filter({ hasText: "Inventory updated to 42 on hand" })).toBeVisible();
@@ -440,7 +442,8 @@ test.describe("Archway Commerce Admin E2E", () => {
 
     await page.goto("/content/articles");
     await expect(page).toHaveURL(/\/content\/blog-posts$/);
-    await expect(page.getByRole("heading", { name: "Blog posts", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Content", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Content pages" }).getByRole("link", { name: "Blog posts", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(main.getByRole("link", { name: "Spring lookbook" })).toBeVisible();
 
     await page.goto("/content/menus");
@@ -642,7 +645,8 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page.getByRole("main").getByTestId("staff-table")).toContainText("Olive Owner");
 
     await page.goto("/gift-cards");
-    await expect(page.getByRole("heading", { name: "Gift cards" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Products pages" }).getByRole("link", { name: "Gift cards", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.getByText(/Coming soon/i)).toHaveCount(0);
     await expect(page.getByText(/Seeded card|25\.00/).first()).toBeVisible();
     await page.getByRole("main").getByRole("button", { name: "Export", exact: true }).click();
@@ -654,7 +658,8 @@ test.describe("Archway Commerce Admin E2E", () => {
     expect(gcExport.headers()["content-type"]).toContain("text/csv");
 
     await page.goto("/returns");
-    await expect(page.getByRole("heading", { name: "Returns" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Orders", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Orders pages" }).getByRole("link", { name: "Returns", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("main").getByText(/Coming soon/i)).toHaveCount(0);
     const returnsTable = page.getByRole("main").getByTestId("index-returns");
     await expect(returnsTable.getByText("Maya").or(returnsTable.getByText(`#${fx.plainOrder.number}`)).first()).toBeVisible();
