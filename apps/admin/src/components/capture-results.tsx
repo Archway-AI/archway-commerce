@@ -1,4 +1,4 @@
-import { classify, type Answer } from "../lib/action-outcome.ts";
+import type { Answer } from "../lib/action-outcome.ts";
 import Link from "next/link";
 
 const labels = {
@@ -17,13 +17,26 @@ export type CaptureReport = {
   rows: { number: string | null; result: Result; approvalId: string | null; error: string | null }[];
 };
 
+// The 409 sentences src/orders/capture.ts uses only to refuse a capture it has not sent to the payment provider.
+// A status alone proves nothing: the engine also answers 409 after sending one. Any other or reworded reply is unconfirmed.
+const refusedBeforeSending = new Set([
+  "Authorization expired",
+  "Order is on hold",
+  "Fulfillment is on hold",
+  "Invalid capture amount",
+  "Stripe Tax requires full capture",
+  "Cannot release the remainder with this route or tax allocation",
+  "Partial capture requires a documented order reduction",
+  "Capture and held gift tender must cover the payable balance",
+  "DDP quote requires review",
+]);
+
 function replyResult(id: string, reply: Answer): Result {
   if (reply.pending) return "pending";
-  const data = reply.data as { order?: { id?: unknown }; code?: unknown; status?: unknown } | null;
+  const data = reply.data as { order?: { id?: unknown }; code?: unknown; status?: unknown; userErrors?: unknown } | null;
   if ([data?.code, data?.status, reply.error].includes("outcome_unknown")) return "unknown";
   if (reply.ok) return reply.status === 200 && id && data?.order?.id === id ? "accepted" : "unknown";
-  if (reply.status < 400 || [401, 403, 408, 425, 429].includes(reply.status)) return "unknown";
-  return classify(reply).kind === "unknown" ? "unknown" : "declined";
+  return reply.status === 409 && Array.isArray(data?.userErrors) && refusedBeforeSending.has(reply.error ?? "") ? "declined" : "unknown";
 }
 
 // The existing sequential loop stops at a thrown request. A missing reply says nothing about that charge.

@@ -16,13 +16,18 @@ const pending: Answer = {
   ok: true, status: 202, data: { status: "pending_approval", requestId: "example-approval" },
   pending: { requestId: "example-approval", reason: "Owner review" }, error: null,
 };
-const declined: Answer = { ok: false, status: 422, data: {}, pending: null, error: "No authorization remaining." };
+// A 409 from the capture route as the Admin client receives it: src/http/errors.ts builds `error` and `userErrors`, with no `code`.
+const conflict = (error: string): Answer => ({
+  ok: false, status: 409, data: { error, userErrors: [{ field: null, message: error, code: "INVALID" }] }, pending: null, error,
+});
+const declined = conflict("Authorization expired");
 const render = (report: ReturnType<typeof captureReport>) => renderToStaticMarkup(createElement(CaptureResults, { report, approverHint: "Check who can approve." }));
+const renderOne = (reply: Answer) => render(captureReport("staff", items.slice(0, 1), [reply]));
 
 it("shows all replies in order and warns against repeating a mixed batch", () => {
   const report = captureReport("staff", items.slice(0, 3), [accepted, pending, declined]);
   const html = render(report);
-  expect(html).toMatch(/Order #20460.*Request accepted.*Order #20461.*Awaiting approval.*Order #20462.*Request declined.*No authorization remaining/);
+  expect(html).toMatch(/Order #20460.*Request accepted.*Order #20461.*Awaiting approval.*Order #20462.*Request declined.*Authorization expired/);
   expect(html).toContain("1 accepted reply for 3 orders");
   expect(html).toContain("could charge a customer twice");
   expect(html).toContain("do not confirm amounts or settlement");
@@ -54,11 +59,72 @@ it("treats missing, mismatched, unreadable and unresolved replies as unconfirmed
     { ...declined, status: 409, error: "in_progress" },
     { ...declined, status: 409, error: "idempotency_conflict" },
     { ...declined, status: 409, error: "executed_by_base" },
-    { ...declined, data: { code: "outcome_unknown" } },
     ...[401, 403, 408, 429, 503].map(status => ({ ...declined, status, error: null })),
   ];
   for (const reply of unknown) {
     expect(captureReport("staff", items.slice(0, 1), [reply]).rows[0]?.result).toBe("unknown");
+  }
+});
+
+it("shows the engine's pending reconciliation reply as unconfirmed and warns against a repeat", () => {
+  // awaitingConfirmation() in src/orders/capture.ts: a provider timeout, or a capture the provider is still processing.
+  const html = renderOne(conflict("Authorization operation pending reconciliation"));
+  expect(html).toMatch(/Order #20460.*Unconfirmed.*Authorization operation pending reconciliation/);
+  expect(html).toContain("Check each order and its approvals before trying again. You could charge a customer twice.");
+  expect(html).toContain('role="alert"');
+  expect(html).not.toMatch(/Request declined|Request accepted/);
+});
+
+it("says declined for each refusal the engine makes before it sends the capture", () => {
+  for (const sentence of [
+    "Authorization expired",
+    "Order is on hold",
+    "Fulfillment is on hold",
+    "Invalid capture amount",
+    "Stripe Tax requires full capture",
+    "Cannot release the remainder with this route or tax allocation",
+    "Partial capture requires a documented order reduction",
+    "Capture and held gift tender must cover the payable balance",
+    "DDP quote requires review",
+  ]) {
+    expect(renderOne(conflict(sentence))).toMatch(new RegExp(`Order #20460.*Request declined.*${sentence}`));
+  }
+});
+
+it("does not say declined when a refusal can follow a sent, open or completed capture", () => {
+  for (const sentence of [
+    "Authorization operation declined",
+    "Authorization operation in progress",
+    "Authorization result needs review",
+    "Authorization already settled",
+    "Different authorization operation pending",
+    "Order is not available for authorization settlement",
+    "Authorization ledger mismatch",
+    "Missing manual authorization route",
+    "Original authorization gateway unavailable",
+    "Capture amount mismatch",
+    "The database refused the change",
+  ]) {
+    const html = renderOne(conflict(sentence));
+    expect(html).toContain("Unconfirmed");
+    expect(html).not.toContain("Request declined");
+  }
+});
+
+it("shows a timeout or an unreadable reply as unconfirmed", () => {
+  const replies: Answer[] = [
+    // The Admin proxy's answer when the engine does not reply in time.
+    { ok: false, status: 503, data: { error: "Commerce engine is unreachable." }, pending: null, error: "Commerce engine is unreachable." },
+    // The proxy's answer when it cannot read the engine's body.
+    { ok: false, status: 409, data: { error: "Engine returned HTTP 409" }, pending: null, error: "Engine returned HTTP 409" },
+    // The browser's answer when it cannot read the proxy's body.
+    { ok: false, status: 409, data: null, pending: null, error: "Request failed (409)" },
+  ];
+  for (const reply of replies) {
+    const html = renderOne(reply);
+    expect(html).toContain("Unconfirmed");
+    expect(html).toContain("Check each order and its approvals before trying again.");
+    expect(html).not.toMatch(/Request declined|Request accepted/);
   }
 });
 
@@ -82,7 +148,7 @@ it("keeps each matching approval beside its order through a decline and a lost r
   const rows = html.split("<li ").slice(1);
   expect(rows).toHaveLength(4);
   expect(rows[0]).toMatch(/Order #20460.*href="\/approvals\/example-approval".*for order #20460/);
-  expect(rows[1]).toContain("No authorization remaining.");
+  expect(rows[1]).toContain("Authorization expired");
   expect(rows[2]).toMatch(/Order #20462.*href="\/approvals\/second_2".*for order #20462/);
   expect(rows[3]).toContain("Unconfirmed · No response");
   expect(html.match(/<a /g)).toHaveLength(2);
