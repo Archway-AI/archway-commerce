@@ -4,7 +4,8 @@
 // The route identifies the order. Request return waits for approval. Create return opens the return immediately.
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { callAdminApi } from "../../../../../components/governed-notice.tsx";
+import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
+import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
 import { Button } from "../../../../../components/ui/button.tsx";
 import { Checkbox } from "../../../../../components/ui/checkbox.tsx";
 import { Input } from "../../../../../components/ui/input.tsx";
@@ -12,7 +13,6 @@ import { SimpleSelect } from "../../../../../components/ui/select.tsx";
 import type { ReturnPolicyView } from "../../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../../lib/format.ts";
 import { RETURN_REASON_OPTIONS, estimateReturn } from "../../../../../lib/returns.ts";
-import { Result, useAction } from "../order-panels.tsx";
 import { DetailLayout } from "../../../../../components/detail.tsx";
 
 export type ReturnLine = { id: string; title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number };
@@ -44,7 +44,13 @@ export function ReturnOrder({
   policy: ReturnPolicyView | null;
 }) {
   const router = useRouter();
-  const { feedback, busy, run } = useAction();
+  // Keys and durable holds are named by the order's id (not number, which two shops can share; LOOPFIX5 FU3).
+  const requestKeyPrefix = `ui-return-${orderId}`;
+  const createKeyPrefix = `ui-return-create-${orderId}`;
+  const { feedback, startOver, busy, run, refuse } = useGovernedAction([
+    { keyPrefix: requestKeyPrefix, subject: "the return" },
+    { keyPrefix: createKeyPrefix, subject: "the return" },
+  ]);
   const [selections, setSelections] = useState<Record<string, Selection>>({});
   const [exchanges, setExchanges] = useState<Exchange[]>([]);
   const [nextKey, setNextKey] = useState(1);
@@ -75,7 +81,7 @@ export function ReturnOrder({
         const s = sel(l.id);
         return { lineItemId: l.id, quantity: s.quantity, returnReason: s.reason, ...(s.note.trim() ? { customerNote: s.note.trim() } : {}) };
       });
-    if (returnLineItems.length === 0) return void run(async () => ({ ok: false, status: 400, data: null, pending: null, requestId: null, error: "Choose at least one item to return." }), { ok: "" });
+    if (returnLineItems.length === 0) return refuse("Choose at least one item to return.");
     const exchangeLineItems = exchanges
       .filter((x) => x.variantId && x.quantity > 0)
       .map((x) => ({
@@ -83,21 +89,27 @@ export function ReturnOrder({
         quantity: x.quantity,
         ...(discountOf(x) > 0 ? { appliedDiscount: { value: { percentage: discountOf(x) }, description: "Exchange discount" } } : {}),
       }));
+    const body = { returnLineItems, ...(exchangeLineItems.length ? { exchangeLineItems } : {}), ...(note.trim() ? { note: note.trim() } : {}) };
     const made: { id?: string | undefined } = {};
     const kind = exchangeLineItems.length > 0 ? "Exchange" : "Return";
     void (async () => {
-      const ok = await run(
-        async () => {
+      const result = await run({
+        keyPrefix: openNow ? createKeyPrefix : requestKeyPrefix,
+        fingerprint: JSON.stringify(body),
+        subject: "the return",
+        noun: "order",
+        call: async (key) => {
           const res = await callAdminApi<{ return?: { id: string } }>(openNow ? `/orders/${orderNumber}/returns/create` : `/orders/${orderNumber}/returns`, {
             method: "POST",
-            body: { returnLineItems, ...(exchangeLineItems.length ? { exchangeLineItems } : {}), ...(note.trim() ? { note: note.trim() } : {}) },
+            body,
+            idempotencyKey: key,
           });
           made.id = res.data?.return?.id;
           return res;
         },
-        { ok: `${kind} ${openNow ? "created" : "requested"} for order #${orderNumber}.` },
-      );
-      if (ok) router.push(made.id ? `/returns/${made.id}` : `/orders/${orderId}`);
+        ok: `${kind} ${openNow ? "created" : "requested"} for order #${orderNumber}.`,
+      });
+      if (result?.outcome.kind === "done") router.push(made.id ? `/returns/${made.id}` : `/orders/${orderId}`);
     })();
   }
 
@@ -231,7 +243,7 @@ export function ReturnOrder({
               </Button>
             </div>
             <p className="mt-2 text-xs text-muted">A request waits for approval. Create opens it now and reserves any exchange stock.</p>
-            <div className="mt-3"><Result feedback={feedback} /></div>
+            <div className="mt-3"><GovernedFeedback feedback={feedback} onStartOver={startOver} /></div>
           </section>
         </>
       }

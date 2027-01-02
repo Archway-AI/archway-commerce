@@ -42,16 +42,17 @@ for (const width of [1440, 1280, 640]) {
       expect.soft(await timeline.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
       await page.goto("/orders/packing-slips");
-      const all = page.getByLabel("Select all orders");
-      const choice = page.getByLabel(`Select order #${order.number}`, { exact: true });
+      const main = page.getByRole("main");
+      const all = main.getByLabel("Select all orders");
+      const choice = main.getByLabel(`Select order #${order.number}`, { exact: true });
       await choice.press("Space");
-      await expect(page.getByRole("link", { name: "Print 1 slip" })).toHaveAttribute("href", `/api/packing-slips?orders=${order.number}`);
+      await expect(main.getByRole("link", { name: "Print 1 slip" })).toHaveAttribute("href", `/api/packing-slips?orders=${order.number}`);
       await expect.soft(all).toBeChecked({ indeterminate: true, timeout: 1500 });
       await all.check();
       await expect(all).toBeChecked();
       await all.uncheck();
       await expect(choice).not.toBeChecked();
-      await expect(page.getByRole("link", { name: /Print .*slips/ })).toHaveCount(0);
+      await expect(main.getByRole("link", { name: /Print .*slips/ })).toHaveCount(0);
     });
 
     test("23 a cancelled order cannot be cancelled again from the menu or a saved link", async ({ page, request }) => {
@@ -64,7 +65,8 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByRole("heading", { name: `#${order.number}` })).toBeVisible();
       await expect(page.getByTestId("page-actions").getByRole("button", { name: "More actions" })).toHaveCount(0);
       await expect(page.getByRole("dialog", { name: "Cancel order" })).toHaveCount(0);
-      await expect(page.locator('[data-slot="badge"]').filter({ hasText: /^Cancelled$/ })).toBeVisible();
+      const headerBadges = page.getByRole("main").locator('[data-slot="badge"]').filter({ hasText: /^Paid$/ }).locator("..");
+      await expect(headerBadges.locator('[data-slot="badge"]').filter({ hasText: /^Cancelled$/ })).toBeVisible();
     });
 
     test("23 archive and reopen from More actions show the new status after reload", async ({ page, request }) => {
@@ -73,7 +75,7 @@ for (const width of [1440, 1280, 640]) {
       await signIn(page, fx.keys.owner);
       await page.goto(`/orders/${order.id}`);
       const more = page.getByTestId("page-actions").getByRole("button", { name: "More actions" });
-      const badge = page.locator('[data-slot="badge"]').filter({ hasText: /^Archived$/ });
+      const badge = page.getByRole("main").locator('[data-slot="badge"]').filter({ hasText: /^Archived$/ });
       for (const name of ["Archive order", "Unarchive order"]) {
         await more.click();
         await page.getByRole("menuitem", { name, exact: true }).click();
@@ -105,7 +107,10 @@ for (const width of [1440, 1280, 640]) {
       await expect(resume).toBeVisible();
       async function recordPageView() {
         const event = await request.post(`${ENGINE}/api/collect`, {
-          headers: { "X-Shopify-Storefront-Access-Token": fx.storefrontToken },
+          headers: {
+            "X-Shopify-Storefront-Access-Token": fx.storefrontToken,
+            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          },
           data: {
             consent: { analytics: true, marketing: false },
             events: [{ event_id: crypto.randomUUID(), name: "page_viewed", timestamp: new Date().toISOString() }],
@@ -131,45 +136,46 @@ for (const width of [1440, 1280, 640]) {
       const from = "2025-03-03";
       const to = "2025-03-10";
       await page.goto("/analytics");
-      await page.getByLabel("From", { exact: true }).fill(from);
-      await expect(page.getByLabel("Date range")).toHaveValue("custom");
-      await page.getByLabel("To", { exact: true }).fill(to);
-      await page.getByRole("button", { name: "Apply" }).click();
+      const main = page.getByRole("main");
+      await main.getByLabel("From", { exact: true }).fill(from);
+      await expect(main.getByLabel("Date range")).toHaveValue("custom");
+      await main.getByLabel("To", { exact: true }).fill(to);
+      await main.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/preset=custom/);
       await page.locator('a[href^="/reports?"]').filter({ hasText: "Reports" }).first().click();
-      await page.getByRole("tab", { name: "Sales", exact: true }).click();
+      await main.getByRole("tab", { name: "Sales", exact: true }).click();
       await expect(page).toHaveURL(/category=Sales/);
-      const search = page.getByLabel("Search reports");
+      const search = main.getByLabel("Search reports");
       await search.fill("Sales over time");
       await search.press("Enter");
       await expect(page).toHaveURL(/q=Sales/);
       await page.reload();
-      const report = page.getByRole("link", { name: "Sales over time", exact: true });
+      const report = main.getByRole("link", { name: "Sales over time", exact: true });
       await expect(report).toHaveAttribute("href", `/reports/sales-over-time?from=${from}&to=${to}`);
       await report.click();
-      await expect(page.getByLabel("From", { exact: true })).toHaveValue(from);
-      await expect(page.getByLabel("To", { exact: true })).toHaveValue(to);
-      const href = await page.getByRole("link", { name: "Export CSV" }).getAttribute("href");
+      await expect(main.getByLabel("From", { exact: true })).toHaveValue(from);
+      await expect(main.getByLabel("To", { exact: true })).toHaveValue(to);
+      const href = await main.getByRole("link", { name: "Export CSV" }).getAttribute("href");
       expect(href).toContain(`from=${from}&to=${to}`);
       const csv = await page.request.get(href!);
       expect(csv.status()).toBe(200);
       expect((await csv.text()).trim().split(/\r?\n/)).toEqual([expect.stringMatching(/^date,currency,orders,.*total_sales$/)]);
-      await page.getByLabel("Date range").selectOption("30d");
-      await page.getByRole("button", { name: "Apply" }).click();
+      await main.getByLabel("Date range").selectOption("30d");
+      await main.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/preset=30d/);
-      const recent = await page.getByRole("link", { name: "Export CSV" }).getAttribute("href");
+      const recent = await main.getByRole("link", { name: "Export CSV" }).getAttribute("href");
       const populated = await page.request.get(recent!);
       expect(populated.status()).toBe(200);
       expect((await populated.text()).trim().split(/\r?\n/).length).toBeGreaterThan(1);
       await page.goto("/finance/payouts");
-      await page.getByTestId("payout-row").filter({ hasText: "$38.39", visible: true }).click();
+      await main.getByTestId("payout-row").filter({ hasText: "$38.39", visible: true }).click();
       await expect(page).toHaveURL(/\/finance\/payouts\/[^/?]+$/);
-      await expect(page.getByRole("heading", { name: "Paid", exact: true })).toBeVisible();
+      await expect(main.getByRole("heading", { name: "Paid", exact: true })).toBeVisible();
       await page.reload();
-      await expect(page.getByRole("main").getByTestId("summary-net")).toHaveText("$38.39");
-      await page.getByLabel("Search transactions").fill("refund");
-      await page.getByLabel("Search transactions").press("Enter");
-      await expect(page.getByTestId("transactions-table").getByRole("row")).toHaveCount(2);
+      await expect(main.getByTestId("summary-net")).toHaveText("$38.39");
+      await main.getByLabel("Search transactions").fill("refund");
+      await main.getByLabel("Search transactions").press("Enter");
+      await expect(main.getByTestId("transactions-table").getByRole("row")).toHaveCount(2);
     });
   });
 }

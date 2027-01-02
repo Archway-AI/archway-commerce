@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { ChevronDown, MoreHorizontal, Pencil, X } from "lucide-react";
 import Link from "next/link";
@@ -90,13 +90,18 @@ function closeHash() {
 }
 
 /** A shadcn Dialog a header or card action opens through its #hash (#return, #cancel, #fulfill, #archive). */
-export function Dialog({ id, title, locked = false, children }: { id: string; title: string; locked?: boolean; children: ReactNode | ((close: () => void) => ReactNode) }) {
+export function Dialog({ id, title, locked = false, canOpen = true, children }: { id: string; title: string; locked?: boolean; canOpen?: boolean; children: ReactNode | ((close: () => void) => ReactNode) }) {
   const [open, setOpen] = useState(false);
+  const canOpenRef = useRef(canOpen);
+  useLayoutEffect(() => {
+    canOpenRef.current = canOpen;
+  }, [canOpen]);
   useLayoutEffect(() => {
     const hash = `#${id}`;
     const sync = () => {
       if (locked && open && window.location.hash !== hash) history.replaceState(null, "", hash);
-      setOpen(window.location.hash === hash);
+      const wantsOpen = window.location.hash === hash;
+      setOpen((prev) => (wantsOpen ? prev || canOpenRef.current : false));
     };
     sync();
     window.addEventListener("hashchange", sync, locked);
@@ -212,8 +217,9 @@ export function FulfillPanel({ orderId, orderNumber, lines, email }: {
   email: string | null;
 }) {
   // The form is a child of the dialog's content, which Radix unmounts on close: every opening is a fresh form with a fresh Idempotency-Key.
+  // Keep the panel mounted after the final item ships so the merchant sees the confirmation before closing, without reopening #fulfill on reload.
   return (
-    <Dialog id="fulfill" title="Fulfill items">
+    <Dialog id="fulfill" title="Fulfill items" canOpen={lines.length > 0}>
       {(close) => <FulfillForm orderId={orderId} orderNumber={orderNumber} lines={lines} email={email} close={close} />}
     </Dialog>
   );

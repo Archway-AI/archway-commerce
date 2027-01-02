@@ -42,15 +42,16 @@ const landLate = async (page: Page, seen: Seen) =>
 // Refunds are made on the Refund page (/orders/:id/refund); the refund dialog went in ce85d68b. A refund of an amount alone needs a reason.
 async function openRefund(page: Page, orderId: string, amount?: string, reason = "Return") {
   await page.goto(`/orders/${orderId}/refund`);
-  const amountBox = page.getByRole("textbox", { name: /^Refund amount/ });
+  const main = page.getByRole("main");
+  const amountBox = main.getByRole("textbox", { name: /^Refund amount/ });
   await expect(amountBox).toBeVisible();
-  await page.getByLabel("Reason for refund").fill(reason);
+  await main.getByLabel("Reason for refund").fill(reason);
   if (amount !== undefined) await amountBox.fill(amount);
   return amountBox;
 }
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
 async function sendRefund(page: Page) {
-  await page.locator('button[data-archway-action="cm.payment.refund"]').click();
+  await page.getByRole("main").locator('button[data-archway-action="cm.payment.refund"]').click();
   await page.getByRole("dialog").getByRole("button", { name: /^Refund \$/ }).click();
 }
 /** A refund the engine confirmed takes the page back to the order. */
@@ -253,11 +254,11 @@ test.describe("FU3 the keys of a Return are made from the order's id", () => {
     await signIn(page, fx.keys.owner);
     const order = await freshPaidOrder(request, fx, 1);
     const seen = await loseFirst(page, `**/api/admin/orders/${order.number}/returns`, "late");
-    await page.goto(`/orders/${order.id}#return`);
-    const dialog = page.getByRole("dialog");
-    await dialog.getByLabel(/^Return quantity for/).fill("1");
-    await dialog.locator('button[data-archway-action="cm.return.request"]').click();
-    await expect(dialog.getByTestId("outcome-unknown")).toBeVisible();
+    await page.goto(`/orders/${order.id}/return`);
+    const main = page.getByRole("main");
+    await main.getByRole("checkbox", { name: /^Return / }).click();
+    await main.locator('button[data-archway-action="cm.return.request"]').click();
+    await expect(main.getByTestId("outcome-unknown")).toBeVisible();
     expect(seen.keys[0]).toMatch(new RegExp(`^ui-return-${order.id}-`));
     const slots = (await held(page)).map(([k]) => k);
     expect(slots, "the hold is kept per order id").toHaveLength(1);

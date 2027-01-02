@@ -9,9 +9,10 @@ test.describe("DEMOFIX", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${fx.plainOrder.id}`);
+    const main = page.getByRole("main");
     // Shipping has a state; the fixture's billing address (Stripe's customer_details) has none.
     for (const [title, region] of [["Shipping address", "Toronto, ON M5V 1A1"], ["Billing address", "Toronto, M5V 1A1"]] as const) {
-      const card = page.getByText(title, { exact: true }).locator("xpath=following-sibling::address");
+      const card = main.getByText(title, { exact: true }).locator("xpath=following-sibling::address");
       await expect(card.getByText("Ada Lovelace", { exact: true })).toBeVisible();
       await expect(card.getByText("1 Main St", { exact: true })).toBeVisible();
       await expect(card.getByText(region, { exact: true })).toBeVisible();
@@ -40,13 +41,14 @@ test.describe("DEMOFIX", () => {
     expect(a.available).toBeLessThan(a.onHand);
 
     await page.goto("/products");
-    await expect(page.getByText(`${a.available + b.available} in stock`)).toBeVisible();
-    await expect(page.getByText(`${a.onHand + b.onHand} in stock`)).toHaveCount(0);
+    const main = page.getByRole("main");
+    await expect(main.getByText(`${a.available + b.available} in stock`)).toBeVisible();
+    await expect(main.getByText(`${a.onHand + b.onHand} in stock`)).toHaveCount(0);
     await shoot(page, "demofix-products", "/products");
 
     // The editor's grid labels the typed count On hand and shows Available beside it.
     await page.goto(`/products/${fx.productId}`);
-    const grid = page.getByTestId("variant-grid");
+    const grid = page.getByRole("main").getByTestId("variant-grid");
     await expect(grid.getByRole("columnheader", { name: "On hand" })).toBeVisible();
     await expect(grid.getByRole("columnheader", { name: "Available" })).toBeVisible();
     await shoot(page, "demofix-product-editor", `/products/${fx.productId}`);
