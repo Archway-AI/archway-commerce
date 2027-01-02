@@ -454,6 +454,33 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     const ts2 = append(twoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }],
       legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
     assert.equal(ts2.refused?.code, "P4_line");
+
+    // Zero-value returned F alongside paid B: Stripe recorded before gift card still places F's claim on gift card.
+    const zeroMixed = newOrder("c5-zero-stripe-before-gc");
+    append(zeroMixed, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 1n, amount: 1000n }] });
+    append(zeroMixed, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n });
+    append(zeroMixed, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n });
+    append(zeroMixed, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const zm1 = append(zeroMixed, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }, { tender: "gift_card", ref: "gc_1", amount: 300n }], G: 0n });
+    append(zeroMixed, { type: "release", key: "r1:fail", scope: zm1.entries![0].group_seq, ref: "pi_1", failedLeg: true });
+    assert.equal(append(zeroMixed, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Zero-value returned F alongside paid B across two Stripe legs: failing leg A (holding F) before leg B books keeps F locked and restores it on book_refund.
+    const zeroTwoStripe = newOrder("c5-zero-two-stripe");
+    append(zeroTwoStripe, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 1n, amount: 1000n }] });
+    append(zeroTwoStripe, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(zeroTwoStripe, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(zeroTwoStripe, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const zts = append(zeroTwoStripe, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(zeroTwoStripe, { type: "release", key: "r1:fail-a", scope: zts.entries![0].group_seq, ref: "pi_a", failedLeg: true });
+    // While pi_b is still pending, F cannot be reclaimed.
+    assert.equal(append(zeroTwoStripe, { type: "refund", key: "r-mid", refundId: "r-mid", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+    // Once pi_b books, F's zero-cash claim is restored on pi_b and stays locked.
+    const ztsBook = append(zeroTwoStripe, { type: "book_refund", key: "r1:book-b", scope: zts.entries![0].group_seq, ref: "pi_b", refundId: "r1", amount: 700n });
+    assert.ok(ztsBook.entries!.some((e) => e.kind === "refund" && e.line_id === "F" && e.return_id === "retF" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(zeroTwoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {

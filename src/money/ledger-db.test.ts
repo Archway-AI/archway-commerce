@@ -500,6 +500,36 @@ describe("an empty zero-total placement through the database (step 2A condition 
       legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n,
     }));
     assert.ok("refused" in m2 && m2.refused.code === "P4_line", json(m2));
+
+    // Zero-value returned F + paid B with Stripe paid before gift card, and with two Stripe legs failing before booking: F stays claimed in PG 18.
+    const o5 = await insertOrder(t.pool, { lines: ["F", "B"] });
+    const ret5 = randomUUID();
+    const ref5 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "place", key: "place", lines: [{ line: o5.lineIds.F, qty: 1n, amount: 0n }, { line: o5.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "return_receive", key: "recv", returnId: ret5, gen: 0, lines: [{ line: o5.lineIds.F, qty: 1n }] }));
+    const s5 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r1", refundId: ref5, lines: [{ line: o5.lineIds.F, qty: 1n }, { line: o5.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s5), json(s5));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "release", key: "r1:fail-a", scope: s5.entries[0].group_seq, ref: "pi_a", failedLeg: true,
+    }));
+    const s5Mid = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r-mid", refundId: randomUUID(), lines: [{ line: o5.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s5Mid && s5Mid.refused.code === "P4_line", json(s5Mid));
+    const s5Book = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "book_refund", key: "r1:book-b", scope: s5.entries[0].group_seq, ref: "pi_b", refundId: ref5, amount: 700n,
+    }));
+    assert.ok(!("refused" in s5Book), json(s5Book));
+    assert.ok(s5Book.entries.some((e) => e.kind === "refund" && e.line_id === o5.lineIds.F && e.return_id === ret5 && e.quantity === -1n && e.amount_minor === 0n));
+    const s5After = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o5.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s5After && s5After.refused.code === "P4_line", json(s5After));
   });
 });
 

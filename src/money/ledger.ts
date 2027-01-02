@@ -526,9 +526,9 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           const baseClaimed = -sum(refunds, (e) => e.quantity ?? 0n) + sum(reservations, (e) => e.quantity ?? 0n);
           let pendingShortfall = 0n;
           for (const scope of new Set(entries.filter((e) => e.scope_seq != null).map((e) => e.scope_seq!))) {
-            const inScope = entries.filter((e) => e.scope_seq === scope);
-            const openResAmt = sum(inScope.filter((e) => RESERVATION.has(e.kind)), (e) => e.amount_minor);
+            const openResAmt = sum(prior.filter((e) => e.scope_seq === scope && RESERVATION.has(e.kind)), (e) => e.amount_minor);
             if (openResAmt <= 0n) continue;
+            const inScope = entries.filter((e) => e.scope_seq === scope);
             const initial = sum(inScope.filter((e) => e.group_seq === scope && e.reverses_seq == null), (e) => e.kind === "refund" ? -(e.quantity ?? 0n) : e.kind === "reserve" ? (e.quantity ?? 0n) : 0n);
             const live = -sum(inScope.filter((e) => e.kind === "refund"), (e) => e.quantity ?? 0n) + sum(inScope.filter((e) => RESERVATION.has(e.kind)), (e) => e.quantity ?? 0n);
             if (initial > live) pendingShortfall += initial - live;
@@ -706,7 +706,8 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
             tg.forEach((t, k) => {
               if (t.target !== "line" || t.returnId == null) return;
               const q = t.qty ?? 0n;
-              const settled = byPayment.filter((leg) => !leg.reserve && matrix[leg.index].gross[k] > 0n);
+              const settledOnTarget = byPayment.filter((leg) => !leg.reserve && matrix[leg.index].gross[k] > 0n);
+              const settled = settledOnTarget.length ? settledOnTarget : byPayment.filter((leg) => !leg.reserve);
               const holders = settled.length ? settled : byPayment;
               const weights = holders.map((leg) => matrix[leg.index].gross[k]);
               const qParts = sum(weights, (w) => w) > 0n ? allocate(q, weights) : holders.map((_, idx) => (idx === 0 ? q : 0n));
@@ -754,25 +755,37 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
         const booked = cmd.amount ?? reservedAmt;
         const within = min(booked, reservedAmt);
         const parts = allocate(within, res.map((x) => x.amount_minor));
-        const restored = new Set<string>();
         const own: Draft[] = res.map((x) => reverseOf(x));
         const cells: Draft[] = res.map((x, i): Draft => {
           const taxPart = x.amount_minor === 0n ? 0n : divRound((x.tax_minor + x.included_tax_minor) * parts[i], x.amount_minor);
-          let qty = x.quantity == null ? null : -x.quantity;
-          if (x.target === "line" && x.return_id != null && qty != null) {
-            const k = `${x.line_id}|${x.return_id}`;
-            if (!restored.has(k)) {
-              restored.add(k);
-              const inScope = prior.filter((e) => e.scope_seq === cmd.scope && e.target === "line" && e.line_id === x.line_id && e.return_id === x.return_id);
-              const initial = sum(inScope.filter((e) => e.group_seq === cmd.scope && e.reverses_seq == null), (e) => e.kind === "refund" ? -(e.quantity ?? 0n) : e.kind === "reserve" ? (e.quantity ?? 0n) : 0n);
-              const liveNow = -sum(inScope.filter((e) => e.kind === "refund"), (e) => e.quantity ?? 0n) + sum(inScope.filter((e) => RESERVATION.has(e.kind)), (e) => e.quantity ?? 0n);
-              const missing = max(0n, initial - liveNow);
-              if (missing > 0n) qty -= missing;
-            }
-          }
-          return { ...BLANK, ...pick(x), kind: "refund", quantity: qty, tender: "stripe", tender_ref: cmd.ref, amount_minor: -parts[i], tax_minor: header.taxesIncluded ? 0n : -taxPart, included_tax_minor: header.taxesIncluded ? -taxPart : 0n,
+          return { ...BLANK, ...pick(x), kind: "refund", quantity: x.quantity == null ? null : -x.quantity, tender: "stripe", tender_ref: cmd.ref, amount_minor: -parts[i], tax_minor: header.taxesIncluded ? 0n : -taxPart, included_tax_minor: header.taxesIncluded ? -taxPart : 0n,
             destination: "same_tender", base_request_id: x.request_id ? x.request_id : null, source_kind: "refund", source_id: cmd.refundId, replay_key: `refund:${cmd.refundId}:${x.target}:${x.line_id ?? "-"}:${cmd.ref}${x.return_id ? `:r${x.return_id}` : ""}` };
         }).filter((c) => c.amount_minor !== 0n || (c.quantity != null && c.quantity !== 0n));
+        // Restore any return-unit claims in this scope that were released on an earlier failing sibling leg (including zero-cash return lines).
+        const seenScopeReturns = new Set<string>();
+        for (const planned of prior) {
+          if (planned.group_seq !== cmd.scope || planned.target !== "line" || planned.return_id == null || planned.reverses_seq != null) continue;
+          const k = `${planned.line_id}|${planned.return_id}`;
+          if (seenScopeReturns.has(k)) continue;
+          seenScopeReturns.add(k);
+          const match = (e: Draft) => e.scope_seq === cmd.scope && e.target === "line" && e.line_id === planned.line_id && e.return_id === planned.return_id;
+          const initial = sum(prior.filter((e) => e.group_seq === cmd.scope && e.reverses_seq == null && match(e)),
+            (e) => e.kind === "refund" ? -(e.quantity ?? 0n) : e.kind === "reserve" ? (e.quantity ?? 0n) : 0n);
+          const after = [...prior, ...own, ...cells].filter(match);
+          const liveAfter = -sum(after.filter((e) => e.kind === "refund"), (e) => e.quantity ?? 0n)
+            + sum(after.filter((e) => RESERVATION.has(e.kind!)), (e) => e.quantity ?? 0n);
+          const missing = max(0n, initial - liveAfter);
+          if (missing <= 0n) continue;
+          const existing = cells.find((c) => c.target === "line" && c.line_id === planned.line_id && c.return_id === planned.return_id);
+          if (existing) existing.quantity = (existing.quantity ?? 0n) - missing;
+          else cells.push({
+            ...BLANK, ...pick(planned), kind: "refund", tender: "stripe", tender_ref: cmd.ref,
+            amount_minor: 0n, tax_minor: 0n, included_tax_minor: 0n, quantity: -missing,
+            destination: "same_tender", base_request_id: planned.request_id ?? null,
+            source_kind: "refund", source_id: cmd.refundId,
+            replay_key: `refund:${cmd.refundId}:line:${planned.line_id}:${cmd.ref}:r${planned.return_id}:keep`,
+          });
+        }
         if (booked > reservedAmt) cells.push({ ...BLANK, kind: "refund", target: "order", tender: "stripe", tender_ref: cmd.ref, amount_minor: -(booked - reservedAmt), scope_seq: cmd.scope, destination: "same_tender", source_kind: "refund", source_id: cmd.refundId, replay_key: `refund:${cmd.refundId}:order:-:${cmd.ref}:beyond` });
         own.push(...cells, ...keptLowering(header, prior, cells, cmd.refundId));
         r = compose(header, prior, "refund_booking", cmd.key, own, { reason: "outside_refund", scope: cmd.scope });
@@ -784,15 +797,18 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
         const res = openReserves(prior, (x) => x.scope_seq === cmd.scope && (cmd.ref == null || x.tender_ref === cmd.ref));
         const own: Draft[] = res.map((x) => reverseOf(x));
         // If a failing leg carried return-unit claims while another leg of the same refund already succeeded, retain those unit claims on the surviving refund.
+        const liveScopeRefunds = prior.filter((c) => c.kind === "refund" && c.scope_seq === cmd.scope && c.reverses_seq == null
+          && !prior.some((y) => y.reverses_seq === c.seq));
         for (const x of res) {
           if (x.target !== "line" || x.return_id == null || (x.quantity ?? 0n) <= 0n) continue;
-          const survivor = prior.find((c) => c.kind === "refund" && c.scope_seq === cmd.scope && c.target === "line"
-            && c.line_id === x.line_id && c.return_id === x.return_id && c.reverses_seq == null
-            && !prior.some((y) => y.reverses_seq === c.seq));
+          const survivor = liveScopeRefunds.find((c) => c.target === "line" && c.line_id === x.line_id && c.return_id === x.return_id) ?? liveScopeRefunds[0];
           if (survivor) {
             own.push({
-              ...BLANK, ...pick(survivor),
-              kind: "refund", amount_minor: 0n, tax_minor: 0n, included_tax_minor: 0n,
+              ...BLANK, ...pick(x),
+              kind: "refund", tender: survivor.tender, tender_ref: survivor.tender_ref,
+              destination: "same_tender", destination_ref: survivor.destination_ref,
+              source_kind: "refund", source_id: survivor.source_id,
+              amount_minor: 0n, tax_minor: 0n, included_tax_minor: 0n,
               quantity: -x.quantity!,
               replay_key: `refund:${survivor.source_id}:line:${x.line_id}:${survivor.tender_ref ?? "-"}:r${x.return_id}:keep${x.seq}`,
             });
