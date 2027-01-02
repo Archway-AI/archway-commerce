@@ -234,7 +234,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Plain order detail: no subscription checkbox, refund works end-to-end.
     const main = page.getByRole("main");
     await page.goto(`/orders/${fx.plainOrder.number}`);
-    await expect(main.getByRole("heading", { name: `#${fx.plainOrder.number}` })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `#${fx.plainOrder.number}` })).toBeVisible();
     // The order header includes Refund and More actions.
     await expect(main.getByTestId("page-actions").getByText("Refund", { exact: true })).toBeVisible();
     await main.getByTestId("page-actions").getByText("More actions").click();
@@ -265,7 +265,7 @@ test.describe("Archway Commerce Admin E2E", () => {
 
     // Subscription-linked order detail: checkbox shows and sends cancelSubscription: true.
     await page.goto(`/orders/${fx.subOrder.number}`);
-    await expect(main.getByRole("heading", { name: `#${fx.subOrder.number}` })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `#${fx.subOrder.number}` })).toBeVisible();
     await main.getByTestId("page-actions").getByText("More actions").click();
     // The More actions menu renders in a portal, outside page-actions.
     await page.getByRole("menu").getByRole("menuitem", { name: "Cancel order" }).click();
@@ -298,7 +298,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Products list.
     const main = page.getByRole("main");
     await page.goto("/products");
-    await expect(main.getByRole("heading", { name: "Products" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products" })).toBeVisible();
     await expect(main.getByText("Heavyweight Cotton Tee")).toBeVisible();
     await captureDesktopAndMobile(page, "products-list", "/products");
 
@@ -314,7 +314,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     }
     await main.getByRole("button", { name: "Create product" }).click();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+/);
-    await expect(main.getByRole("heading", { name: "Merino Wool Beanie" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Merino Wool Beanie" })).toBeVisible();
     await expect(main.getByTestId("save-bar")).toHaveCount(0);
 
     // Capture Products edit screenshots at 1440 and 390.
@@ -365,7 +365,7 @@ test.describe("Archway Commerce Admin E2E", () => {
 
     // Inventory: adjust stock on seeded variant, then restore 25 so later specs observe the seeded baseline.
     await page.goto(`/inventory?variantId=${fx.variantAId}`);
-    await expect(main.getByRole("heading", { name: "Inventory" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Inventory" })).toBeVisible();
     await main.getByLabel("On-hand quantity").fill("42");
     await main.getByRole("button", { name: "Set on-hand stock" }).click();
     await expect(main.getByRole("status").filter({ hasText: "Inventory updated to 42 on hand" })).toBeVisible();
@@ -399,7 +399,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Discounts list + create + detail edit.
     const main = page.getByRole("main");
     await page.goto("/discounts");
-    await expect(main.getByRole("heading", { name: "Discounts" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Discounts" })).toBeVisible();
     await expect(main.getByText("SAVE10")).toBeVisible();
 
     // Since 96a6a184 /discounts/new opens as "Amount off products", and the form refuses to save it without products.
@@ -415,7 +415,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await main.getByLabel("Discount value").fill("15");
     await main.getByRole("button", { name: "Save discount" }).click();
     await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
-    await expect(main.getByRole("heading", { name: "SUMMER15" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "SUMMER15" })).toBeVisible();
 
     await main.getByLabel("Discount value").fill("20");
     await main.getByRole("button", { name: "Save changes" }).click();
@@ -427,11 +427,11 @@ test.describe("Archway Commerce Admin E2E", () => {
     await main.getByRole("link", { name: "Add page" }).first().click();
     await main.getByLabel("Title", { exact: true }).fill("Shipping Policy");
     await main.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(main.getByRole("heading", { name: "Shipping Policy" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Shipping Policy" })).toBeVisible();
 
     await page.goto("/content/articles");
     await expect(page).toHaveURL(/\/content\/blog-posts$/);
-    await expect(main.getByRole("heading", { name: "Blog posts", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Blog posts", exact: true, level: 1 })).toBeVisible();
     await expect(main.getByRole("link", { name: "Spring lookbook" })).toBeVisible();
 
     await page.goto("/content/menus");
@@ -448,7 +448,7 @@ test.describe("Archway Commerce Admin E2E", () => {
 
     // Subscriptions: contracts list + detail pause, selling plan group create.
     await page.goto("/subscriptions");
-    await expect(main.getByRole("heading", { name: "Subscriptions" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Subscriptions" })).toBeVisible();
     await main.getByRole("link", { name: fx.contractId }).click();
     await expect(page).toHaveURL(new RegExp(`/subscriptions/${fx.contractId}$`));
     await main.getByRole("button", { name: "Pause" }).click();
