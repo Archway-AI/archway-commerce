@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import { createDemoStorefrontServer, resolveBrowserOrigins } from "../examples/demo-storefront/server.ts";
 
 const QUICKSTART_SH = fileURLToPath(new URL("./quickstart.sh", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -582,6 +585,7 @@ test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports,
   };
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { packageManager?: string };
   const compose = readFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), "utf8");
+  const storefrontCompose = readFileSync(join(REPO_ROOT, "examples", "demo-storefront", "docker-compose.storefront.yml"), "utf8");
 
   assert.ok(config.features?.["ghcr.io/devcontainers/features/docker-in-docker:2"], "docker-in-docker:2 feature required");
   const nodeFeature = config.features?.["ghcr.io/devcontainers/features/node:2"] ?? config.features?.["ghcr.io/devcontainers/features/node:1"];
@@ -592,8 +596,151 @@ test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports,
 
   assert.match(compose, /127\.0\.0\.1:\$\{COMMERCE_PORT:-4318\}:4318/);
   assert.match(compose, /127\.0\.0\.1:\$\{ADMIN_PORT:-3713\}:3713/);
-  assert.deepEqual(config.forwardPorts, [4318, 3713]);
+  assert.match(storefrontCompose, /127\.0\.0\.1:\$\{STOREFRONT_PORT:-4321\}:4321/);
+  assert.match(storefrontCompose, /CODESPACES:\s*"\$\{CODESPACES:-\}"/);
+  assert.match(storefrontCompose, /CODESPACE_NAME:\s*"\$\{CODESPACE_NAME:-\}"/);
+  assert.match(storefrontCompose, /GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:\s*"\$\{GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-\}"/);
+  assert.match(storefrontCompose, /COMMERCE_PORT:\s*"\$\{COMMERCE_PORT:-4318\}"/);
+  assert.match(storefrontCompose, /ADMIN_PORT:\s*"\$\{ADMIN_PORT:-3713\}"/);
+  assert.deepEqual(config.forwardPorts, [4318, 3713, 4321]);
   assert.ok(config.portsAttributes?.["4318"]?.label?.includes("Commerce API"));
   assert.ok(config.portsAttributes?.["3713"]?.label?.includes("Merchant Admin"));
+  assert.equal(config.portsAttributes?.["4321"]?.label, "Demo Storefront");
+  assert.equal(config.portsAttributes?.["4321"]?.onAutoForward, "silent");
   assert.match(config.postAttachCommand ?? "", /\.\/scripts\/quickstart\.sh --prebuilt --tour/);
+});
+
+test("demo storefront resolves local defaults, explicit URLs, Codespaces env vars, and per-request Codespaces forwarded hosts safely", async () => {
+  // 1. Local default stays loopback
+  const local = resolveBrowserOrigins({});
+  assert.equal(local.publicApiUrl, "http://127.0.0.1:4318");
+  assert.equal(local.adminUrl, "http://127.0.0.1:3713");
+
+  // 2. Explicit non-loopback ARCHWAY_PUBLIC_API_URL / ADMIN_BASE_URL always wins over Codespaces env and request headers
+  const explicit = resolveBrowserOrigins({
+    apiUrl: "http://app:4318",
+    publicApiUrl: "https://shop.example.com",
+    adminUrl: "https://admin.example.com",
+    codespaces: "true",
+    codespaceName: "my-space",
+    codespacesDomain: "app.github.dev",
+    requestHeaders: {
+      "x-forwarded-host": "other-space-4321.app.github.dev",
+      "x-forwarded-proto": "https",
+    },
+  });
+  assert.equal(explicit.publicApiUrl, "https://shop.example.com");
+  assert.equal(explicit.adminUrl, "https://admin.example.com");
+
+  // 3. Codespaces env vars rewrite default loopback URLs to forwarded HTTPS URLs
+  const codespacesEnv = resolveBrowserOrigins({
+    apiUrl: "http://app:4318",
+    publicApiUrl: "http://127.0.0.1:4318",
+    adminUrl: "http://127.0.0.1:3713",
+    codespaces: "true",
+    codespaceName: "my-space",
+    codespacesDomain: "app.github.dev",
+  });
+  assert.equal(codespacesEnv.publicApiUrl, "https://my-space-4318.app.github.dev");
+  assert.equal(codespacesEnv.adminUrl, "https://my-space-3713.app.github.dev");
+  assert.ok(codespacesEnv.rewriteApiOrigins.includes("http://127.0.0.1:4318"));
+  assert.ok(codespacesEnv.rewriteApiOrigins.includes("http://app:4318"));
+
+  // 4. Per-request fallback rewrites Codespaces forwarded hosts when container lacks CODESPACE_NAME
+  const perRequest = resolveBrowserOrigins({
+    apiUrl: "http://app:4318",
+    publicApiUrl: "http://127.0.0.1:4318",
+    adminUrl: "http://127.0.0.1:3713",
+    requestHeaders: {
+      "x-forwarded-host": "my-space-4321.app.github.dev",
+      "x-forwarded-proto": "https",
+    },
+  });
+  assert.equal(perRequest.publicApiUrl, "https://my-space-4318.app.github.dev");
+  assert.equal(perRequest.adminUrl, "https://my-space-3713.app.github.dev");
+
+  const previewRequest = resolveBrowserOrigins({
+    apiUrl: "http://app:4318",
+    publicApiUrl: "http://127.0.0.1:4318",
+    adminUrl: "http://127.0.0.1:3713",
+    requestHeaders: {
+      "x-forwarded-host": "my-space-4321.preview.app.github.dev",
+      "x-forwarded-proto": "https",
+    },
+  });
+  assert.equal(previewRequest.publicApiUrl, "https://my-space-4318.preview.app.github.dev");
+  assert.equal(previewRequest.adminUrl, "https://my-space-3713.preview.app.github.dev");
+
+  // 5. Untrusted hosts, wrong storefront ports, or non-https forwarded protos are rejected and keep configured origin
+  const untrustedCases: Array<Record<string, string>> = [
+    { "x-forwarded-host": "evil.example.com", "x-forwarded-proto": "https" },
+    { "x-forwarded-host": "evil-4321.example.com", "x-forwarded-proto": "https" },
+    { "x-forwarded-host": "evil-4321.app.github.dev.evil.com", "x-forwarded-proto": "https" },
+    { "x-forwarded-host": "my-space-9999.app.github.dev", "x-forwarded-proto": "https" },
+    { "x-forwarded-host": "my-space-4321.app.github.dev", "x-forwarded-proto": "http" },
+    { "x-forwarded-host": "-bad-4321.app.github.dev", "x-forwarded-proto": "https" },
+    { "x-forwarded-host": "my-space-4321..app.github.dev", "x-forwarded-proto": "https" },
+  ];
+  for (const headers of untrustedCases) {
+    const res = resolveBrowserOrigins({
+      apiUrl: "http://app:4318",
+      publicApiUrl: "http://127.0.0.1:4318",
+      adminUrl: "http://127.0.0.1:3713",
+      requestHeaders: headers,
+    });
+    assert.equal(res.publicApiUrl, "http://127.0.0.1:4318", `must reject ${JSON.stringify(headers)}`);
+    assert.equal(res.adminUrl, "http://127.0.0.1:3713", `must reject ${JSON.stringify(headers)}`);
+  }
+
+  // 6. End-to-end HTTP GET / with Codespaces x-forwarded-host rewrites both rendered Admin/Playground links and client checkoutUrl
+  const server = createDemoStorefrontServer({
+    apiUrl: "http://app:4318",
+    publicApiUrl: "http://127.0.0.1:4318",
+    adminUrl: "http://127.0.0.1:3713",
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  try {
+    const forwardedRes = await fetch(`http://127.0.0.1:${addr.port}/`, {
+      headers: {
+        "x-forwarded-host": "my-space-4321.app.github.dev",
+        "x-forwarded-proto": "https",
+      },
+    });
+    assert.equal(forwardedRes.status, 200);
+    const html = await forwardedRes.text();
+    assert.ok(html.includes("https://my-space-4318.app.github.dev/playground"), "expected Codespaces playground URL");
+    assert.ok(html.includes("https://my-space-3713.app.github.dev"), "expected Codespaces admin URL");
+
+    const configMatch = /const CONFIG = (\{[^\n]+\});/.exec(html);
+    const helpersMatch = /(function safeHttpUrl[\s\S]+?function fallbackPlaceholderSvg[\s\S]+?\n  \})/.exec(html);
+    assert.ok(configMatch && helpersMatch, "expected inline CONFIG and URL helpers");
+    const sandbox: Record<string, unknown> = { URL, encodeURIComponent };
+    vm.runInNewContext(
+      `const CONFIG = ${configMatch[1]};\n${helpersMatch[1]}\nthis.resolveCheckoutUrl = resolveCheckoutUrl;`,
+      sandbox,
+    );
+    const resolveCheckoutUrl = sandbox.resolveCheckoutUrl as (raw: string) => string | null;
+    assert.equal(
+      resolveCheckoutUrl("http://127.0.0.1:4318/checkouts/cn/tok?key=k1"),
+      "https://my-space-4318.app.github.dev/checkouts/cn/tok?key=k1",
+      "engine loopback checkoutUrl must rewrite to forwarded Codespaces origin",
+    );
+    assert.equal(resolveCheckoutUrl("https://evil.example.com/checkouts/cn/tok"), null, "untrusted checkoutUrl must still be rejected");
+
+    const spoofedRes = await fetch(`http://127.0.0.1:${addr.port}/`, {
+      headers: {
+        "x-forwarded-host": "evil.example.com",
+        "x-forwarded-proto": "https",
+      },
+    });
+    assert.equal(spoofedRes.status, 200);
+    const spoofedHtml = await spoofedRes.text();
+    assert.ok(spoofedHtml.includes("http://127.0.0.1:4318/playground"), "spoofed host must fall back to configured origin");
+    assert.ok(!spoofedHtml.includes("evil.example.com"), "spoofed host must never appear in rendered HTML");
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
 });

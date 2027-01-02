@@ -9,6 +9,9 @@ import { folderPatterns, invariants, moneyArithmetic, repoTests, resetDatabase }
 export const RELEASE_SAFETY_TESTS = [
   "src/checkout/checkout.test.ts",
   "src/checkout/store-credit.test.ts",
+  "src/checkout/braintree-3ds.test.ts",
+  "src/shop/payments-usable.test.ts",
+  "src/shop/payments-admin.test.ts",
   "src/payments/paypal-async-refund.test.ts",
   "src/payments/reconciliation-api.test.ts",
   "src/tax/variant-taxable.test.ts",
@@ -42,8 +45,8 @@ export const money: Suite = {
       ...missingSafety,
       moneyArithmetic,
       {
-        kind: "run", name: "provider matrix simulation (Stripe, Stripe Tax, PayPal, Braintree)", timeoutMs: 10 * 60_000, expect: /\b\d+\/\d+ scenarios passed \(0 missing/,
-        command: ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--out", join(ctx.out, "provider-matrix.json")], env: { DATABASE_URL: url },
+        kind: "run", name: "provider matrix simulation (Stripe, Stripe Tax, PayPal, Braintree)", timeoutMs: 10 * 60_000, expect: /\b22\/22 scenarios passed \(0 missing, 3 postgres-backed\b/,
+        command: ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--require-postgres", "--out", join(ctx.out, "provider-matrix.json")], env: { DATABASE_URL: url },
       },
       { kind: "run", name: "money property tests (test:pbt)", command: ["node", "--test", "src/money/property.test.ts"], env: { DATABASE_URL: url } },
       { kind: "run", name: "seed an offline shop (seed-minimal)", command: ["node", ".agents/skills/verify-commerce/scripts/seed-minimal.ts"], env: { DATABASE_URL: url }, gate: true },

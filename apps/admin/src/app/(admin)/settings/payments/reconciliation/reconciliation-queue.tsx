@@ -36,6 +36,7 @@ import {
   kindLabel,
   mergeReconciliationPages,
   normalizeReconciliationCounts,
+  normalizeReconciliationItem,
   providerLabel,
   recomputeReconciliationCounts,
   reconcileRefreshedQueue,
@@ -71,11 +72,12 @@ export function ReconciliationQueue({
   timeZone?: string;
 }) {
   const router = useRouter();
-  const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
-  const itemsRef = useRef<ReconciliationItem[]>(initialItems);
+  const normalizedInitialItems = useMemo(() => initialItems.map(normalizeReconciliationItem), [initialItems]);
+  const [items, setItems] = useState<ReconciliationItem[]>(normalizedInitialItems);
+  const itemsRef = useRef<ReconciliationItem[]>(normalizedInitialItems);
   const queueEpochRef = useRef(0);
   const [counts, setCounts] = useState<ReconciliationCounts>(() =>
-    normalizeReconciliationCounts(initialItems, initialCounts),
+    normalizeReconciliationCounts(normalizedInitialItems, initialCounts),
   );
   const [workerHealth, setWorkerHealth] = useState<ReconciliationWorkerHealth | null>(initialWorkerHealth);
   const [nextCursor, setNextCursor] = useState<string | null>(initialNextCursor);

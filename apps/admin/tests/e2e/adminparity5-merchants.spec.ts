@@ -361,7 +361,7 @@ for (const width of [1440, 1280, 640]) {
     test("17 a seeded category label matches the stored category after reload", async ({ page }) => {
       const categories = await proxy(page.request, "get", "/taxonomy/categories");
       expect(categories.status).toBe(200);
-      test.skip(!categories.json.categories.some((c: { id: string }) => c.id === "aa-2-1"), "Needs the offline taxonomy sample");
+      expect(categories.json.categories.some((c: { id: string }) => c.id === "aa-2-1")).toBe(true);
       const tag = crypto.randomUUID().slice(0, 8);
       const product = await proxy(page.request, "post", "/products", {
         title: `Beanie ${tag}`, handle: `beanie-${tag}`, variants: [{ priceMinor: 2000 }],
@@ -375,7 +375,7 @@ for (const width of [1440, 1280, 640]) {
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByText("Saved product changes.")).toBeVisible();
       await page.reload();
-      await expect(category).toHaveText("Arm Warmers & Sleeves");
+      await expect(category).toHaveText("Apparel & Accessories > Clothing Accessories > Arm Warmers & Sleeves");
       const saved = await page.request.get(`/api/admin/products/${product.json.id}`, { maxRetries: 1 });
       expect(saved.ok()).toBe(true);
       expect((await saved.json()).categoryId).toBe("aa-2-1");

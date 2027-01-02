@@ -271,7 +271,8 @@ test.describe("Product editing, inventory and order management", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}/refund`);
-    await expect(page.getByRole("button", { name: /Refund \$0\.00/ })).toBeDisabled();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("button", { name: /Refund \$0\.00/ })).toBeDisabled();
 
     // Hold the next suggest response to test delayed in-flight recalculation
     let releaseDelayed!: () => void;
@@ -285,14 +286,14 @@ test.describe("Product editing, inventory and order management", () => {
       await route.continue();
     });
 
-    const qtyInput = page.getByLabel(/Quantity of .* to refund/).first();
+    const qtyInput = main.getByLabel(/Quantity of .* to refund/).first();
     await qtyInput.fill("1");
-    await expect(page.getByTestId("refund-recalculating")).toBeVisible();
-    await expect(page.getByRole("button", { name: /Recalculating/ })).toBeDisabled();
+    await expect(main.getByTestId("refund-recalculating")).toBeVisible();
+    await expect(main.getByRole("button", { name: /Recalculating/ })).toBeDisabled();
 
     releaseDelayed();
-    await expect(page.getByTestId("refund-recalculating")).toHaveCount(0);
-    const refundBtn = page.getByRole("button", { name: /^Refund \$22\.50$/ });
+    await expect(main.getByTestId("refund-recalculating")).toHaveCount(0);
+    const refundBtn = main.getByRole("button", { name: /^Refund \$22\.50$/ });
     await expect(refundBtn).toBeEnabled();
 
     await captureModes(page, "04-refund-quote-fresh");
@@ -303,13 +304,13 @@ test.describe("Product editing, inventory and order management", () => {
       route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Quote timed out" }) }),
     );
     await qtyInput.fill("2");
-    await expect(page.getByTestId("refund-quote-error")).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Refund / })).toBeDisabled();
+    await expect(main.getByTestId("refund-quote-error")).toBeVisible();
+    await expect(main.getByRole("button", { name: /^Refund / })).toBeDisabled();
 
     // Retry after recovering -> enables Confirm, dialog Escape returns focus
     await page.unroute(`**/api/admin/orders/${order.id}/refunds/suggest`);
-    await page.getByRole("button", { name: "Retry quote" }).click();
-    const fullRefundBtn = page.getByRole("button", { name: /^Refund \$45\.00$/ });
+    await main.getByRole("button", { name: "Retry quote" }).click();
+    const fullRefundBtn = main.getByRole("button", { name: /^Refund \$45\.00$/ });
     await expect(fullRefundBtn).toBeEnabled();
     await fullRefundBtn.click();
     await expect(page.getByRole("dialog")).toContainText("$45.00");

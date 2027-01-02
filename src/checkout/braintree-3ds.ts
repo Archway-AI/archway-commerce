@@ -13,11 +13,25 @@ import type { CheckoutDeps } from "./config.ts";
 
 type Checkout = typeof checkouts.$inferSelect;
 type Policy = NonNullable<CheckoutDeps["braintreeThreeDSecure"]>;
-type Geography = {
+export type BraintreeCardGeography = {
   shopCountry?: string | null; shippingCountry?: string | null; billingCountry?: string | null;
   buyerCountry?: string | null; currency: string;
 };
+type Geography = BraintreeCardGeography;
 const currencies = new Set("EUR GBP SEK DKK NOK PLN CZK HUF RON BGN ISK".split(" "));
+export const BRAINTREE_UNPROVEN_3DS_COUNTRIES: ReadonlySet<string> = new Set(["US", "CA"]);
+
+export function isBraintreeUnproven3dsCountry(country?: string | null): boolean {
+  const code = country?.trim().toUpperCase();
+  return Boolean(code && isCountryCode(code) && BRAINTREE_UNPROVEN_3DS_COUNTRIES.has(code));
+}
+
+export function isBraintreeUnproven3dsMarket(
+  geography: Pick<Geography, "shopCountry" | "shippingCountry" | "buyerCountry">,
+): boolean {
+  const destination = geography.shippingCountry ?? geography.buyerCountry;
+  return isBraintreeUnproven3dsCountry(geography.shopCountry) && isBraintreeUnproven3dsCountry(destination);
+}
 
 function scaMarket(g: Geography, unknown: boolean) {
   const shop = g.shopCountry?.toUpperCase();
@@ -55,6 +69,34 @@ export function isolatedOrigin(deps: Pick<CheckoutDeps, "challengeOrigin" | "che
       ["localhost", "127.0.0.1"].includes(url.hostname))) return raw;
 }
 
+export type BraintreeCardPolicyInput = {
+  policy: Policy;
+  geography: Geography;
+  threeDSecureLinkageProven: boolean;
+  challengeOrigin?: string;
+};
+
+export type BraintreeCardPolicyDecision = {
+  required: boolean;
+  blocked: boolean;
+  challengeOrigin?: string;
+  checkIssuer: boolean;
+};
+
+/**
+ * Pure card policy decision for Braintree checkouts.
+ * Until 3DS2 linkage is proven, cards are restricted to US/CA shop + destination markets regardless of policy.
+ */
+export function evaluateBraintreeCardPolicy(input: BraintreeCardPolicyInput): BraintreeCardPolicyDecision {
+  const { policy, geography, threeDSecureLinkageProven } = input;
+  const required = requiresBraintreeThreeDSecure(policy, geography);
+  const challengeOrigin = required && threeDSecureLinkageProven ? input.challengeOrigin : undefined;
+  const unprovenMarketRestricted = !threeDSecureLinkageProven && !isBraintreeUnproven3dsMarket(geography);
+  const blocked = unprovenMarketRestricted || (required ? !challengeOrigin : policy === "off" && scaMarket(geography, false));
+  const checkIssuer = policy === "sca_only" && !required && !blocked;
+  return { required, blocked, challengeOrigin, checkIssuer };
+}
+
 export async function cardPolicy(db: Db, deps: CheckoutDeps, checkout: Checkout, gateway: CommerceBraintree, origin = deps.checkoutOrigin) {
   const [market] = await db.select({ shopCountry: shops.country, buyerCountry: carts.buyerCountry,
     billingAddress: carts.billingAddress, buyerEmail: carts.buyerEmail })
@@ -66,12 +108,17 @@ export async function cardPolicy(db: Db, deps: CheckoutDeps, checkout: Checkout,
   const { billingAddress, buyerEmail, ...countries } = market;
   const geography = { ...countries, shippingCountry: checkout.giftDeliveryAddress?.countryCode, currency: checkout.currency,
     ...(billingAddress && { billingCountry: billingAddress.countryCode }) };
-  const required = requiresBraintreeThreeDSecure(policy, geography);
-  const challengeOrigin = required && gateway.threeDSecureLinkageProven === true && gateway.verifyChallenge &&
-    deps.threeDSecureSecret ? isolatedOrigin(deps, gateway.route.live, origin) : undefined;
-  const blocked = required ? !challengeOrigin : policy === "off" && scaMarket(geography, false);
-  return { required, blocked, challengeOrigin, shopCountry: market.shopCountry, checkIssuer: policy === "sca_only" && !required,
-    billingAddress: buyerEmail ? billingAddress : null };
+  const threeDSecureLinkageProven = gateway.threeDSecureLinkageProven === true;
+  const candidateChallengeOrigin = threeDSecureLinkageProven && gateway.verifyChallenge && deps.threeDSecureSecret
+    ? isolatedOrigin(deps, gateway.route.live, origin)
+    : undefined;
+  const decision = evaluateBraintreeCardPolicy({
+    policy,
+    geography,
+    threeDSecureLinkageProven,
+    challengeOrigin: candidateChallengeOrigin,
+  });
+  return { ...decision, shopCountry: market.shopCountry, billingAddress: buyerEmail ? billingAddress : null };
 }
 
 export type CardPolicy = Awaited<ReturnType<typeof cardPolicy>>;
@@ -166,7 +213,7 @@ export async function verifyInstrument(gateway: CommerceBraintree, row: Checkout
   }
   if (instrument?.type === "VenmoAccount" && (!body.method || body.method === "venmo")) return { method: "venmo" as const };
   if (instrument?.type === "PayPalAccount" && (!body.method || body.method === "paypal")) return {};
-  if (policy.checkIssuer && instrument?.type === "CreditCard" && !body.method && !scaCountries.has(issuerCountry(instrument) ?? "")) return {};
+  if (!policy.blocked && policy.checkIssuer && instrument?.type === "CreditCard" && !body.method && !scaCountries.has(issuerCountry(instrument) ?? "")) return {};
   const { challengeToken, originalNonce } = body;
   if (policy.blocked || !policy.challengeOrigin || !secret || instrument?.type !== "CreditCard" || body.method ||
       typeof originalNonce !== "string" || !originalNonce.trim() || originalNonce === nonce || typeof challengeToken !== "string") return;

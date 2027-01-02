@@ -80,7 +80,10 @@ test("money runs the provider matrix simulation, writes its evidence, and includ
   const money = SUITES.find((s) => s.name === "money")!;
   const steps = await money.plan(ctx("money"));
   const step = steps.find((s) => s.name.startsWith("provider matrix simulation"))!;
-  assert.deepEqual(step.command, ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--out", "/tmp/out/provider-matrix.json"]);
+  assert.deepEqual(step.command, ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--require-postgres", "--out", "/tmp/out/provider-matrix.json"]);
+  assert.ok(step.kind === "run" && step.expect instanceof RegExp);
+  assert.equal(step.expect.test("22/22 scenarios passed (0 missing, 3 postgres-backed, backing postgres+in-process)"), true);
+  assert.equal(step.expect.test("21/21 scenarios passed (0 missing, 0 postgres-backed, backing in-process)"), false);
   assert.ok(!step.skip && !step.fail);
 
   const testsStep = steps.find((s) => s.name === "money, order, refund, return and subscription tests")!;
@@ -89,6 +92,9 @@ test("money runs the provider matrix simulation, writes its evidence, and includ
   const required = [
     "src/checkout/checkout.test.ts",
     "src/checkout/store-credit.test.ts",
+    "src/checkout/braintree-3ds.test.ts",
+    "src/shop/payments-usable.test.ts",
+    "src/shop/payments-admin.test.ts",
     "src/payments/paypal-async-refund.test.ts",
     "src/payments/reconciliation-api.test.ts",
     "src/tax/variant-taxable.test.ts",

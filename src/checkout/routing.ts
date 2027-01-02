@@ -29,13 +29,19 @@ export function eligibleRoutingAccountIds(
   routes: readonly CheckoutCandidate[],
   modes: Partial<Record<Route["paymentProvider"], boolean>>,
   live: boolean,
+  ineligibleAccountIds?: ReadonlySet<string>,
 ): { active: Set<string>; eligible: Set<string> } {
   const activeRoutes = routes.filter(isRouteCandidateActive);
   const active = new Set(activeRoutes.map((r) => r.merchantAccountId));
   const connected = activeRoutes.filter((r) => r.provider === "stripe" && r.live === live && r.connected);
   const eligible = new Set(
     activeRoutes
-      .filter((r) => r.live === live && modes[r.provider] === live && (r.provider !== "stripe" || (connected.length === 1 && connected[0] === r)))
+      .filter((r) =>
+        !ineligibleAccountIds?.has(r.merchantAccountId) &&
+        r.live === live &&
+        modes[r.provider] === live &&
+        (r.provider !== "stripe" || (connected.length === 1 && connected[0] === r)),
+      )
       .map((r) => r.merchantAccountId),
   );
   return { active, eligible };
@@ -43,9 +49,10 @@ export function eligibleRoutingAccountIds(
 
 export function checkoutRoute(orgId: string, routes: CheckoutCandidate[], rules: CheckoutRule[],
   modes: Partial<Record<Route["paymentProvider"], boolean>>, live: boolean,
-  checkoutId: string, context: { currency: string; country?: string | null; amountMinor: bigint }) {
+  checkoutId: string, context: { currency: string; country?: string | null; amountMinor: bigint },
+  ineligibleAccountIds?: ReadonlySet<string>) {
   const now = Date.now();
-  const { active, eligible } = eligibleRoutingAccountIds(routes, modes, live);
+  const { active, eligible } = eligibleRoutingAccountIds(routes, modes, live, ineligibleAccountIds);
   const { result, inactive } = evaluateRoutingTargets({
     orgId, live, context,
     rules: rules.map(r => ({

@@ -95,7 +95,7 @@ test.describe("Archway Commerce settings", () => {
     await expect(main.getByRole("region", { name: "Provider readiness" }).getByText("Test mode", { exact: true })).toBeVisible();
     const secret = "sk_test_e2e" + "z".repeat(16);
     await main.getByRole("button", { name: "Replace secret key" }).click();
-    await main.getByLabel("Secret key").fill(secret);
+    await main.getByLabel("Secret key", { exact: true }).fill(secret);
     await main.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "stored encrypted" })).toBeVisible();
     expect(await page.content()).not.toContain(secret);

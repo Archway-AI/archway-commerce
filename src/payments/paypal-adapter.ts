@@ -468,6 +468,24 @@ export function expectedPayPalRefundAttemptCustomId(
     ? req.customId.trim()
     : paypalRefundAttemptCustomId(operationKey, 1);
 }
+export function isPayPalRefundCorrelationTagForAttempt(
+  tag: string,
+  operationKey: string,
+  attempt: number,
+  req?: Record<string, unknown>,
+): boolean {
+  const normalized = tag.trim();
+  if (
+    !normalized
+    || !operationKey.trim()
+    || !Number.isInteger(attempt)
+    || attempt < 1
+    || attempt > MAX_PAYPAL_REFUND_ATTEMPTS
+  ) {
+    return false;
+  }
+  return normalized === expectedPayPalRefundAttemptCustomId(operationKey, attempt, req);
+}
 export function isPayPalRefundCorrelationTagForKey(tag: string, operationKey: string): boolean {
   const normalized = tag.trim();
   if (!normalized || !operationKey.trim()) return false;
@@ -577,8 +595,7 @@ export async function verifyPayPalRefundCandidateForCurrentAttempt(
     ? candidate.correlationTag.trim()
     : null;
   if (normalizedTag !== null) {
-    const expectedCustomId = expectedPayPalRefundAttemptCustomId(op.operationKey, attemptInfo.attempt, req);
-    if (normalizedTag !== expectedCustomId) {
+    if (!isPayPalRefundCorrelationTagForAttempt(normalizedTag, op.operationKey, attemptInfo.attempt, req)) {
       return {
         ok: false,
         message: `PayPal refund correlation tag does not match current attempt ${attemptInfo.attempt} for ${op.operationKey}`,

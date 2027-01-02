@@ -381,11 +381,20 @@ test.describe("Archway Commerce Admin E2E", () => {
     await signIn(page, fx.keys.owner);
 
     // Customers list + detail + marketing consent write.
+    // Use a dedicated throwaway customer for the marketing consent mutation so seeded Maya Buyer stays
+    // in her initial "Not subscribed" state for later specs in the shared-shop main E2E family (e.g. custui1).
     await page.goto("/customers");
     await expect(page.getByRole("heading", { name: "Customers" })).toBeVisible();
+    await expect(page.getByRole("link", { name: /Maya Buyer|maya\.buyer@example\.com/i }).first()).toBeVisible();
     await captureDesktopAndMobile(page, "customers-list", "/customers");
-    await page.getByRole("link", { name: /Maya Buyer|maya\.buyer@example\.com/i }).first().click();
-    await expect(page).toHaveURL(/\/customers\//);
+    await page.goto("/customers/new");
+    const consentEmail = `admin-consent-${Date.now()}@example.com`;
+    await page.getByLabel("First name").first().fill("Consent");
+    await page.getByLabel("Last name").first().fill("Tester");
+    await page.getByLabel("Email", { exact: true }).fill(consentEmail);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page).toHaveURL(/\/customers\/[0-9a-f-]{36}$/, { timeout: 20_000 });
+    await expect(page.getByRole("heading", { name: "Consent Tester" })).toBeVisible();
     await page.getByRole("button", { name: "Update email consent", exact: true }).click();
     const emailDialog = page.getByRole("dialog", { name: "Update email consent" });
     await expect(emailDialog).toBeVisible();

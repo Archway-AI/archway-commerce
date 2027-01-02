@@ -1,7 +1,7 @@
 // The L4 real-Stripe scenarios, one per item of the stripe-sandbox suite, against Stripe TEST mode only:
 //
 //   STRIPE_SECRET_KEY=sk_test_... ARCHWAY_VALIDATION=<runid> node scripts/verify/stripe-sandbox-harness.ts --scenario <name>
-//   node scripts/verify/stripe-sandbox-harness.ts --simulate [--out <file>]     (offline: every provider, against the repo's in-process fakes)
+//   node scripts/verify/stripe-sandbox-harness.ts --simulate [--require-postgres | --in-process-only] [--out <file>]  (offline: every provider, against in-process fakes + Postgres when DATABASE_URL is set)
 //
 // It refuses to run without a sk_test_ key and an ARCHWAY_VALIDATION run id, refuses any live key in the environment, and tags every Stripe object it makes with
 // metadata archway_validation=<runid>. A write that would leave an object untagged is refused before it is sent. The HTTP client is injectable, so the tests
@@ -486,21 +486,51 @@ export async function main(argv: string[], options: HarnessOptions): Promise<num
   const log = options.log ?? console.log;
   let values;
   try {
-    ({ values } = parseArgs({ args: argv, strict: true, options: { scenario: { type: "string" }, simulate: { type: "boolean" }, out: { type: "string" }, list: { type: "boolean" } } }));
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      options: {
+        scenario: { type: "string" },
+        simulate: { type: "boolean" },
+        "require-postgres": { type: "boolean" },
+        "in-process-only": { type: "boolean" },
+        out: { type: "string" },
+        list: { type: "boolean" },
+      },
+    }));
   } catch (error) {
-    log(`usage: stripe-sandbox-harness.ts --scenario <${SCENARIOS.join("|")}> | --simulate [--out <file>]  (${(error as Error).message})`);
+    log(`usage: stripe-sandbox-harness.ts --scenario <${SCENARIOS.join("|")}> | --simulate [--require-postgres|--in-process-only] [--out <file>]  (${(error as Error).message})`);
     return 2;
   }
   if (values.list) {
     for (const name of SCENARIOS) log(name);
     return 0;
   }
+  if (values["require-postgres"] && values["in-process-only"]) {
+    log("cannot combine --require-postgres and --in-process-only");
+    return 2;
+  }
+  if ((values["require-postgres"] || values["in-process-only"]) && !values.simulate) {
+    log("--require-postgres and --in-process-only require --simulate");
+    return 2;
+  }
   if (values.simulate) {
-    const { runProviderMatrix, writeEvidence } = await import("./provider-matrix-harness.ts");
-    const report = await runProviderMatrix({ env: options.env, registry: options.registry });
+    if (values["require-postgres"] && !options.env.DATABASE_URL && !options.registry) {
+      log("refusing to run: --require-postgres requires DATABASE_URL");
+      return 2;
+    }
+    const { reportProblems, REQUIRED, REQUIRED_IN_PROCESS_SIMULATION, runProviderMatrix, writeEvidence } = await import("./provider-matrix-harness.ts");
+    const requirePostgres = Boolean(values["require-postgres"]) || (!values["in-process-only"] && Boolean(options.env.DATABASE_URL));
+    const report = await runProviderMatrix({ env: options.env, registry: options.registry, requirePostgres });
     if (values.out) writeEvidence(values.out, report);
     for (const e of report.entries) log(`${e.status === "pass" ? "PASS" : "FAIL"}  ${e.provider}  ${e.scenario}  provider=${e.terminalProviderState}  local=${e.finalLocalState}`);
-    log(`\n${report.entries.filter((e) => e.status === "pass").length}/${report.entries.length} scenarios passed (${report.missing.length} missing, backing ${report.backing})`);
+    const passedCount = report.entries.filter((e) => e.status === "pass").length;
+    const postgresBackedCount = report.entries.filter((e) => e.status === "pass" && e.backing === "postgres").length;
+    if (report.status !== "pass") {
+      const problems = reportProblems(report, requirePostgres ? REQUIRED : REQUIRED_IN_PROCESS_SIMULATION, { requirePostgres });
+      for (const problem of problems) log(`PROBLEM  ${problem}`);
+    }
+    log(`\n${passedCount}/${report.entries.length} scenarios passed (${report.missing.length} missing, ${postgresBackedCount} postgres-backed, backing ${report.backing})`);
     return report.status === "pass" ? 0 : 1;
   }
   const name = values.scenario as ScenarioName | undefined;

@@ -24,6 +24,8 @@ type ReconciliationQueueItem = {
   }>;
   createdAt: string;
   updatedAt: string;
+  allowedResolutions?: Array<"confirm" | "refund_or_void" | "bind_candidate" | "mark_failed">;
+  lastErrorCode?: string | null;
   providerStatus?: string | null;
   nextDueAt?: string | null;
 };
@@ -131,6 +133,8 @@ test.describe("Reconciliation dialog contracts and interrupted refund recovery",
         kind: "refund",
         state: "needs_manual_resolution",
         reason: "braintree_refund_ambiguous",
+        lastErrorCode: "braintree_refund_ambiguous",
+        allowedResolutions: ["bind_candidate", "mark_failed"],
         orderId: fx.plainOrder.id,
         orderNumber: fx.plainOrder.number,
         checkoutId: null,
@@ -149,6 +153,24 @@ test.describe("Reconciliation dialog contracts and interrupted refund recovery",
         ],
         createdAt: "2026-12-20T09:40:00.000Z",
         updatedAt: "2026-12-20T09:45:00.000Z",
+      },
+      {
+        operationId: "op-braintree-late-credit-1",
+        provider: "braintree",
+        kind: "refund",
+        state: "needs_manual_resolution",
+        reason: "late_credit_after_failed_refund",
+        lastErrorCode: "late_credit_after_failed_refund",
+        allowedResolutions: ["confirm", "bind_candidate", "mark_failed"],
+        orderId: fx.plainOrder.id,
+        orderNumber: fx.plainOrder.number,
+        checkoutId: null,
+        providerOperationId: "bt_late_ref_909",
+        amountMinor: "1800",
+        currency: "USD",
+        candidates: [],
+        createdAt: "2026-12-20T09:46:00.000Z",
+        updatedAt: "2026-12-20T09:47:00.000Z",
       },
     ];
 
@@ -323,17 +345,28 @@ test.describe("Reconciliation dialog contracts and interrupted refund recovery",
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
 
-    // 5. Braintree refund (needs_manual_resolution with candidate): confirm, bind_candidate, mark_failed; accurate PayPal/Braintree copy.
+    // 5a. Ordinary Braintree refund (P2-4): ONLY bind_candidate and mark_failed; unsupported generic Confirm is hidden!
     expect(await openResolveDialogAndReadOptions(page, "op-braintree-refund-1")).toEqual([
-      "confirm",
       "bind_candidate",
       "mark_failed",
     ]);
+    await expect(dialog.locator('input[name="resolution"][value="confirm"]')).toHaveCount(0);
     await expect(dialog.locator('input[name="resolution"][value="bind_candidate"]')).toBeChecked();
     await expect(dialog.getByTestId("reconciliation-candidates")).toContainText("bt_ref_801");
     const braintreeBindOption = dialog.locator("label", { has: page.locator('input[value="bind_candidate"]') });
     await expect(braintreeBindOption).toContainText("PayPal or Braintree");
     await expect(braintreeBindOption).not.toContainText(/Stripe/i);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+
+    // 5b. Braintree late-credit refund exception (P2-4): Confirm IS offered alongside bind_candidate and mark_failed.
+    expect(await openResolveDialogAndReadOptions(page, "op-braintree-late-credit-1")).toEqual([
+      "confirm",
+      "bind_candidate",
+      "mark_failed",
+    ]);
+    await expect(dialog.locator('input[name="resolution"][value="confirm"]')).toBeVisible();
+    await expect(dialog.locator('input[name="resolution"][value="confirm"]')).toBeChecked();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
 

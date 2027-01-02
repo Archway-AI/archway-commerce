@@ -155,6 +155,125 @@ export type MediaCommitOutcome =
   | { kind: "pending"; items: ProductMediaItem[]; savedItems: ProductMediaItem[]; requestId: string; reason: string }
   | { kind: "error"; items: ProductMediaItem[]; savedItems: ProductMediaItem[]; message: string };
 
+export type MediaCommitResolution = {
+  /** True when no newer local edit or commit happened while this commit was in flight. */
+  isLatest: boolean;
+  /** True when another commit is already queued behind this one. */
+  hasQueued: boolean;
+};
+
+export type MediaCommitQueue = {
+  noteLocalChange(): number;
+  hasPending(): boolean;
+  getSaved(): ProductMediaItem[];
+  setSaved(items: ProductMediaItem[]): void;
+  enqueue(
+    run: (savedItems: ProductMediaItem[]) => Promise<MediaCommitOutcome | null>,
+    onSettled: (outcome: MediaCommitOutcome, resolution: MediaCommitResolution) => void,
+    onThrow: (savedItems: ProductMediaItem[], resolution: MediaCommitResolution) => void,
+  ): Promise<void>;
+};
+
+/**
+ * Hydrates newly persisted server `id`s onto in-progress local media items without clobbering
+ * newer local edits (for example alt text typed while an earlier URL add was still saving).
+ */
+export function mergePersistedMediaIds(
+  current: readonly ProductMediaItem[],
+  persisted: readonly ProductMediaItem[],
+): ProductMediaItem[] {
+  const idByUrl = new Map<string, string>();
+  for (const item of persisted) {
+    if (item.id && !idByUrl.has(item.url)) idByUrl.set(item.url, item.id);
+  }
+  return current.map((item) => {
+    if (item.id) return item;
+    const id = idByUrl.get(item.url);
+    return id ? { ...item, id } : item;
+  });
+}
+
+/**
+ * Merges a completed upload batch into a newer local draft without restoring removed tiles or
+ * clobbering newer local caption edits. Appends only URLs newly added by the upload (`savedItems`
+ * minus `beforeUploadSaved`) that are not already present in `current`.
+ */
+export function mergeUploadedMediaIntoDraft(
+  current: readonly ProductMediaItem[],
+  beforeUploadSaved: readonly ProductMediaItem[],
+  afterUploadSaved: readonly ProductMediaItem[],
+): ProductMediaItem[] {
+  const hydrated = mergePersistedMediaIds(current, afterUploadSaved);
+  const preExistingUrls = new Set(beforeUploadSaved.map((m) => m.url));
+  const currentUrls = new Set(hydrated.map((m) => m.url));
+  const newlyUploaded = afterUploadSaved.filter((m) => !preExistingUrls.has(m.url) && !currentUrls.has(m.url));
+  return newlyUploaded.length > 0 ? [...hydrated, ...newlyUploaded] : hydrated;
+}
+
+/**
+ * Rebases a queued media list onto `latestSaved` at execution time so items added asynchronously
+ * by an earlier queued upload (whose URLs were not visible when this edit was queued) are not
+ * deleted by `replace: true`, while items explicitly removed by the user stay removed.
+ */
+export function rebaseQueuedMediaList(
+  knownUrlsAtEnqueue: ReadonlySet<string>,
+  targetList: readonly ProductMediaItem[],
+  latestSaved: readonly ProductMediaItem[],
+): ProductMediaItem[] {
+  const targetUrls = new Set(targetList.map((m) => m.url));
+  const addedSinceEnqueue = latestSaved.filter((m) => !knownUrlsAtEnqueue.has(m.url) && !targetUrls.has(m.url));
+  return addedSinceEnqueue.length > 0 ? [...targetList, ...addedSinceEnqueue] : [...targetList];
+}
+
+/**
+ * Serializes immediate product-media mutations in strict FIFO order and tracks a monotonic local
+ * edit version so an earlier HTTP response never overwrites a newer caption, reorder, or upload.
+ */
+export function createMediaCommitQueue(initialSaved: ProductMediaItem[]): MediaCommitQueue {
+  let savedItems = initialSaved;
+  let localVersion = 0;
+  let pendingCount = 0;
+  let tail: Promise<void> = Promise.resolve();
+
+  return {
+    noteLocalChange() {
+      localVersion += 1;
+      return localVersion;
+    },
+    hasPending() {
+      return pendingCount > 0;
+    },
+    getSaved() {
+      return savedItems;
+    },
+    setSaved(items: ProductMediaItem[]) {
+      savedItems = items;
+    },
+    enqueue(run, onSettled, onThrow) {
+      localVersion += 1;
+      const seq = localVersion;
+      pendingCount += 1;
+      const task = tail.then(async () => {
+        try {
+          const outcome = await run(savedItems);
+          if (outcome) {
+            savedItems = outcome.savedItems;
+            pendingCount -= 1;
+            onSettled(outcome, { isLatest: seq === localVersion, hasQueued: pendingCount > 0 });
+            return;
+          }
+          pendingCount -= 1;
+        } catch {
+          pendingCount -= 1;
+          onThrow(savedItems, { isLatest: seq === localVersion, hasQueued: pendingCount > 0 });
+        }
+      });
+      tail = task.catch(() => {});
+      return task;
+    },
+  };
+}
+
 export type MediaFileUploadResult =
   | { ok: true; fileId?: string | undefined; url: string; mimeType?: string | undefined }
   | { ok: false; error: string };

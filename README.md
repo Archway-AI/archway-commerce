@@ -16,9 +16,9 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 
 ## Quickstart
 
-Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or launch in one click with [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1).
+Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or open the repository in [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1) (pre-configured with Node 26 and forwarded ports 4318, 3713, and 4321) and run the printed `./scripts/quickstart.sh --prebuilt --tour` command on attach.
 
-1. Clone the repository, boot the prebuilt GHCR stack (`29.7 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
+1. Clone the repository, boot the prebuilt GHCR stack (`19.9 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-commerce.git
@@ -176,7 +176,7 @@ Archway Commerce charges no revenue share or GMV fee. Provider fees still apply.
 | --- | --- | --- |
 | Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds, and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. No tax-inclusive agent checkouts with calculated tax. |
 | PayPal Complete Payments | Fixed-price checkout with a validated shipping address for physical goods, capture, partial refunds, and recovery of pending refunds as they settle | Fixed-price checkout only (`taxProvider = "none"`). Excludes calculated tax (including Stripe Tax), gift cards, store credit, selling plans, subscriptions, preorders, and agent checkout. |
-| Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement, and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage, both shop and destination must be in the US or Canada. |
+| Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement, and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage (the default in `src/payments/braintree-sdk.ts`), both shop and destination must be in the US or Canada across checkout routing and card selection. |
 
 The [12 checkout currencies](src/money/currencies.ts) are CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK, and DKK. Individual accounts and payment methods can narrow this list.
 
@@ -188,9 +188,9 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
-| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `29.7 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), prebuilt `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through PostgreSQL 18 migrations, forced tenant RLS proof, `mock.shop` seed, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
-| Live strict tour with refund (`node examples/tour.ts --strict --refund`) | `1.73 s` cold, `1.16 s` warm (`n=1` each) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), against the prebuilt Docker stack with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, `POST` confirm, `/orders/thanks`, Admin GraphQL `PAID` check, and `refundCreate` to `REFUNDED`. |
-| Zero-warning stack check (`pnpm doctor --demo`) | `229 ms` (`n=1`) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), against the running prebuilt Docker stack; verifies Node 26, `.env`, `/health`, `/ready`, `/playground`, version match, and admin `/api/health`. |
+| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `19.9 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), prebuilt `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through PostgreSQL 18 migrations, forced tenant RLS proof, `mock.shop` seed, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
+| Live strict tour with refund (`node examples/tour.ts --strict --refund`) | `1.40 s` cold, `0.66 s` warm (`n=1` each) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), against the prebuilt Docker stack with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, `POST` confirm, `/orders/thanks`, Admin GraphQL `PAID` check, and `refundCreate` to `REFUNDED`. |
+| Zero-warning stack check (`pnpm doctor --demo`) | `123 ms` (`n=1`) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), against the running prebuilt Docker stack; verifies Node 26, `.env`, `/health`, `/ready`, `/playground`, version match, and admin `/api/health`. |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`). |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation. |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`). |
@@ -229,7 +229,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 - Check the machine-generated [compatibility matrix](docs/compatibility-matrix.md) and scan your app offline with [`pnpm archway shopify adapt`](docs/shopify-adapt.md).
 - Storefront `customerAccessTokenCreate` returns `UNSUPPORTED_OPERATION`. Use Customer Account OIDC instead.
-- Exchanges and item-level refunds on edited orders are refused. Amount-based refunds remain available.
+- **Order edit, return, refund, and exchange limits ([`src/orders/fence.ts`](src/orders/fence.ts)).** Exchanges are unavailable (return items and place a new order). Item-level refunds and returns are refused on orders with a committed edit, an exchange, or more than one Stripe sale payment; amount-based refunds remain available within the payment balance and approval policy. Order edits are refused when a live item refund, a unit-claiming return, or a pending authorization operation exists on the order, or on DDP orders.
 
 ### Does Stripe Tax respect non-taxable variants, targeted discounts, and refunds?
 
@@ -253,14 +253,14 @@ See [all examples](examples/README.md) for setup and offline tests.
 ### How do I verify a release?
 
 - Against a disposable shop with `ARCHWAY_OWNER_KEY` exported, run `node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json`.
-- Inspect verification suites with `pnpm verify --list` and run `pnpm verify release` for full qualification (`pnpm verify` resolves the migration base automatically from the latest reachable `v*` tag, then `origin/main`, then `main`, overridable via `--base` or `VERIFY_BASE`).
+- Inspect verification suites with `pnpm verify --list` and run `pnpm verify release` for public release verification (`pnpm verify` resolves the migration base automatically from the latest reachable `v*` tag, then `origin/main`, then `main`, overridable via `--base` or `VERIFY_BASE`). Strict external Shopify oracle comparisons ([conformance/COVERAGE.md](conformance/COVERAGE.md)) and credentialed payment/tax provider qualification ([docs/verification-evidence.md](docs/verification-evidence.md)) run separately.
 - Require exact-commit receipts (`VERDICT.json`, `REPORT.md`, `archway.provider-matrix/v1`, `storefront-conformance-manifest-*.json`, and `GITHUB_STEP_SUMMARY` with both `linux/amd64` and `linux/arm64` anonymous pull checks). See [docs/verification-evidence.md](docs/verification-evidence.md) and [conformance/COVERAGE.md](conformance/COVERAGE.md).
 
 ## Release status
 
 - **Public beta (`v0.1.0-beta.x`, `db/0946`).** Apache-2.0 engine and Merchant Admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
 - **Phase 1 payment and tax adapters.** Stripe, Stripe Tax, PayPal Complete Payments, and Braintree are enabled by default with reproducible contract, PostgreSQL 18, and simulated HTTP provider-matrix verification. Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) remain gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`, and shipping BYOK adapters remain preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
-- **Order money ledger.** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover. Live orders still read and write the established order, transaction, refund, and edit tables. See [ROADMAP.md](ROADMAP.md).
+- **Order money ledger and money fence.** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover. Live orders still read and write the established order, transaction, refund, and edit tables, and [`src/orders/fence.ts`](src/orders/fence.ts) enforces Phase 1 order restrictions: exchanges are unavailable; item refunds and returns are blocked on edited, exchanged, or multi-sale Stripe orders while amount-based refunds remain available; and order edits are blocked on orders with a live item refund, a unit-claiming return, a pending authorization operation, or DDP landed cost. See [ROADMAP.md](ROADMAP.md).
 
 ## Architecture
 

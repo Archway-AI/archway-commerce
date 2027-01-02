@@ -83,7 +83,8 @@ export function RoutingRules({
   rules,
   targets,
   taxMode = null,
-}: RoutingSettings & { taxMode?: TaxModeResponse["taxMode"] | null }) {
+  shopCountry = null,
+}: RoutingSettings & { taxMode?: TaxModeResponse["taxMode"] | null; shopCountry?: string | null }) {
   const retry = useRef<SettingsRetry["current"]>(null);
   const { run, busy, notice, setNotice } = useSettingsWrite(retry);
   const [creating, setCreating] = useState(false);
@@ -98,15 +99,16 @@ export function RoutingRules({
       .map((id) => targets.find((t) => t.merchantAccountId === id)?.paymentProvider ?? "")
       .filter(Boolean);
     if (providers.length === 0) {
-      return validatePaymentConfiguration({ taxMode });
+      return validatePaymentConfiguration({ taxMode, shopCountry });
     }
     return validatePaymentConfiguration({
       primaryProvider: providers[0],
       routingProviders: providers,
       taxMode,
+      shopCountry,
       shippingCountry: draft.shippingCountry || null,
     });
-  }, [draft, targets, taxMode]);
+  }, [draft, targets, taxMode, shopCountry]);
 
   const updateDraft = (patch: Partial<DraftRoutes>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -142,6 +144,7 @@ export function RoutingRules({
             primaryProvider: providers[0],
             routingProviders: providers,
             taxMode,
+            shopCountry,
             shippingCountry: typeof rawShippingCountry === "string" ? rawShippingCountry : null,
           });
           if (check.hasBlockingConflicts) {

@@ -222,45 +222,148 @@ describe("payment configuration compatibility validator and pre-save guards", ()
     expect(braintreeTax.issues.map((i) => i.code)).toContain("stripe_tax_with_non_stripe_provider");
   });
 
-  it("blocks Braintree when 3DS challenge linkage is required or shipping country is outside US/CA, and warns for unscoped Braintree", () => {
-    const ukRoute = validatePaymentConfiguration({
-      primaryProvider: "braintree",
-      taxMode: "none",
-      shippingCountry: "GB",
-    });
-    expect(ukRoute.valid).toBe(false);
-    expect(ukRoute.hasBlockingConflicts).toBe(true);
-    expect(ukRoute.issues.find((i) => i.code === "braintree_3ds_restriction")).toMatchObject({
-      severity: "block",
-    });
+  it("blocks Braintree when 3DS challenge linkage is required or shop/shipping country is outside US/CA, and warns when either is unknown", () => {
+    for (const blockedCase of [
+      { shippingCountry: "GB" },
+      { shippingCountry: "AU" },
+      { shopCountry: "AU" },
+      { shopCountry: "DE", shippingCountry: "DE" },
+      { shopCountry: "AU", shippingCountry: "AU" },
+      { shopCountry: "US", shippingCountry: "AU" },
+      { shopCountry: "AU", shippingCountry: "US" },
+      { shopCountry: "US", shippingCountry: "XX" },
+      { shopCountry: "US", shippingCountry: "US", require3dsLinkage: true },
+    ]) {
+      const result = validatePaymentConfiguration({
+        primaryProvider: "braintree",
+        taxMode: "none",
+        ...blockedCase,
+      });
+      expect(result.valid).toBe(false);
+      expect(result.hasBlockingConflicts).toBe(true);
+      const issue = result.issues.find((i) => i.code === "braintree_3ds_restriction");
+      expect(issue).toMatchObject({ severity: "block" });
+      expect(issue?.message).toContain("shop country and shipping destination");
+    }
 
-    const explicit3ds = validatePaymentConfiguration({
-      primaryProvider: "braintree",
-      taxMode: "none",
-      require3dsLinkage: true,
-    });
-    expect(explicit3ds.hasBlockingConflicts).toBe(true);
+    for (const allowedCase of [
+      { shopCountry: "US", shippingCountry: "US" },
+      { shopCountry: "CA", shippingCountry: "CA" },
+      { shopCountry: "US", shippingCountry: "CA" },
+      { shopCountry: "CA", shippingCountry: "US" },
+    ]) {
+      const result = validatePaymentConfiguration({
+        primaryProvider: "braintree",
+        taxMode: "none",
+        ...allowedCase,
+      });
+      expect(result.valid).toBe(true);
+      expect(result.hasBlockingConflicts).toBe(false);
+      expect(result.requiresAcknowledgment).toBe(true);
+      expect(result.issues.map((i) => i.code)).toEqual(["non_stripe_unsupported_cart_features"]);
+    }
 
-    const usRoute = validatePaymentConfiguration({
-      primaryProvider: "braintree",
-      taxMode: "none",
-      shippingCountry: "US",
-    });
-    expect(usRoute.valid).toBe(true);
-    expect(usRoute.hasBlockingConflicts).toBe(false);
-    expect(usRoute.requiresAcknowledgment).toBe(true);
-    expect(usRoute.issues.map((i) => i.code)).toEqual(["non_stripe_unsupported_cart_features"]);
+    for (const unknownCase of [
+      {},
+      { shopCountry: "US" },
+      { shippingCountry: "US" },
+      { shopCountry: "", shippingCountry: "CA" },
+      { shopCountry: "US", shippingCountry: "" },
+    ]) {
+      const result = validatePaymentConfiguration({
+        primaryProvider: "braintree",
+        taxMode: "none",
+        ...unknownCase,
+      });
+      expect(result.valid).toBe(true);
+      expect(result.hasBlockingConflicts).toBe(false);
+      expect(result.requiresAcknowledgment).toBe(true);
+      expect(result.issues.map((i) => i.code)).toEqual([
+        "braintree_3ds_restriction",
+        "non_stripe_unsupported_cart_features",
+      ]);
+      expect(result.issues[0]?.severity).toBe("warning");
+      expect(result.issues[0]?.message).toContain("shop country and shipping destination");
+    }
 
-    const wildcardRoute = validatePaymentConfiguration({
-      primaryProvider: "braintree",
+    const auView = validatePaymentsViewConfiguration({
+      payments: basePayments({
+        shopCountry: "AU",
+        provider: {
+          id: "braintree",
+          name: "Braintree",
+          connected: true,
+          mode: "test",
+          livePaymentsAllowed: false,
+          usable: false,
+          problems: [
+            "Braintree requires a US or CA store and shipping destination while 3DS linkage is unproven (store country is AU). Switch to Stripe or update your store country.",
+          ],
+        },
+        methods: [
+          { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards are unavailable." },
+          { id: "paypal", name: "PayPal", enabled: false, detail: "Through Braintree." },
+          { id: "venmo", name: "Venmo", enabled: false, detail: "Through Braintree, for eligible US shoppers." },
+        ],
+      }),
       taxMode: "none",
     });
-    expect(wildcardRoute.hasBlockingConflicts).toBe(false);
-    expect(wildcardRoute.requiresAcknowledgment).toBe(true);
-    expect(wildcardRoute.issues.map((i) => i.code)).toEqual([
-      "braintree_3ds_restriction",
-      "non_stripe_unsupported_cart_features",
-    ]);
+    expect(auView.hasBlockingConflicts).toBe(true);
+    expect(auView.issues.find((i) => i.code === "braintree_3ds_restriction")).toMatchObject({ severity: "block" });
+
+    const auHtml = renderToStaticMarkup(
+      createElement(ProviderCapabilities, {
+        payments: basePayments({
+          shopCountry: "AU",
+          provider: {
+            id: "braintree",
+            name: "Braintree",
+            connected: true,
+            mode: "test",
+            livePaymentsAllowed: false,
+            usable: false,
+            problems: [],
+          },
+          methods: [
+            { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards are unavailable." },
+            { id: "paypal", name: "PayPal", enabled: false, detail: "Through Braintree." },
+          ],
+        }),
+        taxMode: "none",
+      }),
+    );
+    expect(auHtml).toContain('data-testid="provider-compatibility-conflicts"');
+    expect(auHtml).toContain('data-testid="compatibility-issue-braintree_3ds_restriction"');
+    expect(auHtml).toContain('data-severity="block"');
+    expect(auHtml).not.toContain('data-testid="capability-notice-braintree-cards-blocked"');
+
+    const usRequiredHtml = renderToStaticMarkup(
+      createElement(ProviderCapabilities, {
+        payments: basePayments({
+          shopCountry: "US",
+          provider: {
+            id: "braintree",
+            name: "Braintree",
+            connected: true,
+            mode: "test",
+            livePaymentsAllowed: false,
+            usable: true,
+            problems: [
+              "Braintree card payments are blocked while 3D Secure 2 is set to required without proven 3DS linkage. Eligible Braintree wallets remain available, or switch to Stripe for 3DS cards.",
+            ],
+          },
+          methods: [
+            { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards are blocked." },
+            { id: "paypal", name: "PayPal", enabled: true, detail: "Through Braintree." },
+            { id: "venmo", name: "Venmo", enabled: true, detail: "Through Braintree, for eligible US shoppers." },
+          ],
+        }),
+        taxMode: "none",
+      }),
+    );
+    expect(usRequiredHtml).not.toContain('data-testid="provider-compatibility-conflicts"');
+    expect(usRequiredHtml).toContain('data-testid="capability-notice-braintree-cards-blocked"');
+    expect(usRequiredHtml).toContain("Braintree card payments blocked");
   });
 
   it("flags active gift cards, subscriptions, and preorders on non-Stripe routes for acknowledgment", () => {
@@ -413,6 +516,67 @@ describe("payment configuration compatibility validator and pre-save guards", ()
 
       tree = renderWithTax("none");
       expect(elements(tree).find((el) => el.type === "button" && el.props.children === "Save rule")?.props.disabled).toBe(false);
+
+      // Non-US/CA shopCountry blocks Braintree routing rules in RoutingRules even when shippingCountry is US.
+      hooks.reset();
+      const renderWithShop = (shopCountry: string | null) => {
+        hooks.begin();
+        return RoutingRules({ rules: [], targets, taxMode: "none", shopCountry });
+      };
+      tree = renderWithShop("AU");
+      (elements(tree).find((el) => el.type === "button" && el.props.children === "Create rule")!.props.onClick as () => void)();
+      tree = renderWithShop("AU");
+      (elements(tree).find((el) => el.type === "select" && el.props.name === "primary")!.props.onChange as (e: unknown) => void)({ target: { value: "m-bt" } });
+      tree = renderWithShop("AU");
+      (elements(tree).find((el) => el.type === "input" && el.props.name === "shippingCountry")!.props.onChange as (e: unknown) => void)({ target: { value: "US" } });
+      tree = renderWithShop("AU");
+      expect(elements(tree).find((el) => el.type === "button" && el.props.children === "Save rule")?.props.disabled).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "routing-compatibility-ack")).toBe(false);
+      expect(
+        elements(tree).some(
+          (el) =>
+            el.props["data-testid"] === "compatibility-issue-braintree_3ds_restriction" &&
+            el.props["data-severity"] === "block",
+        ),
+      ).toBe(true);
+
+      // US shopCountry with US shippingCountry clears the Braintree 3DS warning and only requires non-Stripe scope ack.
+      hooks.reset();
+      tree = renderWithShop("US");
+      (elements(tree).find((el) => el.type === "button" && el.props.children === "Create rule")!.props.onClick as () => void)();
+      tree = renderWithShop("US");
+      (elements(tree).find((el) => el.type === "select" && el.props.name === "primary")!.props.onChange as (e: unknown) => void)({ target: { value: "m-bt" } });
+      tree = renderWithShop("US");
+      (elements(tree).find((el) => el.type === "input" && el.props.name === "shippingCountry")!.props.onChange as (e: unknown) => void)({ target: { value: "US" } });
+      tree = renderWithShop("US");
+      expect(
+        elements(tree).some((el) => el.props["data-testid"] === "compatibility-issue-braintree_3ds_restriction"),
+      ).toBe(false);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "routing-compatibility-ack")).toBe(true);
+
+      // AU Braintree-primary store usable only via Stripe fallback must not show the Braintree wallets-available notice.
+      const auFallbackNotices = paymentCapabilityNotices({
+        payments: basePayments({
+          shopCountry: "AU",
+          provider: {
+            id: "braintree",
+            name: "Braintree",
+            connected: true,
+            mode: "test",
+            livePaymentsAllowed: false,
+            usable: true,
+            problems: ["Braintree cannot process checkouts for store country AU while 3DS linkage is unproven; active routing rules fall back to another provider."],
+          },
+          methods: [
+            { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards unavailable." },
+            { id: "paypal", name: "PayPal", enabled: false, detail: "Through Braintree." },
+            { id: "venmo", name: "Venmo", enabled: false, detail: "Through Braintree." },
+            { id: "stripe_fallback", name: "Cards and wallets through Stripe (routing fallback)", enabled: true, detail: "Fallback active." },
+          ],
+        }),
+        taxMode: "none",
+      });
+      expect(auFallbackNotices.some((n) => n.id === "braintree-cards-blocked")).toBe(false);
     } finally {
       hooks.active = false;
       hooks.reset();

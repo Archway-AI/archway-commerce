@@ -11,10 +11,34 @@
     },
     {
       "id": "allow-braintree-refund",
-      "description": "Braintree refund allows confirm, bind_candidate, and mark_failed",
+      "description": "Ordinary Braintree refund allows bind_candidate and mark_failed only (generic confirm unsupported)",
       "provider": "braintree",
       "operation": "refund",
+      "expected": ["bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-refund-late-credit",
+      "description": "Braintree late-credit refund exception allows confirm, bind_candidate, and mark_failed",
+      "provider": "braintree",
+      "operation": "refund",
+      "lastErrorCode": "late_credit_after_failed_refund",
       "expected": ["confirm", "bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-refund-ambiguous-error-code",
+      "description": "Braintree ambiguous refund with non-late-credit lastErrorCode allows bind_candidate and mark_failed only",
+      "provider": "braintree",
+      "operation": "refund",
+      "lastErrorCode": "braintree_ambiguous_refund",
+      "expected": ["bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-refund-late-credit",
+      "description": "Stripe refund stays mark_failed only even with late_credit_after_failed_refund",
+      "provider": "stripe",
+      "operation": "refund",
+      "lastErrorCode": "late_credit_after_failed_refund",
+      "expected": ["mark_failed"]
     },
     {
       "id": "allow-stripe-refund",
@@ -237,7 +261,7 @@
     },
     {
       "id": "valid-confirm-order-capture-settled-case-insensitive",
-      "description": "order_capture confirm normalizes whitespace and casing on settled",
+      "description": "order_capture confirm accepts uppercase SETTLED without padding",
       "expectValid": true,
       "payload": {
         "ok": true,
@@ -248,7 +272,7 @@
         "state": "confirmed",
         "resolutionStatus": "resolved",
         "resolved": true,
-        "providerStatus": "  SETTLED  ",
+        "providerStatus": "SETTLED",
         "nextDueAt": null,
         "providerReferenceId": "bt_cap_1",
         "resolvedBy": "person:owner",
@@ -1639,6 +1663,1056 @@
         "providerReferenceId": "pi_case_1",
         "resolvedBy": "person:owner",
         "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-user-errors",
+      "description": "HTTP 200 coherent success with non-empty userErrors must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_user_errors_1",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_ue_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "userErrors": [
+          {
+            "field": null,
+            "message": "Operation locked by another actor",
+            "code": "CONFLICT"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-error",
+      "description": "HTTP 200 coherent success with non-empty error field must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_error_field_1",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "completed",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-ERR-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "error": "downstream settlement failed"
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-errors-array",
+      "description": "HTTP 200 coherent success with non-empty errors array must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_errors_arr_1",
+        "operation": "capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "settled",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_err_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "errors": [
+          {
+            "message": "ledger append failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invalid-mismatched-operation-id",
+      "description": "HTTP 200 coherent success identifying a different operationId than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_requested_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_different_2",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_diff_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mismatched-resolution",
+      "description": "HTTP 200 coherent success returning a different resolution than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_res_mismatch_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_res_mismatch_1",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_res_mm_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-pending-mismatched-operation-id",
+      "description": "HTTP 200 non-resolved response identifying a different operationId than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_req_pending_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_other_pending_2",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_pend_diff",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-success-false",
+      "description": "Astra v8 P1-16: valid capture confirm with top-level success=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "success": false,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-applied-false",
+      "description": "P1-16: valid capture confirm with top-level applied=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "applied": false,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-user-errors",
+      "description": "Astra v8 P1-16: valid capture confirm with nested data.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "userErrors": [
+            {
+              "field": null,
+              "message": "capture settlement rejected downstream",
+              "code": "CONFLICT"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-result-error",
+      "description": "Astra v8 P1-16: valid capture confirm with nested result.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "error": "capture settlement failed"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-errors",
+      "description": "P1-16: valid capture confirm with nested data.errors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "errors": [
+            {
+              "message": "ledger write failed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-payload-error",
+      "description": "P1-16: valid capture confirm with nested payload.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "payload": {
+          "error": "gateway rejected capture"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-response-user-errors",
+      "description": "P1-16: valid capture confirm with nested response.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "response": {
+          "userErrors": [
+            {
+              "message": "provider returned conflict"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-body-error",
+      "description": "P1-16: valid capture confirm with nested body.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "body": {
+          "error": "upstream body error"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-ok-false",
+      "description": "P1-16: valid capture confirm with nested data.ok=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "ok": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-result-success-false",
+      "description": "P1-16: valid capture confirm with nested result.success=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "success": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-outcome-applied-false",
+      "description": "P1-16: valid capture confirm with nested outcome.applied=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "outcome": {
+          "applied": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-error-message",
+      "description": "P1-16: valid capture confirm with non-empty errorMessage must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "errorMessage": "provider rejected capture"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-item-failure-reason",
+      "description": "P1-16: valid capture confirm with nested item.failureReason must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "item": {
+          "failureReason": "insufficient_funds"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-deep-nested-mutation-user-errors",
+      "description": "P1-16: valid capture confirm with deep nested data.captureConfirm.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "captureConfirm": {
+            "userErrors": [
+              {
+                "message": "capture already voided"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "invalid-pending-with-nested-data-user-errors",
+      "description": "P1-16: pending response carrying nested data.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pend_err",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_pend_err",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "userErrors": [
+            {
+              "message": "reconciliation write aborted"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "valid-coherent-capture-with-empty-nested-error-containers",
+      "description": "P1-16 positive control: empty/null nested error containers must remain valid across all 5 paths",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_empty_errs",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_empty_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "error": "",
+        "errors": [],
+        "userErrors": [],
+        "errorMessage": null,
+        "failureReason": "",
+        "data": {
+          "error": null,
+          "errors": [],
+          "userErrors": [],
+          "errorMessage": "",
+          "failureReason": null
+        },
+        "result": {
+          "userErrors": []
+        }
+      }
+    },
+    {
+      "id": "valid-non-resolved-provider-pending-tz-offset",
+      "description": "P1-16 positive control: ISO-8601 nextDueAt with explicit timezone offset is accepted identically across all 5 paths",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_tz_offset_1",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00+02:00",
+        "providerReferenceId": "bt_tz_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-operation-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on operation (' refund ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_op",
+        "operation": " refund ",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-PAD-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-provider-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on provider (' stripe ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_prov",
+        "operation": "capture",
+        "provider": " stripe ",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pad_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-uppercase-provider-token",
+      "description": "Astra v9 P1-16: uppercase provider ('STRIPE') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_upper_prov",
+        "operation": "capture",
+        "provider": "STRIPE",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_upper_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-provider-status-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on providerStatus ('  SETTLED  ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_ps",
+        "operation": "order_capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "  SETTLED  ",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_pad_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-operation-id",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on operationId must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": " op_pad_id ",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pad_id",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-wrapped-data-status-failed",
+      "description": "Astra v9 P1-16: wrapped payload inside data with outer status='failed' must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "status": "failed",
+        "data": {
+          "ok": true,
+          "operationId": "op_wrap_fail",
+          "operation": "capture",
+          "provider": "stripe",
+          "resolution": "confirm",
+          "state": "confirmed",
+          "resolutionStatus": "resolved",
+          "resolved": true,
+          "providerStatus": "paid",
+          "nextDueAt": null,
+          "providerReferenceId": "pi_wrap_1",
+          "resolvedBy": "person:owner",
+          "resolvedAt": "2026-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrapped-data-clean",
+      "description": "Astra v9 P1-16: wrapped payload inside data without top-level reconciliation fields must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "data": {
+          "ok": true,
+          "operationId": "op_wrap_clean",
+          "operation": "capture",
+          "provider": "stripe",
+          "resolution": "confirm",
+          "state": "confirmed",
+          "resolutionStatus": "resolved",
+          "resolved": true,
+          "providerStatus": "paid",
+          "nextDueAt": null,
+          "providerReferenceId": "pi_wrap_2",
+          "resolvedBy": "person:owner",
+          "resolvedAt": "2026-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-not-a-date",
+      "description": "Astra v9 P1-16: non-ISO nextDueAt ('not-a-date') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_date",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "not-a-date",
+        "providerReferenceId": "bt_bad_date",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-calendar-overflow",
+      "description": "Astra v9 P1-16: impossible calendar date nextDueAt ('2027-02-30T00:00:00Z') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_cal",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2027-02-30T00:00:00Z",
+        "providerReferenceId": "bt_bad_cal",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-padded",
+      "description": "Astra v9 P1-16: whitespace-padded nextDueAt must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_date",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": " 2027-01-02T00:00:00Z ",
+        "providerReferenceId": "bt_pad_date",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-unknown-true-on-resolved",
+      "description": "Astra v9 P1-16: unknown=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "unknown": true,
+        "operationId": "op_unknown_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_unk_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-uncertain-true-on-resolved",
+      "description": "Astra v9 P1-16: uncertain=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "uncertain": true,
+        "operationId": "op_uncertain_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_unc_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-failed-true-on-resolved",
+      "description": "Astra v9 P1-16: failed=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "failed": true,
+        "operationId": "op_failed_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_fail_flag",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-pending-true-on-resolved",
+      "description": "Astra v9 P1-16: pending=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "pending": true,
+        "operationId": "op_pending_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pend_flag",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-approval-id-on-resolved",
+      "description": "Astra v9 P1-16: contradictory approvalId on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "approvalId": "appr_recon_1",
+        "operationId": "op_appr_id",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_appr_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-approval-required-on-resolved",
+      "description": "Astra v9 P1-16: contradictory approvalRequired=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "approvalRequired": true,
+        "operationId": "op_appr_req",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_appr_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-status-failed-on-resolved",
+      "description": "Astra v9 P1-16: top-level status='failed' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "status": "failed",
+        "operationId": "op_status_fail",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_st_fail",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-outcome-pending-on-resolved",
+      "description": "Astra v9 P1-16: top-level outcome='pending' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "outcome": "pending",
+        "operationId": "op_outcome_pend",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_out_pend",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-nested-data-unknown-true",
+      "description": "Astra v9 P1-16: nested data.unknown=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_unk",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_unk",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "unknown": true
+        }
+      }
+    },
+    {
+      "id": "astra-v9-nested-result-status-declined",
+      "description": "Astra v9 P1-16: nested result.status='declined' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_dec",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_dec",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "status": "declined"
+        }
+      }
+    },
+    {
+      "id": "nested-result-resolved-false-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=false on a resolved=true payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_false",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_res_false",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "resolved": false
+        }
+      }
+    },
+    {
+      "id": "nested-result-resolved-true-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=true on a resolved=false pending payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "pending",
+        "resolved": false,
+        "providerStatus": "pending",
+        "nextDueAt": "2026-04-01T10:15:00.000Z",
+        "providerReferenceId": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "result": {
+          "resolved": true
+        }
       }
     }
   ]

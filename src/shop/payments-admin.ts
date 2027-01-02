@@ -129,9 +129,9 @@ export function taxReadiness(s: ShopSettings, env: NodeJS.ProcessEnv, provider =
 const GIFT_CARDS = { id: "gift_cards", name: "Gift cards", enabled: true, detail: "Always available at checkout." };
 const GIFT_CARDS_STRIPE_REQUIRED = { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." };
 const MANUAL = { id: "manual", name: "Manual payments", enabled: true, detail: "Staff can mark a draft order as paid." };
-const walletMethods = (enabled: boolean) => [
-  { id: "paypal", name: "PayPal", enabled, detail: "Through Braintree." },
-  { id: "venmo", name: "Venmo", enabled, detail: "Through Braintree, for eligible US shoppers." },
+const walletMethods = (paypalEnabled: boolean, venmoEnabled = paypalEnabled) => [
+  { id: "paypal", name: "PayPal", enabled: paypalEnabled, detail: "Through Braintree." },
+  { id: "venmo", name: "Venmo", enabled: venmoEnabled, detail: "Through Braintree, for eligible US shoppers." },
 ];
 
 async function connectSummary(db: Db, orgId: string, env: NodeJS.ProcessEnv, byok: boolean) {
@@ -187,6 +187,7 @@ async function paypalSummary(db: Db, orgId: string, env: NodeJS.ProcessEnv, byok
 
 export type PaymentsRouteState = {
   currency: string;
+  shopCountry?: string | null;
   hasAccounts: boolean;
   primaryProvider: string | null;
   routes: readonly CheckoutCandidate[];
@@ -196,15 +197,17 @@ export type PaymentsRouteState = {
 type ConnectSummary = Awaited<ReturnType<typeof connectSummary>>;
 type PayPalSummary = Awaited<ReturnType<typeof paypalSummary>>;
 
-async function loadPaymentRouteState(db: Db, orgId: string, fallbackCurrency: string): Promise<PaymentsRouteState> {
+export async function loadPaymentRouteState(db: Db, orgId: string, fallbackCurrency: string): Promise<PaymentsRouteState> {
   const result = await db.execute<{
     currency: string;
+    shopCountry: string | null;
     primaryProvider: string | null;
     hasAccounts: boolean;
     routes: CheckoutCandidate[];
     rules: CheckoutRuleTarget[];
   }>(sql`
     select trim(s.currency) as currency,
+      nullif(trim(s.country), '') as "shopCountry",
       s.default_payment_provider as "primaryProvider",
       exists (select 1 from base.cm__payment_accounts where org_id = ${orgId}) as "hasAccounts",
       ${paymentRoutesSql(sql`${orgId}`)} as routes,
@@ -215,6 +218,7 @@ async function loadPaymentRouteState(db: Db, orgId: string, fallbackCurrency: st
   const row = result.rows[0];
   return {
     currency: row?.currency ?? fallbackCurrency,
+    shopCountry: row?.shopCountry ? row.shopCountry.toUpperCase() : null,
     hasAccounts: Boolean(row?.hasAccounts),
     primaryProvider: row?.primaryProvider ?? null,
     routes: Array.isArray(row?.routes) ? row.routes : [],
@@ -253,10 +257,13 @@ export function buildPaymentsView(input: {
     ...(primary === "paypal" ? { paypalPrimary: true } : {}),
     paymentsShop: orgId,
   };
+  const normalizedShopCountry = routeState.shopCountry?.trim().toUpperCase() || null;
+  const isUsUsd = normalizedShopCountry === "US" && routeState.currency.trim().toUpperCase() === "USD";
   const checkout = checkoutPaymentReadiness({
     orgId,
     deps,
     currency: routeState.currency,
+    shopCountry: normalizedShopCountry,
     hasAccounts: routeState.hasAccounts,
     primaryProvider: routeState.primaryProvider,
     routes: routeState.routes,
@@ -304,10 +311,13 @@ export function buildPaymentsView(input: {
       problems.push("Save your Stripe secret key.");
     }
     // A Braintree wallet beside Stripe's cards adds its two methods; without one the answer is the one this route has always given.
-    const wallet = settings.payments.walletProvider === "braintree" ? walletMethods(ready.braintree.usable) : [];
+    const wallet = settings.payments.walletProvider === "braintree"
+      ? walletMethods(ready.braintree.usable, ready.braintree.usable && isUsUsd)
+      : [];
     return {
       ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
       experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
+      shopCountry: normalizedShopCountry,
       provider: {
         name: "Stripe",
         connected,
@@ -344,30 +354,84 @@ export function buildPaymentsView(input: {
   const r = ready[primary];
   const usable = r.usable && checkout.usable;
   const problems = [...r.problems];
+  const braintreePolicy = settings.braintree.threeDSecure ?? "off";
+  const braintreeWalletsEnabled = primary === "braintree" && usable && checkout.braintreeRouteUsable;
+  const braintreeCardsEnabled = braintreeWalletsEnabled && !checkout.braintreeCardsBlocked;
+  const braintreeGeoProblem = checkout.braintree3dsLinkageProven
+    ? "Braintree requires 3D Secure 2 (sca_only or required) for stores outside US and CA. Enable 3D Secure 2 or switch to Stripe."
+    : normalizedShopCountry
+      ? `Braintree requires a US or CA store and shipping destination while 3DS linkage is unproven (store country is ${normalizedShopCountry}). Switch to Stripe or update your store country.`
+      : "Braintree requires a US or CA store and shipping destination while 3DS linkage is unproven (store country is unset or unrecognized). Switch to Stripe or set your store country to US or CA.";
   if (r.configured && r.usable && !usable) {
     const hasBanner = primary === "paypal" && Boolean(paypalConnect?.banner);
     if (checkout.taxBlocked) {
       problems.push(`${PAYMENT_NAMES[primary]} checkout is unavailable while automatic tax is enabled. Switch to Stripe or set tax calculation to none.`);
-    } else if ((!checkout.routeOk || !checkout.configured) && !hasBanner) {
+    }
+    if (checkout.braintreeGeoBlocked) {
+      problems.push(braintreeGeoProblem);
+    }
+    if ((!checkout.routeOk || !checkout.configured) && !hasBanner) {
       problems.push(`No active ${PAYMENT_NAMES[primary]} payment account is registered for checkout.`);
-    } else if (problems.length === 0) {
+    }
+    if (problems.length === 0) {
       problems.push(`${PAYMENT_NAMES[primary]} is not ready to accept payments at checkout.`);
+    }
+  } else if (primary === "braintree" && r.configured && r.usable && usable) {
+    if (!checkout.braintreeRouteUsable) {
+      problems.push(
+        normalizedShopCountry
+          ? `Braintree cannot process checkouts for store country ${normalizedShopCountry} while 3DS linkage is unproven; active routing rules fall back to another provider.`
+          : "Braintree cannot process checkouts for this store country while 3DS linkage is unproven; active routing rules fall back to another provider.",
+      );
+    } else if (checkout.braintreeCardsBlocked) {
+      const linkageClause = checkout.braintree3dsLinkageProven
+        ? "because 3D Secure 2 challenge configuration is incomplete"
+        : "without proven 3DS linkage";
+      problems.push(
+        braintreePolicy === "required"
+          ? `Braintree card payments are blocked while 3D Secure 2 is set to required ${linkageClause}. Eligible Braintree wallets remain available, or switch to Stripe for 3DS cards.`
+          : `Braintree card payments are blocked for this store's currency and 3D Secure 2 configuration (${linkageClause}). Eligible Braintree wallets remain available, or switch to Stripe for SCA cards.`,
+      );
     }
   }
   const origin = checkoutOrigin(settings.urls);
   const valid = primary === "braintree" && isolatedOrigin({
     challengeOrigin: env.ARCHWAY_3DS_CHALLENGE_ORIGIN, checkoutOrigin: origin, tag: environmentTag(env, origin),
   }, r.live);
+  const braintreeCardDetail = checkout.braintreeGeoBlocked || (primary === "braintree" && usable && !checkout.braintreeRouteUsable)
+    ? `Cards are unavailable for this store country without proven 3DS linkage. 3D Secure 2 policy is ${braintreePolicy}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for non-US/CA stores and SCA cards.`
+    : checkout.braintreeCardsBlocked
+      ? `${braintreeWalletsEnabled ? "Cards are blocked at checkout because" : "Cards would be blocked at checkout because"} 3D Secure 2 policy is ${braintreePolicy} without proven 3DS linkage${braintreeWalletsEnabled ? " (eligible wallets remain available)" : ""}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for required 3DS or SCA cards.`
+      : `3D Secure 2 policy is ${braintreePolicy}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for European/UK SCA cards.`;
+  const fallbackMethods =
+    primary === "braintree" && usable && !checkout.braintreeRouteUsable
+      ? checkout.followableFallbackProviders.map((fb) =>
+          fb === "stripe"
+            ? {
+                id: "stripe_fallback",
+                name: "Cards and wallets through Stripe (routing fallback)",
+                enabled: true,
+                detail:
+                  "Active routing rules fall back to Stripe because Braintree cannot process this store country without proven 3DS linkage.",
+              }
+            : {
+                id: `${fb}_fallback`,
+                name: `${PAYMENT_NAMES[fb]} (routing fallback)`,
+                enabled: true,
+                detail: `Active routing rules fall back to ${PAYMENT_NAMES[fb]} because Braintree cannot process this store country without proven 3DS linkage.`,
+              },
+        )
+      : [];
   const methods = primary === "paypal"
     ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: usable, detail: "PayPal shows eligible options for each buyer and order." }]
     : primary === "braintree"
-    ? [{ id: "braintree", name: "Cards through Braintree", enabled: usable,
-      detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for European/UK SCA cards.` }, ...walletMethods(usable)]
+    ? [{ id: "braintree", name: "Cards through Braintree", enabled: braintreeCardsEnabled, detail: braintreeCardDetail }, ...walletMethods(braintreeWalletsEnabled, braintreeWalletsEnabled && isUsUsd), ...fallbackMethods]
     : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: usable, detail: "Cards requiring 3D Secure are unavailable." }]
     : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {
     ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
     experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
+    shopCountry: normalizedShopCountry,
     provider: {
       id: primary,
       name: PAYMENT_NAMES[primary],

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { eq } from "drizzle-orm";
-import { checkouts, paymentSnapshots, providerOperations, shops, variants } from "../db/schema.ts";
+import { checkouts, paymentRoutingFallbacks, paymentRoutingRules, paymentSnapshots, providerOperations, shops, variants } from "../db/schema.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
 import { pollBraintreeTransactions } from "../payments/braintree-poller.ts";
@@ -11,10 +12,21 @@ import { paymentsFromSettings } from "../shop/payments.ts";
 import { routeRequest } from "../shop/resolve.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import { assetUrl } from "./asset-names.ts";
-import { challengeDocument, isolatedOrigin, requiresBraintreeThreeDSecure } from "./braintree-3ds.ts";
+import {
+  cardPolicy,
+  challengeDocument,
+  evaluateBraintreeCardPolicy,
+  isBraintreeUnproven3dsMarket,
+  isolatedOrigin,
+  requiresBraintreeThreeDSecure,
+  verifyInstrument,
+} from "./braintree-3ds.ts";
 import { checkoutDepsFor, threeDSecureSecret, type CheckoutDeps } from "./config.ts";
+import { createSession } from "./core.ts";
+import { braintreeMethods } from "./payment-methods.ts";
+import { prepareCheckout } from "./start.ts";
 import { cartGid, writeCart } from "../cart/cart.ts";
-import { newCart, seedShop, testApp, testDatabase } from "./test-support.ts";
+import { FakeStripe, newCart, seedShop, testApp, testDatabase } from "./test-support.ts";
 
 const checkoutOrigin = "https://shop.example";
 const challengeOrigin = "https://challenge.test";
@@ -417,4 +429,346 @@ test("a dedicated signing secret takes precedence over the status link key at 32
   assert.equal(threeDSecureSecret({ ARCHWAY_3DS_GRANT_SECRET: dedicated }, fallback), dedicated);
   assert.equal(threeDSecureSecret({ ARCHWAY_3DS_GRANT_SECRET: dedicated.slice(1) }, fallback), fallback);
   assert.equal(threeDSecureSecret({}, "short"), undefined);
+});
+
+test("evaluateBraintreeCardPolicy enforces US/CA shop and destination whenever 3DS linkage is unproven across all policies", () => {
+  const usUs = { shopCountry: "US", shippingCountry: "US", currency: "USD" };
+  const caCa = { shopCountry: "CA", shippingCountry: "CA", currency: "CAD" };
+  const usCa = { shopCountry: "US", shippingCountry: "CA", currency: "USD" };
+  const caUs = { shopCountry: "CA", shippingCountry: "US", currency: "CAD" };
+  const digitalUs = { shopCountry: "US", buyerCountry: "US", currency: "USD" };
+  const auAu = { shopCountry: "AU", shippingCountry: "AU", currency: "AUD" };
+  const deDe = { shopCountry: "DE", shippingCountry: "DE", currency: "EUR" };
+  const gbGb = { shopCountry: "GB", shippingCountry: "GB", currency: "GBP" };
+  const usAu = { shopCountry: "US", shippingCountry: "AU", currency: "USD" };
+  const auUs = { shopCountry: "AU", shippingCountry: "US", currency: "USD" };
+  const missingDest = { shopCountry: "US", currency: "USD" };
+  const missingShop = { shippingCountry: "US", currency: "USD" };
+  const blankShip = { shopCountry: "US", shippingCountry: "", buyerCountry: "US", currency: "USD" };
+  const invalidDest = { shopCountry: "US", shippingCountry: "XX", currency: "USD" };
+  const invalidShop = { shopCountry: "XX", shippingCountry: "US", currency: "USD" };
+
+  for (const market of [usUs, caCa, usCa, caUs, digitalUs]) {
+    assert.equal(isBraintreeUnproven3dsMarket(market), true, JSON.stringify(market));
+    const offUnproven = evaluateBraintreeCardPolicy({
+      policy: "off", geography: market, threeDSecureLinkageProven: false, challengeOrigin,
+    });
+    assert.deepEqual(offUnproven, { required: false, blocked: false, challengeOrigin: undefined, checkIssuer: false });
+
+    const scaUnproven = evaluateBraintreeCardPolicy({
+      policy: "sca_only", geography: market, threeDSecureLinkageProven: false, challengeOrigin,
+    });
+    assert.deepEqual(scaUnproven, { required: false, blocked: false, challengeOrigin: undefined, checkIssuer: true });
+
+    const reqUnproven = evaluateBraintreeCardPolicy({
+      policy: "required", geography: market, threeDSecureLinkageProven: false, challengeOrigin,
+    });
+    assert.deepEqual(reqUnproven, { required: true, blocked: true, challengeOrigin: undefined, checkIssuer: false });
+
+    const reqProven = evaluateBraintreeCardPolicy({
+      policy: "required", geography: market, threeDSecureLinkageProven: true, challengeOrigin,
+    });
+    assert.deepEqual(reqProven, { required: true, blocked: false, challengeOrigin, checkIssuer: false });
+  }
+
+  for (const market of [auAu, deDe, gbGb, usAu, auUs, missingDest, missingShop, blankShip, invalidDest, invalidShop]) {
+    assert.equal(isBraintreeUnproven3dsMarket(market), false, JSON.stringify(market));
+    for (const policy of ["off", "sca_only", "required"] as const) {
+      const decision = evaluateBraintreeCardPolicy({
+        policy, geography: market, threeDSecureLinkageProven: false, challengeOrigin,
+      });
+      assert.equal(decision.blocked, true, `unproven ${policy} ${JSON.stringify(market)}`);
+      assert.equal(decision.challengeOrigin, undefined, `unproven origin ${policy} ${JSON.stringify(market)}`);
+      assert.equal(decision.checkIssuer, false, `unproven checkIssuer ${policy} ${JSON.stringify(market)}`);
+    }
+  }
+
+  // Proven 3DS linkage allows non-SCA international markets under sca_only/off and challenges SCA/required markets.
+  assert.deepEqual(
+    evaluateBraintreeCardPolicy({ policy: "sca_only", geography: auAu, threeDSecureLinkageProven: true, challengeOrigin }),
+    { required: false, blocked: false, challengeOrigin: undefined, checkIssuer: true },
+  );
+  assert.deepEqual(
+    evaluateBraintreeCardPolicy({ policy: "required", geography: auAu, threeDSecureLinkageProven: true, challengeOrigin }),
+    { required: true, blocked: false, challengeOrigin, checkIssuer: false },
+  );
+  for (const sca of [deDe, gbGb]) {
+    assert.deepEqual(
+      evaluateBraintreeCardPolicy({ policy: "off", geography: sca, threeDSecureLinkageProven: true, challengeOrigin }),
+      { required: false, blocked: true, challengeOrigin: undefined, checkIssuer: false },
+    );
+    assert.deepEqual(
+      evaluateBraintreeCardPolicy({ policy: "sca_only", geography: sca, threeDSecureLinkageProven: true, challengeOrigin }),
+      { required: true, blocked: false, challengeOrigin, checkIssuer: false },
+    );
+    assert.deepEqual(
+      evaluateBraintreeCardPolicy({ policy: "required", geography: sca, threeDSecureLinkageProven: true, challengeOrigin }),
+      { required: true, blocked: false, challengeOrigin, checkIssuer: false },
+    );
+  }
+  assert.deepEqual(
+    evaluateBraintreeCardPolicy({ policy: "sca_only", geography: missingDest, threeDSecureLinkageProven: true, challengeOrigin }),
+    { required: true, blocked: false, challengeOrigin, checkIssuer: false },
+  );
+  assert.deepEqual(
+    evaluateBraintreeCardPolicy({ policy: "sca_only", geography: missingDest, threeDSecureLinkageProven: true, challengeOrigin: undefined }),
+    { required: true, blocked: true, challengeOrigin: undefined, checkIssuer: false },
+  );
+});
+
+const GEO_ADDRESSES = {
+  US: { country: "United States", province: "Mississippi", address1: "12 Pine", city: "Jackson", zip: "39201", lastName: "Buyer" },
+  CA: { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" },
+  AU: { country: "Australia", province: "NSW", address1: "1 George St", city: "Sydney", zip: "2000", lastName: "Buyer" },
+  DE: { country: "Germany", address1: "12 Linden", city: "Berlin", zip: "10115", lastName: "Buyer" },
+  GB: { country: "United Kingdom", address1: "10 Downing St", city: "London", zip: "SW1A 2AA", lastName: "Buyer" },
+} as const;
+type GeoCode = keyof typeof GEO_ADDRESSES;
+
+async function geoFixture(t: TestContext, opts: { shopCountry: GeoCode; currency: "USD" | "CAD" | "AUD" | "EUR" | "GBP" }) {
+  const { db, drop } = await testDatabase(`btgeo_${opts.shopCountry.toLowerCase()}_${randomUUID().slice(0, 8)}`);
+  t.after(drop);
+  const seeded = await seedShop(db, { stockB: 40 });
+  const { orgId } = seeded;
+  const shop = { ...seeded, ctx: { ...seeded.ctx, country: opts.shopCountry } };
+  const credentials = {
+    merchantId: "fake_geo_merchant",
+    merchantAccountId: `fake_${opts.currency.toLowerCase()}`,
+    privateKey: "fake_private",
+    publicKey: "fake_public",
+    environment: "sandbox" as const,
+  };
+  const account = await registerPaymentAccount(db, orgId, {
+    paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true,
+  });
+  const child = await registerMerchantAccount(db, orgId, {
+    providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: opts.currency,
+  });
+  await db.update(shops).set({
+    currency: opts.currency,
+    country: opts.shopCountry,
+    defaultPaymentProvider: "braintree",
+    defaultPaymentAccountId: account.id,
+  }).where(eq(shops.orgId, orgId));
+  await db.update(variants).set({ currency: opts.currency }).where(eq(variants.orgId, orgId));
+  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakeBraintree(credentials.merchantAccountId, opts.currency);
+  const provenGateway = braintreeGateway(db, route, credentials, { gateway: fake });
+  const unprovenGateway = { ...provenGateway, threeDSecureLinkageProven: false };
+  const secret = randomUUID();
+
+  function depsFor(threeDSecure: Policy, adapterMode: "proven" | "unproven" | "sdk") {
+    const env = {
+      PAYMENTS_PRIMARY_PROVIDER: "braintree",
+      ARCHWAY_CUSTOMER_SECRET: secret,
+      ARCHWAY_CHECKOUT_URL: checkoutOrigin,
+      ARCHWAY_3DS_CHALLENGE_ORIGIN: challengeOrigin,
+      CHECKOUT_SHIPPING_COUNTRIES: "US,CA,AU,DE,GB",
+    };
+    const settings = settingsFromEnv(env);
+    const configured = { ...settings, braintree: { ...settings.braintree, ...credentials, threeDSecure } };
+    const gateways = adapterMode === "proven" ? [provenGateway] : adapterMode === "unproven" ? [unprovenGateway] : [];
+    return {
+      ...checkoutDepsFor(env, configured, paymentsFromSettings(configured, env, gateways, orgId)),
+      paymentsShop: orgId,
+    };
+  }
+
+  async function requestCheckout(destCountry: GeoCode, threeDSecure: Policy, adapterMode: "proven" | "unproven" | "sdk") {
+    const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], email, { ...GEO_ADDRESSES[destCountry] });
+    const deps = depsFor(threeDSecure, adapterMode);
+    const app = testApp(db, deps);
+    const path = `/checkouts/cn/${cart.token}`;
+    const response = await app.request(`${checkoutOrigin}${path}?key=${cart.key}`);
+    const bodyText = await response.text();
+    const parsePage = () => {
+      const attr = (name: string) => new RegExp(`data-${name}="([^"]+)"`).exec(bodyText)![1];
+      const config = JSON.parse(attr("provider-config").replaceAll("&quot;", '"')) as {
+        methods: string[];
+        threeDSecure?: { required: boolean; challengeOrigin: string };
+      };
+      const payload = { key: cart.key, sessionId: attr("session-id"), revision: attr("revision") };
+      const confirm = (fields: object) => app.request(`${checkoutOrigin}${path}/confirm`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: checkoutOrigin },
+        body: JSON.stringify({ ...payload, email, ...fields }),
+      });
+      return { config, payload, confirm };
+    };
+    return { response, bodyText, parsePage, cart, deps };
+  }
+
+  return { db, orgId, shop, route, fake, provenGateway, unprovenGateway, depsFor, requestCheckout };
+}
+
+test("Braintree unproven 3DS linkage enforces US/CA shop and destination at checkout routing across off, sca_only, and required", async t => {
+  // AU+AU (non-SCA outside US/CA), DE+DE (EEA), GB+GB (UK), and cross-border US->AU / AU->US must all be refused.
+  for (const scenario of [
+    { shopCountry: "AU" as const, destCountry: "AU" as const, currency: "AUD" as const },
+    { shopCountry: "DE" as const, destCountry: "DE" as const, currency: "EUR" as const },
+    { shopCountry: "GB" as const, destCountry: "GB" as const, currency: "GBP" as const },
+    { shopCountry: "US" as const, destCountry: "AU" as const, currency: "USD" as const },
+    { shopCountry: "AU" as const, destCountry: "US" as const, currency: "USD" as const },
+  ]) {
+    const f = await geoFixture(t, { shopCountry: scenario.shopCountry, currency: scenario.currency });
+    for (const adapterMode of ["unproven", "sdk"] as const) {
+      for (const policy of ["off", "sca_only", "required"] as const) {
+        const { response, cart, deps } = await f.requestCheckout(scenario.destCountry, policy, adapterMode);
+        assert.equal(response.status, 503, `${adapterMode} ${policy} ${scenario.shopCountry}->${scenario.destCountry}`);
+        // Even a direct prepareCheckout call with braintreeSCA: true must verify gateway 3DS linkage proof per route.
+        await assert.rejects(
+          prepareCheckout(f.db, deps, cart.token, cart.key, { braintreeLive: false, braintreeSCA: true }),
+          /unavailable/i,
+          `direct prepare ${adapterMode} ${policy} ${scenario.shopCountry}->${scenario.destCountry}`,
+        );
+      }
+    }
+    assert.equal(f.fake.sales.length, 0);
+  }
+
+  // US+US, CA+CA, and US+CA with unproven linkage remain eligible under off/sca_only (card allowed) and block card under required.
+  for (const scenario of [
+    { shopCountry: "US" as const, destCountry: "US" as const, currency: "USD" as const },
+    { shopCountry: "CA" as const, destCountry: "CA" as const, currency: "CAD" as const },
+    { shopCountry: "US" as const, destCountry: "CA" as const, currency: "USD" as const },
+  ]) {
+    const f = await geoFixture(t, { shopCountry: scenario.shopCountry, currency: scenario.currency });
+    const off = await f.requestCheckout(scenario.destCountry, "off", "unproven");
+    assert.equal(off.response.status, 200);
+    assert.ok(off.parsePage().config.methods.includes("card"));
+
+    const sca = await f.requestCheckout(scenario.destCountry, "sca_only", "unproven");
+    assert.equal(sca.response.status, 200);
+    const scaPage = sca.parsePage();
+    assert.ok(scaPage.config.methods.includes("card"));
+    assert.equal((await scaPage.confirm({ nonce: f.fake.nonce("card", { countryOfIssuance: "DEU" }) })).status, 409);
+    assert.equal((await scaPage.confirm({ nonce: f.fake.nonce("card", { countryOfIssuance: "USA" }) })).status, 200);
+
+    const req = await f.requestCheckout(scenario.destCountry, "required", "unproven");
+    assert.equal(req.response.status, 200);
+    assert.ok(!req.parsePage().config.methods.includes("card"));
+    assert.ok(req.parsePage().config.methods.includes("paypal"));
+  }
+});
+
+test("Braintree proven 3DS linkage allows non-US/CA checkouts under sca_only and required, while off still requires US/CA", async t => {
+  const au = await geoFixture(t, { shopCountry: "AU", currency: "AUD" });
+  assert.equal((await au.requestCheckout("AU", "off", "proven")).response.status, 503);
+
+  const auSca = await au.requestCheckout("AU", "sca_only", "proven");
+  assert.equal(auSca.response.status, 200);
+  const auScaPage = auSca.parsePage();
+  assert.ok(auScaPage.config.methods.includes("card"));
+  assert.equal(auScaPage.config.threeDSecure, undefined);
+  assert.equal((await auScaPage.confirm({ nonce: au.fake.nonce("card", { countryOfIssuance: "DEU" }) })).status, 409);
+  assert.equal((await auScaPage.confirm({ nonce: au.fake.nonce("card", { countryOfIssuance: "AUS" }) })).status, 200);
+
+  const auReq = await au.requestCheckout("AU", "required", "proven");
+  assert.equal(auReq.response.status, 200);
+  assert.equal(auReq.parsePage().config.threeDSecure?.required, true);
+
+  const gb = await geoFixture(t, { shopCountry: "GB", currency: "GBP" });
+  assert.equal((await gb.requestCheckout("GB", "off", "proven")).response.status, 503);
+  const gbSca = await gb.requestCheckout("GB", "sca_only", "proven");
+  assert.equal(gbSca.response.status, 200);
+  assert.equal(gbSca.parsePage().config.threeDSecure?.required, true);
+
+  // Express checkout config mirrors checkout routing geography for unproven vs proven Braintree linkage.
+  const auUnprovenExpress = await (await testApp(au.db, { ...au.depsFor("sca_only", "unproven"), storefrontUrl: checkoutOrigin })
+    .request(`${checkoutOrigin}/checkout/express/config`, { headers: { Origin: checkoutOrigin } })).json() as {
+      enabled: boolean; provider: string | null; wallets: string[];
+    };
+  assert.deepEqual(auUnprovenExpress, {
+    enabled: false, provider: null, captureMethod: "automatic", wallets: [],
+    currency: "AUD", countryCode: "AU", supportedCountries: ["US", "CA", "AU", "DE", "GB"],
+  });
+
+  const auProvenExpress = await (await testApp(au.db, { ...au.depsFor("sca_only", "proven"), storefrontUrl: checkoutOrigin })
+    .request(`${checkoutOrigin}/checkout/express/config`, { headers: { Origin: checkoutOrigin } })).json() as {
+      enabled: boolean; provider: string | null; wallets: string[];
+    };
+  assert.equal(auProvenExpress.enabled, true);
+  assert.equal(auProvenExpress.provider, "braintree");
+
+  // Defense-in-depth: even if cardPolicy/verifyInstrument is reached on an AU checkout with an unproven gateway,
+  // card is blocked, checkIssuer is false, and a non-SCA AU card nonce is rejected.
+  const openAu = await au.requestCheckout("AU", "sca_only", "proven");
+  assert.equal(openAu.response.status, 200);
+  const { payload } = openAu.parsePage();
+  const [row] = await au.db.select().from(checkouts).where(eq(checkouts.providerSessionId, payload.sessionId));
+  const unprovenPolicy = await cardPolicy(au.db, au.depsFor("sca_only", "unproven"), row, au.unprovenGateway, checkoutOrigin);
+  assert.equal(unprovenPolicy.blocked, true);
+  assert.equal(unprovenPolicy.checkIssuer, false);
+  assert.ok(!braintreeMethods(row.currency, unprovenPolicy.shopCountry, unprovenPolicy.blocked).includes("card"));
+  assert.equal(
+    await verifyInstrument(
+      au.unprovenGateway,
+      row,
+      unprovenPolicy,
+      checkoutOrigin,
+      au.depsFor("sca_only", "unproven").threeDSecureSecret,
+      au.fake.nonce("card", { countryOfIssuance: "AUS" }),
+      {},
+    ),
+    undefined,
+  );
+});
+
+test("Smart routing skips unproven Braintree outside US/CA even under sca_only and falls back to Stripe", async t => {
+  const { db, drop } = await testDatabase("btgeo_smart");
+  t.after(drop);
+  const seeded = await seedShop(db, { stockB: 40 });
+  const { orgId } = seeded;
+  const stripe = new FakeStripe();
+  const stripeAccount = await registerPaymentAccount(db, orgId, {
+    paymentProvider: "stripe", merchantRef: "acct_default", live: false, accepting: true,
+  });
+  const stripeMerchant = await registerMerchantAccount(db, orgId, {
+    providerAccountId: stripeAccount.id, externalRef: "acct_default", currency: "AUD",
+  });
+  const btCreds = {
+    merchantId: "bt_smart", merchantAccountId: "bt_smart_aud",
+    privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const,
+  };
+  const btAccount = await registerPaymentAccount(db, orgId, {
+    paymentProvider: "braintree", merchantRef: btCreds.merchantId, live: false, accepting: true,
+  });
+  const btMerchant = await registerMerchantAccount(db, orgId, {
+    providerAccountId: btAccount.id, externalRef: btCreds.merchantAccountId, currency: "AUD",
+  });
+  await db.update(shops).set({
+    country: "AU", currency: "AUD", defaultPaymentProvider: "stripe", defaultPaymentAccountId: stripeAccount.id,
+  }).where(eq(shops.orgId, orgId));
+  await db.update(variants).set({ currency: "AUD" }).where(eq(variants.orgId, orgId));
+  const ruleId = randomUUID();
+  await db.insert(paymentRoutingRules).values({
+    id: ruleId, orgId, paymentProvider: "braintree", providerAccountId: btAccount.id, merchantAccountId: btMerchant.id,
+    priority: 1, currency: "AUD", channel: "checkout", shippingCountry: "AU", minTotalMinor: 1n, name: "Australia Braintree",
+    createdBy: "test", onInactiveTarget: "skip_to_next",
+  });
+  await db.insert(paymentRoutingFallbacks).values({
+    orgId, ruleId, position: 1, paymentProvider: "stripe", providerAccountId: stripeAccount.id, merchantAccountId: stripeMerchant.id,
+  });
+
+  const btRoute = { paymentProvider: "braintree" as const, orgId, accountId: btAccount.id, merchantAccountId: btMerchant.id, live: false };
+  const fakeBt = new FakeBraintree(btCreds.merchantAccountId, "AUD");
+  const unprovenBt = { ...braintreeGateway(db, btRoute, btCreds, { gateway: fakeBt }), threeDSecureLinkageProven: false };
+  const env = { ARCHWAY_CHECKOUT_URL: checkoutOrigin, ARCHWAY_3DS_CHALLENGE_ORIGIN: challengeOrigin, ARCHWAY_CUSTOMER_SECRET: randomUUID() };
+  const settings = settingsFromEnv(env);
+  const configured = { ...settings, braintree: { ...settings.braintree, ...btCreds, threeDSecure: "sca_only" as const } };
+  const deps: CheckoutDeps = {
+    ...checkoutDepsFor(env, configured, paymentsFromSettings(configured, env, [unprovenBt], orgId)),
+    stripe,
+    stripePublishableKey: "pk_test_123",
+    stripeLivemode: false,
+    paymentsShop: orgId,
+  };
+
+  const shop = { ...seeded, ctx: { ...seeded.ctx, country: "AU" } };
+  const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], email, { ...GEO_ADDRESSES.AU });
+  const outcome = await withOrg(orgId, () => createSession(db, deps, { token: cart.token, key: cart.key }));
+  assert.equal(outcome.kind, "payment");
+  assert.equal(outcome.checkout.braintreeRoute, undefined);
+  assert.equal(outcome.checkout.stripeRoute?.merchantAccountId, stripeMerchant.id);
+  assert.equal(fakeBt.sales.length, 0);
 });

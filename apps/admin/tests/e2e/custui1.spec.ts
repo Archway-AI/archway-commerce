@@ -166,9 +166,9 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
 
   await privacyCard.getByLabel("Audit reason").fill("Ticket #42");
   await privacyCard.getByRole("button", { name: "Record data request" }).click();
-  await expect(privacyCard.getByText("Privacy data export recorded.")).toBeVisible();
-  await expect(privacyCard.getByText("Data export recorded")).toBeVisible();
-  await expect(privacyCard.getByText("Ticket #42")).toBeVisible();
+  await expect(privacyCard.getByText("Privacy data export recorded.", { exact: true })).toBeVisible();
+  await expect(privacyCard.getByText("Data export recorded", { exact: true })).toBeVisible();
+  await expect(privacyCard.getByText("Ticket #42", { exact: true })).toBeVisible();
 });
 
 test("CUSTUI2: staff sees read-only Privacy requests card without owner mutation controls", async ({ page }) => {

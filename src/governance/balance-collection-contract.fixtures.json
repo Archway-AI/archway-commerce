@@ -1,0 +1,1026 @@
+{
+  "version": 1,
+  "description": "Canonical shared balance-collection (cm.order.collect_balance) contract fixtures for Direct MCP, Governance outcomeSummaryOf/viewOf/redactOutcome, and Governed MCP.",
+  "cases": [
+    {
+      "id": "positive-flat-engine-paid",
+      "description": "Positive control: flat engine response with requested schedule paid and order paid",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "status": "paid",
+          "amountMinor": "2500",
+          "currency": "USD",
+          "lastError": null,
+          "paymentUrl": null
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        },
+        "paymentUrl": null
+      }
+    },
+    {
+      "id": "positive-partially-paid-uppercase",
+      "description": "Positive control: requested schedule paid with order.financialStatus=PARTIALLY_PAID",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "status": "paid"
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "status": "open",
+          "financialStatus": "PARTIALLY_PAID"
+        }
+      }
+    },
+    {
+      "id": "positive-multi-schedule-requested-paid-other-pending",
+      "description": "Positive control: multi-schedule response where requested schedule is paid and a future installment is pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "schedules": [
+          { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+          { "id": "00000000-0000-4000-8000-000000000502", "status": "pending" }
+        ],
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "status": "open",
+          "financialStatus": "PARTIALLY_PAID"
+        }
+      }
+    },
+    {
+      "id": "positive-consistent-nested-data-payment-schedules",
+      "description": "Positive control: paid schedule consistently echoed in nested data.paymentSchedules with another due installment",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "data": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+            { "id": "00000000-0000-4000-8000-000000000502", "status": "due" }
+          ]
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "status": "open",
+          "financialStatus": "partially_paid"
+        }
+      }
+    },
+    {
+      "id": "positive-paid-with-succeeded-payment-and-empty-errors",
+      "description": "Positive control: paid schedule with coherent payment.status=succeeded and empty error containers",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "payment": { "id": "pi_bal_1", "status": "succeeded" },
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "status": "paid",
+          "lastError": "previous attempt declined"
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "status": "open",
+          "financialStatus": "paid"
+        },
+        "error": "",
+        "errors": [],
+        "userErrors": [],
+        "data": { "userErrors": [], "error": null }
+      }
+    },
+    {
+      "id": "positive-no-requested-schedule-single-paid",
+      "description": "Positive control: omitted scheduleId in request with single paid schedule",
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v8-nested-data-payment-schedules-due",
+      "description": "Astra v8 P1-15: paid schedule plus nested data.paymentSchedules reporting requested schedule due",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "due" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "astra-v8-status-paid-outcome-declined",
+      "description": "Astra v8 P1-15: paid schedule with status=paid and outcome=declined",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "status": "paid",
+        "outcome": "declined",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v8-state-paid-outcome-processing",
+      "description": "Astra v8 P1-15: paid schedule with state=paid and outcome=processing",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "state": "paid",
+        "outcome": "processing",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "nested-result-payment-schedules-pending",
+      "description": "Nested result.paymentSchedules reporting requested schedule pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "result": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "pending" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nested-payload-payment-schedules-due",
+      "description": "Nested payload.paymentSchedules reporting requested schedule due",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "payload": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "due" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nested-response-payment-schedules-omits-requested",
+      "description": "Nested response.paymentSchedules omitting the requested schedule",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "response": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000502", "status": "paid" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nested-body-payment-schedules-pending",
+      "description": "Nested body.paymentSchedules reporting requested schedule pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "body": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "pending" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nested-data-order-payment-schedules-due",
+      "description": "Nested data.order.paymentSchedules reporting requested schedule due",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "data": {
+          "order": {
+            "id": "00000000-0000-4000-8000-000000000901",
+            "status": "open",
+            "financialStatus": "paid",
+            "paymentSchedules": [
+              { "id": "00000000-0000-4000-8000-000000000501", "status": "due" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "nested-result-order-payment-schedules-failed",
+      "description": "Nested result.order.paymentSchedules reporting requested schedule failed",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "result": {
+          "order": {
+            "id": "00000000-0000-4000-8000-000000000901",
+            "status": "open",
+            "financialStatus": "paid",
+            "paymentSchedules": [
+              { "id": "00000000-0000-4000-8000-000000000501", "status": "failed" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "nested-data-payment-schedules-declined",
+      "description": "Nested data.paymentSchedules reporting requested schedule declined",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": {
+          "paymentSchedules": [
+            { "id": "00000000-0000-4000-8000-000000000501", "status": "declined" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nested-data-payment-schedules-empty",
+      "description": "Nested data.paymentSchedules empty array contradicting paid schedule",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": { "paymentSchedules": [] }
+      }
+    },
+    {
+      "id": "conflict-status-paid-collection-status-failed",
+      "description": "Paid schedule with outcome=paid, status=paid, and collectionStatus=failed",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "status": "paid",
+        "collectionStatus": "failed",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-status-paid-payment-status-pending",
+      "description": "Paid schedule with outcome=paid, status=paid, and paymentStatus=pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "status": "paid",
+        "paymentStatus": "pending",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-outcome-paid-payment-status-requires-confirmation",
+      "description": "Paid schedule with outcome=paid and paymentStatus=requires_confirmation",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "paymentStatus": "requires_confirmation",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-outcome-paid-state-authorized",
+      "description": "Paid schedule with outcome=paid and state=authorized (pending, not captured)",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "state": "authorized",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-outcome-paid-status-due",
+      "description": "Paid schedule with outcome=paid and status=due",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "status": "due",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-outcome-paid-status-bogus",
+      "description": "Paid schedule with outcome=paid and unknown status string",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "status": "unmapped_collection_state",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-nested-data-outcome-declined",
+      "description": "Paid schedule with nested data.outcome=declined",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": { "outcome": "declined" }
+      }
+    },
+    {
+      "id": "conflict-nested-collection-status-processing",
+      "description": "Paid schedule with nested collection.status=processing",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "collection": { "status": "processing" }
+      }
+    },
+    {
+      "id": "conflict-nested-balance-collection-state-failed",
+      "description": "Paid schedule with nested balanceCollection.state=failed",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "balanceCollection": { "state": "failed" }
+      }
+    },
+    {
+      "id": "conflict-nested-payment-collection-status-requires-action",
+      "description": "Paid schedule with nested paymentCollection.status=requires_action",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "paymentCollection": { "status": "requires_action" }
+      }
+    },
+    {
+      "id": "conflict-nested-payment-status-pending",
+      "description": "Paid schedule with nested payment.status=pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "payment": { "id": "pi_pend_1", "status": "pending" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-nested-payment-status-failed",
+      "description": "Paid schedule with nested payment.status=failed",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "payment": { "id": "pi_fail_1", "status": "failed" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "conflict-nested-payload-payment-status-pending",
+      "description": "Paid schedule with nested payload.paymentStatus=pending",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "payload": { "paymentStatus": "pending" }
+      }
+    },
+    {
+      "id": "conflict-nested-response-collection-status-expired",
+      "description": "Paid schedule with nested response.collectionStatus=expired",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "response": { "collectionStatus": "expired" }
+      }
+    },
+    {
+      "id": "conflict-nested-body-state-canceled",
+      "description": "Paid schedule with nested body.state=canceled",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "body": { "state": "canceled" }
+      }
+    },
+    {
+      "id": "envelope-top-ok-false",
+      "description": "Paid schedule with top-level ok=false",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "ok": false,
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "envelope-top-success-false",
+      "description": "Paid schedule with top-level success=false",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "success": false,
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "envelope-top-applied-false",
+      "description": "Paid schedule with top-level applied=false",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "applied": false,
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "envelope-nested-data-user-errors",
+      "description": "Paid schedule with nested data.userErrors",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": { "userErrors": [{ "message": "card declined" }] }
+      }
+    },
+    {
+      "id": "envelope-nested-result-error",
+      "description": "Paid schedule with nested result.error",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "result": { "error": "stripe_declined" }
+      }
+    },
+    {
+      "id": "envelope-nested-payload-ok-false",
+      "description": "Paid schedule with nested payload.ok=false",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "payload": { "ok": false }
+      }
+    },
+    {
+      "id": "envelope-nested-collection-errors",
+      "description": "Paid schedule with nested collection.errors",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "collection": { "errors": [{ "message": "gateway_timeout" }] }
+      }
+    },
+    {
+      "id": "negative-different-schedule-paid",
+      "description": "Negative control: a different schedule was paid than requested",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000502", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "negative-conflicting-top-level-schedule-lists",
+      "description": "Negative control: top-level schedules vs paymentSchedules conflict on requested schedule",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedules": [{ "id": "00000000-0000-4000-8000-000000000501", "status": "paid" }],
+        "paymentSchedules": [{ "id": "00000000-0000-4000-8000-000000000502", "status": "pending" }],
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" }
+      }
+    },
+    {
+      "id": "negative-missing-outcome-with-status-paid",
+      "description": "Negative control: status=paid without explicit outcome=paid",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "status": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "negative-nested-order-unpaid-contradiction",
+      "description": "Negative control: top-level order paid contradicted by nested data.order.financialStatus=unpaid",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": {
+          "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "unpaid" }
+        }
+      }
+    },
+    {
+      "id": "negative-clean-processing-engine-response",
+      "description": "Clean engine response with outcome=processing and pending schedule",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "processing",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "pending" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" }
+      }
+    },
+    {
+      "id": "negative-clean-requires-action-engine-response",
+      "description": "Clean engine response with outcome=requires_action and hosted paymentUrl",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "pending",
+      "payload": {
+        "outcome": "requires_action",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "pending" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" },
+        "paymentUrl": "https://checkout.stripe.com/c/pay/cs_test_secret"
+      }
+    },
+    {
+      "id": "negative-clean-declined-engine-response",
+      "description": "Clean engine response with outcome=declined and overdue schedule",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "refused",
+      "payload": {
+        "outcome": "declined",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "overdue" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" }
+      }
+    },
+    {
+      "id": "negative-voided-outcome-and-order",
+      "description": "Negative control: voided outcome and voided order",
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "voided",
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "cancelled", "financialStatus": "voided" }
+      }
+    },
+    {
+      "id": "negative-paid-outcome-voided-status",
+      "description": "Negative control: outcome=paid contradicted by status=voided",
+      "request": { "scheduleId": "00000000-0000-4000-8000-000000000501" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "status": "voided",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "negative-ambiguous-multi-schedule-no-request-id",
+      "description": "Negative control: multi-schedule response without requested scheduleId",
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedules": [
+          { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+          { "id": "00000000-0000-4000-8000-000000000502", "status": "pending" }
+        ],
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" }
+      }
+    },
+    {
+      "id": "positive-matching-order-uuid-case-insensitive",
+      "description": "Positive control: requested uppercase order UUID matches lowercase returned order.id",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "orderId": "00000000-0000-4000-8000-000000000901",
+          "status": "paid"
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-order-number-hash",
+      "description": "Positive control: requested #1042 matches returned order.number=1042 and order.name=#1042",
+      "request": {
+        "idOrNumber": "#1042",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "name": "#1042",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-order-number-plain",
+      "description": "Positive control: requested 1042 without scheduleId matches returned order.number=1042",
+      "request": { "idOrNumber": "1042" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-shopify-gid",
+      "description": "Positive control: requested Shopify Order GID matches returned order.number and order.gid",
+      "request": {
+        "idOrNumber": "gid://shopify/Order/1042",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "gid": "gid://shopify/Order/1042",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-approval-id-on-paid-balance",
+      "description": "Astra v9 P1-15: explicit approvalId on paid balance response takes precedence and returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approvalId": "appr_123",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-required-true-on-paid-balance",
+      "description": "Astra v9 P1-15: approvalRequired=true on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approvalRequired": true,
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-requires-approval-true-on-paid-balance",
+      "description": "Astra v9 P1-15: requiresApproval=true on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "requiresApproval": true,
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-nested-data-approval-id-on-paid-balance",
+      "description": "Astra v9 P1-15: nested data.approvalId on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "data": { "approvalId": "appr_nested_456" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-object-pending-on-paid-balance",
+      "description": "Astra v9 P1-15: approval object with id and status=pending on paid balance response returns needs_approval",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approval": { "id": "appr_obj_789", "status": "pending" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-object-status-pending-only",
+      "description": "Astra v9 P1-15: approval object with status=pending and no id returns needs_approval",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approval": { "status": "pending" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-uuid-with-schedule-id",
+      "description": "Astra v9 P1-15: paid balance response for a different order UUID when scheduleId is provided returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000999",
+          "number": 2099,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-uuid-without-schedule-id",
+      "description": "Astra v9 P1-15: paid balance response for a different order UUID when scheduleId is omitted returns uncertain",
+      "request": { "idOrNumber": "00000000-0000-4000-8000-000000000901" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000999",
+          "number": 2099,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-number-hash",
+      "description": "Astra v9 P1-15: requested #1001 contradicted by returned order.number=1002 and name=#1002 returns uncertain",
+      "request": {
+        "idOrNumber": "#1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1002,
+          "name": "#1002",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-gid",
+      "description": "Astra v9 P1-15: requested Shopify GID for order 1001 contradicted by returned order 1002 returns uncertain",
+      "request": {
+        "idOrNumber": "gid://shopify/Order/1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "gid": "gid://shopify/Order/1002",
+          "number": 1002,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-uuid-requested-order-omits-uuid",
+      "description": "Astra v9 P1-15: requested order UUID when returned order omits id returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-uuid-requested-non-uuid-order-id",
+      "description": "Astra v9 P1-15: requested order UUID when returned order.id is non-UUID returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "ord_other_123",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-nested-order-ids",
+      "description": "Astra v9 P1-15: contradictory order.id across root order and nested data.order returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": {
+          "order": { "id": "00000000-0000-4000-8000-000000000999", "status": "open", "financialStatus": "paid" }
+        }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-schedule-order-id",
+      "description": "Astra v9 P1-15: schedule.orderId disagrees with order.id and requested idOrNumber returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "orderId": "00000000-0000-4000-8000-000000000999",
+          "status": "paid"
+        },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-body-order-id",
+      "description": "Astra v9 P1-15: top-level orderId disagrees with order.id returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "orderId": "00000000-0000-4000-8000-000000000999",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-order-number-vs-name",
+      "description": "Astra v9 P1-15: order.number disagrees with order.name returns uncertain",
+      "request": {
+        "idOrNumber": "#1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1001,
+          "name": "#1002",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    }
+  ]
+}

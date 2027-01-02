@@ -9,6 +9,8 @@ import { redactPersonal } from "../../../src/governance/pii.ts";
 import type { GovRequest } from "../../../src/governance/port.ts";
 import type { OrderRow } from "../../../src/orders/common.ts";
 import { orderBrief } from "../../../src/orders/views.ts";
+import { validateReconciliationResolveResponse } from "../../../src/payments/reconciliation-contract.ts";
+import { parseReconciliationResolveResponse as parseCliReconciliationResolveResponse } from "../../cli/src/reconciliation.ts";
 import type { Config } from "./config.ts";
 import { engineClient } from "./engine.ts";
 import { buildTools, classifyWriteAnswer } from "./tools.ts";
@@ -1084,7 +1086,7 @@ describe("MCP write application-response validation", () => {
     }
   });
 
-  test("reconciliation resolve matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses)", (t) => {
+  test("reconciliation resolve matches 100% of shared src/payments/reconciliation-contract.fixtures.json across direct classifier and writeTool HTTP path (P1-16)", async (t) => {
     const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
     const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
     if (!existsSync(fixturePath)) {
@@ -1100,45 +1102,98 @@ describe("MCP write application-response validation", () => {
         id: string;
         description: string;
         expectValid: boolean;
-        payload: Record<string, unknown> & { resolved: boolean; resolutionStatus: string };
+        envelopeError?: boolean;
+        request?: { operationId?: string; resolution?: string };
+        payload: Record<string, unknown> & { operationId?: string; resolution?: string; resolved: boolean; resolutionStatus: string };
       }[];
     };
 
+    const knownResolutions = new Set(["confirm", "refund_or_void", "bind_candidate", "mark_failed"]);
+    const reconManifest = {
+      version: "2026-10",
+      writes: [
+        {
+          tool: "cm_payment_reconciliation_resolve",
+          action: "cm.payment.reconciliation_resolve",
+          summary: "Resolve reconciliation item",
+          inputSchema: {
+            type: "object",
+            properties: {
+              operationId: { type: "string" },
+              resolution: { type: "string", enum: ["confirm", "refund_or_void", "bind_candidate", "mark_failed"] },
+              providerReferenceId: { type: "string" },
+              reason: { type: "string" },
+            },
+            required: ["operationId", "resolution", "reason"],
+          },
+          http: { method: "POST", path: "/admin/v1/orgs/{orgId}/payments/reconciliation/{operationId}/resolve" },
+          agent_outcome: "is proposed: it waits for a person to approve it",
+          moves_money: true,
+        },
+      ],
+      reads: [],
+    };
+
     const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
-    assert.ok(fixtures.resolveResponseCases.length >= 67, "expected full 67-case shared resolveResponseCases corpus");
+    assert.ok(fixtures.resolveResponseCases.length >= 75, "expected full shared resolveResponseCases corpus");
     const seenIds = new Set<string>();
     for (const tc of fixtures.resolveResponseCases) {
       assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
       seenIds.add(tc.id);
-      const res = classifyWriteAnswer(
+      const reqContext = tc.request ? { operationId: tc.request.operationId, resolution: tc.request.resolution } : undefined;
+      const reqOperationId = tc.request?.operationId ?? (typeof tc.payload.operationId === "string" ? tc.payload.operationId : "op_1");
+      const reqResolution = tc.request?.resolution
+        ?? (typeof tc.payload.resolution === "string" && knownResolutions.has(tc.payload.resolution)
+          ? tc.payload.resolution
+          : "confirm");
+
+      const directRes = classifyWriteAnswer(
         engine,
         "cm.payment.reconciliation_resolve",
         { status: 200, body: tc.payload, governanceRequest: null },
         `fixture-${tc.id}`,
+        reqContext,
       );
-      const parsed = parse(res);
-      if (tc.expectValid && tc.payload.resolved === true) {
-        assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
-        assert.equal(parsed.outcome, "applied", `${tc.id}: ${tc.description}`);
-      } else if (tc.expectValid && tc.payload.resolved === false) {
-        assert.notEqual(parsed.outcome, "applied", `${tc.id}: ${tc.description}`);
-        assert.notEqual(parsed.outcome, "uncertain", `${tc.id}: ${tc.description}`);
-        if (tc.payload.resolutionStatus === "provider_failed") {
-          assert.equal(res.isError, true, `${tc.id}: ${tc.description}`);
-          assert.equal(parsed.outcome, "refused", `${tc.id}: ${tc.description}`);
+      const reconTool = buildTools(
+        reconManifest,
+        engineClient(config, (async () => Response.json(tc.payload, { status: 200 })) as typeof fetch),
+      ).byName.get("cm_payment_reconciliation_resolve")!;
+      const toolRes = await reconTool.run({
+        operationId: reqOperationId,
+        resolution: reqResolution,
+        reason: "fixture verification",
+        idempotencyKey: `fixture-tool-${tc.id}`,
+      });
+
+      for (const [mode, res] of [["classifyWriteAnswer", directRes], ["writeTool", toolRes]] as const) {
+        const parsed = parse(res);
+        if (tc.expectValid && tc.payload.resolved === true) {
+          assert.equal(res.isError, undefined, `${tc.id} (${mode}): ${tc.description}`);
+          assert.equal(parsed.outcome, "applied", `${tc.id} (${mode}): ${tc.description}`);
+        } else if (tc.expectValid && tc.payload.resolved === false) {
+          assert.notEqual(parsed.outcome, "applied", `${tc.id} (${mode}): ${tc.description}`);
+          assert.notEqual(parsed.outcome, "uncertain", `${tc.id} (${mode}): ${tc.description}`);
+          if (tc.payload.resolutionStatus === "provider_failed") {
+            assert.equal(res.isError, true, `${tc.id} (${mode}): ${tc.description}`);
+            assert.equal(parsed.outcome, "refused", `${tc.id} (${mode}): ${tc.description}`);
+          } else {
+            assert.equal(res.isError, undefined, `${tc.id} (${mode}): ${tc.description}`);
+            assert.equal(parsed.outcome, "pending", `${tc.id} (${mode}): ${tc.description}`);
+          }
+        } else if (tc.envelopeError) {
+          assert.equal(res.isError, true, `${tc.id} (${mode}) envelope error must fail closed`);
+          assert.equal(parsed.outcome, "refused", `${tc.id} (${mode}) envelope error must classify as refused`);
+          assert.notEqual(parsed.outcome, "applied", `${tc.id} (${mode}) must never classify as applied`);
         } else {
-          assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
-          assert.equal(parsed.outcome, "pending", `${tc.id}: ${tc.description}`);
+          assert.equal(res.isError, true, `${tc.id} (${mode}: ${tc.description}) must fail closed`);
+          assert.equal(parsed.outcome, "uncertain", `${tc.id} (${mode}: ${tc.description}) must classify as uncertain`);
+          assert.notEqual(parsed.outcome, "applied", `${tc.id} (${mode}: ${tc.description}) must never classify as applied`);
         }
-      } else {
-        assert.equal(res.isError, true, `${tc.id} (${tc.description}) must fail closed`);
-        assert.equal(parsed.outcome, "uncertain", `${tc.id} (${tc.description}) must classify as uncertain`);
-        assert.notEqual(parsed.outcome, "applied", `${tc.id} (${tc.description}) must never classify as applied`);
       }
     }
   });
 
-  test("capture, void, refund, and order cancel enforce action-specific positive proof and reject opposite financial outcomes", () => {
+  test("capture, void, refund, and order cancel enforce action-specific positive proof and reject opposite financial outcomes", async () => {
     const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
     const runAction = (action: string, body: unknown) =>
       classifyWriteAnswer(engine, action, { status: 200, body, governanceRequest: null }, `k-${action}`);
@@ -1269,6 +1324,152 @@ describe("MCP write application-response validation", () => {
       assert.equal(res.isError, true, label);
       assert.equal(parse(res).outcome, "uncertain", label);
     }
+
+    // P1-15: direct MCP cm.order.collect_balance binds success to requested scheduleId and rejects wrong/contradictory schedules.
+    const ORDER_ID = "00000000-0000-4000-8000-000000000201";
+    const REQ_SCHED = "00000000-0000-4000-8000-000000000301";
+    const OTHER_SCHED = "00000000-0000-4000-8000-000000000302";
+
+    assert.equal(
+      parse(classifyWriteAnswer(
+        engine,
+        "cm.order.collect_balance",
+        {
+          status: 200,
+          body: { outcome: "paid", schedule: { id: REQ_SCHED, status: "paid" }, order: { id: ORDER_ID, status: "open", financialStatus: "paid" } },
+          governanceRequest: null,
+        },
+        "bal-match-1",
+        { scheduleId: REQ_SCHED },
+      )).outcome,
+      "applied",
+    );
+
+    const wrongDirect = classifyWriteAnswer(
+      engine,
+      "cm.order.collect_balance",
+      {
+        status: 200,
+        body: { outcome: "paid", schedule: { id: OTHER_SCHED, status: "paid" }, order: { id: ORDER_ID, status: "open", financialStatus: "paid" } },
+        governanceRequest: null,
+      },
+      "bal-wrong-1",
+      { scheduleId: REQ_SCHED },
+    );
+    assert.equal(wrongDirect.isError, true);
+    assert.equal(parse(wrongDirect).outcome, "uncertain");
+
+    // Through real cm_order_collect_balance writeTool: matching -> applied, wrong scheduleId -> uncertain, contradictory -> uncertain.
+    const collectToolMatch = toolWith(
+      (async () => Response.json({
+        outcome: "paid",
+        schedule: { id: REQ_SCHED, status: "paid" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { status: 200 })) as typeof fetch,
+      "cm_order_collect_balance",
+    );
+    assert.equal(
+      parse(await collectToolMatch.run({ idOrNumber: ORDER_ID, scheduleId: REQ_SCHED, idempotencyKey: "bal-tool-ok" })).outcome,
+      "applied",
+    );
+
+    const collectToolWrong = toolWith(
+      (async () => Response.json({
+        outcome: "paid",
+        schedule: { id: OTHER_SCHED, status: "paid" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { status: 200 })) as typeof fetch,
+      "cm_order_collect_balance",
+    );
+    const wrongToolRes = await collectToolWrong.run({ idOrNumber: ORDER_ID, scheduleId: REQ_SCHED, idempotencyKey: "bal-tool-wrong" });
+    assert.equal(wrongToolRes.isError, true);
+    assert.equal(parse(wrongToolRes).outcome, "uncertain");
+
+    for (const [label, badScheduleBody, reqCtx] of [
+      ["contradictory schedule vs paymentSchedule IDs", {
+        outcome: "paid",
+        schedule: { id: REQ_SCHED, status: "paid" },
+        paymentSchedule: { id: OTHER_SCHED, status: "paid" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["contradictory schedule vs paymentSchedule statuses", {
+        outcome: "paid",
+        schedule: { id: REQ_SCHED, status: "paid" },
+        paymentSchedule: { id: REQ_SCHED, status: "pending" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["contradictory schedule.id vs schedule.scheduleId", {
+        outcome: "paid",
+        schedule: { id: REQ_SCHED, scheduleId: OTHER_SCHED, status: "paid" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["contradictory top-level scheduleId vs schedule.id", {
+        outcome: "paid",
+        scheduleId: OTHER_SCHED,
+        schedule: { id: REQ_SCHED, status: "paid" },
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["schedule vs schedules status conflict", {
+        outcome: "paid",
+        schedule: { id: REQ_SCHED, status: "paid" },
+        schedules: [{ id: REQ_SCHED, status: "pending" }],
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["multi-schedule where requested schedule is missing", {
+        outcome: "paid",
+        schedules: [{ id: OTHER_SCHED, status: "paid" }],
+        order: { id: ORDER_ID, status: "open", financialStatus: "paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["multi-schedule where requested schedule is pending while another is paid", {
+        outcome: "paid",
+        schedules: [
+          { id: REQ_SCHED, status: "pending" },
+          { id: OTHER_SCHED, status: "paid" },
+        ],
+        order: { id: ORDER_ID, status: "open", financialStatus: "partially_paid" },
+      }, { scheduleId: REQ_SCHED }],
+      ["ambiguous multi-schedule without requested scheduleId", {
+        outcome: "paid",
+        schedules: [
+          { id: REQ_SCHED, status: "paid" },
+          { id: OTHER_SCHED, status: "pending" },
+        ],
+        order: { id: ORDER_ID, status: "open", financialStatus: "partially_paid" },
+      }, undefined],
+    ] as const) {
+      const res = classifyWriteAnswer(
+        engine,
+        "cm.order.collect_balance",
+        { status: 200, body: badScheduleBody, governanceRequest: null },
+        "bal-contra",
+        reqCtx,
+      );
+      assert.equal(res.isError, true, label);
+      assert.equal(parse(res).outcome, "uncertain", label);
+    }
+
+    // Multi-schedule response where requested schedule IS unambiguously paid -> applied.
+    assert.equal(
+      parse(classifyWriteAnswer(
+        engine,
+        "cm.order.collect_balance",
+        {
+          status: 200,
+          body: {
+            outcome: "paid",
+            schedules: [
+              { id: REQ_SCHED, status: "paid" },
+              { id: OTHER_SCHED, status: "pending" },
+            ],
+            order: { id: ORDER_ID, status: "open", financialStatus: "partially_paid" },
+          },
+          governanceRequest: null,
+        },
+        "bal-multi-ok",
+        { scheduleId: REQ_SCHED },
+      )).outcome,
+      "applied",
+    );
 
     // L1 / R2-M3: bare { ok: true } or { ok: true, order: {} } on financial writes never classifies as applied.
     for (const action of ["cm.payment.refund", "cm.orders.capture", "cm.orders.void", "cm.order.collect_balance", "cm.order.cancel"] as const) {
@@ -1404,12 +1605,16 @@ describe("MCP write application-response validation", () => {
       ...overrides,
     } as OrderRow);
 
-    const viewFromExecutor = (action: GovRequest["action"], detail: { status: number; body: unknown }) =>
+    const viewFromExecutor = (
+      action: GovRequest["action"],
+      detail: { status: number; body: unknown },
+      params: GovRequest["params"] = {},
+    ) =>
       viewOf({
         id: approvalId,
         orgId: ORG,
         action,
-        params: {},
+        params,
         paramsSha256: "0".repeat(64),
         movesMoney: true,
         level: 2,
@@ -1931,5 +2136,801 @@ describe("MCP write application-response validation", () => {
         approval: { ...baseApproval, outcome: { ok: true, detail: { status: 201, body: { refund: { id: "rf_ok", status: "succeeded" } } } } },
       }, { status: 200 })) as typeof fetch, "commerce_approval_status");
     assert.equal(parse(await settledDetail.run({ id: approvalId })).outcome, "applied");
+
+    // P1-15 governed approvals: matching scheduleId -> applied; wrong scheduleId or contradictory schedules -> uncertain (never applied).
+    const GOV_REQ_SCHED = "00000000-0000-4000-8000-000000000401";
+    const GOV_OTHER_SCHED = "00000000-0000-4000-8000-000000000402";
+    const governedBalanceCases: [string, GovRequest["params"], { status: number; body: unknown }, "applied" | "uncertain"][] = [
+      ["governed collect_balance matching requested scheduleId", { scheduleId: GOV_REQ_SCHED }, {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedule: { id: GOV_REQ_SCHED, status: "paid" },
+          order: orderBrief(makeOrder({ financialStatus: "paid" })),
+        },
+      }, "applied"],
+      ["governed collect_balance wrong returned scheduleId", { scheduleId: GOV_REQ_SCHED }, {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedule: { id: GOV_OTHER_SCHED, status: "paid" },
+          order: orderBrief(makeOrder({ financialStatus: "paid" })),
+        },
+      }, "uncertain"],
+      ["governed collect_balance contradictory schedule vs paymentSchedule", { scheduleId: GOV_REQ_SCHED }, {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedule: { id: GOV_REQ_SCHED, status: "paid" },
+          paymentSchedule: { id: GOV_OTHER_SCHED, status: "paid" },
+          order: orderBrief(makeOrder({ financialStatus: "paid" })),
+        },
+      }, "uncertain"],
+      ["governed collect_balance contradictory schedule vs schedules status", { scheduleId: GOV_REQ_SCHED }, {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedule: { id: GOV_REQ_SCHED, status: "paid" },
+          schedules: [{ id: GOV_REQ_SCHED, status: "pending" }],
+          order: orderBrief(makeOrder({ financialStatus: "paid" })),
+        },
+      }, "uncertain"],
+      ["governed collect_balance multi-schedule requested pending other paid", { scheduleId: GOV_REQ_SCHED }, {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedules: [
+            { id: GOV_REQ_SCHED, status: "pending" },
+            { id: GOV_OTHER_SCHED, status: "paid" },
+          ],
+          order: orderBrief(makeOrder({ financialStatus: "partially_paid" })),
+        },
+      }, "uncertain"],
+    ];
+    for (const [label, params, detail, expected] of governedBalanceCases) {
+      const approval = redactPersonal(viewFromExecutor("cm.order.collect_balance", detail, params));
+      const tool = toolWith((async () => Response.json({ approval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const parsed = parse(await tool.run({ id: approvalId }));
+      assert.equal(parsed.outcome, expected, label);
+    }
+
+    // Legacy/unverified summary without requestedScheduleMatched=true or with direct scheduleId mismatch fails closed to uncertain.
+    for (const [label, summaryPayload] of [
+      ["missing requestedScheduleMatched", {
+        httpStatus: 200,
+        resourceKind: "payment_schedule",
+        hasResourceId: true,
+        hasScheduleId: true,
+        scheduleStatus: "paid",
+        requestedOrderMatched: true,
+        status: "paid",
+      }],
+      ["missing requestedOrderMatched", {
+        httpStatus: 200,
+        resourceKind: "payment_schedule",
+        hasResourceId: true,
+        hasScheduleId: true,
+        scheduleStatus: "paid",
+        requestedScheduleMatched: true,
+        status: "paid",
+      }],
+      ["direct scheduleId in summary differs from params.scheduleId", {
+        httpStatus: 200,
+        resourceKind: "payment_schedule",
+        hasResourceId: true,
+        hasScheduleId: true,
+        scheduleId: GOV_OTHER_SCHED,
+        scheduleStatus: "paid",
+        requestedScheduleMatched: true,
+        requestedOrderMatched: true,
+        status: "paid",
+      }],
+    ] as const) {
+      const tool = toolWith((async () => Response.json({
+        approval: {
+          ...baseApproval,
+          action: "cm.order.collect_balance",
+          params: { scheduleId: GOV_REQ_SCHED },
+          outcome: { ok: true, summary: summaryPayload },
+        },
+      }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      assert.equal(parse(await tool.run({ id: approvalId })).outcome, "uncertain", label);
+    }
+
+    // Detailed approval outcome with wrong scheduleId fails closed to uncertain.
+    const detailedWrongSched = toolWith((async () => Response.json({
+      approval: {
+        ...baseApproval,
+        action: "cm.order.collect_balance",
+        params: { scheduleId: GOV_REQ_SCHED },
+        outcome: {
+          ok: true,
+          detail: {
+            status: 200,
+            body: {
+              outcome: "paid",
+              schedule: { id: GOV_OTHER_SCHED, status: "paid" },
+              order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "paid" },
+            },
+          },
+        },
+      },
+    }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+    assert.equal(parse(await detailedWrongSched.run({ id: approvalId })).outcome, "uncertain");
+
+    // Array-only contradiction: schedules=[A paid] and paymentSchedules=[B pending] omits A in second list -> uncertain (direct & governed).
+    const directArrayContradiction = toolWith((async () => Response.json({
+      outcome: "paid",
+      schedules: [{ id: GOV_REQ_SCHED, status: "paid" }],
+      paymentSchedules: [{ id: GOV_OTHER_SCHED, status: "pending" }],
+      order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "partially_paid" },
+    }, { status: 200 })) as typeof fetch, "cm_order_collect_balance");
+    assert.equal(
+      parse(await directArrayContradiction.run({ idOrNumber: "00000000-0000-4000-8000-000000009999", scheduleId: GOV_REQ_SCHED, idempotencyKey: "bal-array-contradict" })).outcome,
+      "uncertain",
+    );
+
+    const governedArrayContradiction = redactPersonal(viewFromExecutor("cm.order.collect_balance", {
+      status: 200,
+      body: {
+        outcome: "paid",
+        schedules: [{ id: GOV_REQ_SCHED, status: "paid" }],
+        paymentSchedules: [{ id: GOV_OTHER_SCHED, status: "pending" }],
+        order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "partially_paid" },
+      },
+    }, { scheduleId: GOV_REQ_SCHED }));
+    const governedArrayTool = toolWith((async () => Response.json({ approval: governedArrayContradiction }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+    assert.equal(parse(await governedArrayTool.run({ id: approvalId })).outcome, "uncertain");
+
+    const reconEngine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const coherentReconPayload = {
+      ok: true,
+      operationId: "op_nested_err",
+      provider: "paypal",
+      operation: "confirm",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "COMPLETED",
+      nextDueAt: null,
+    };
+    assert.equal(
+      parse(classifyWriteAnswer(
+        reconEngine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: { data: { errors: [{ message: "intermediate wrapper error" }], result: coherentReconPayload } }, governanceRequest: null },
+        "recon-nested-err",
+        { operationId: "op_nested_err", resolution: "confirm" },
+      )).outcome,
+      "refused",
+    );
+    assert.equal(
+      parse(classifyWriteAnswer(
+        reconEngine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: { data: { ok: false, result: coherentReconPayload } }, governanceRequest: null },
+        "recon-nested-ok-false",
+        { operationId: "op_nested_err", resolution: "confirm" },
+      )).outcome,
+      "refused",
+    );
+  });
+
+  test("P1-16: 100% of shared reconciliation-contract.fixtures.json passes through Governance viewOf -> redactPersonal -> MCP commerce_approval_status with 0 mismatches", async (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail(`shared reconciliation contract fixtures missing at ${fixturePath}`);
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: {
+        id: string;
+        description: string;
+        expectValid: boolean;
+        envelopeError?: boolean;
+        request?: { operationId?: string; resolution?: string };
+        payload: Record<string, unknown> & { operationId?: string; resolution?: string; resolved: boolean; resolutionStatus: string };
+      }[];
+    };
+
+    const approvalId = "00000000-0000-4000-8000-000000000999";
+    assert.ok(fixtures.resolveResponseCases.length >= 75, "expected full shared resolveResponseCases corpus");
+    const seenIds = new Set<string>();
+    for (const tc of fixtures.resolveResponseCases) {
+      assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
+      seenIds.add(tc.id);
+      const params: GovRequest["params"] = tc.request
+        ? { operationId: tc.request.operationId, resolution: tc.request.resolution, reason: "fixture audit" }
+        : tc.expectValid
+          ? { operationId: tc.payload.operationId, resolution: tc.payload.resolution, reason: "fixture audit" }
+          : {};
+      const approval = redactPersonal(viewOf({
+        id: approvalId,
+        orgId: ORG,
+        action: "cm.payment.reconciliation_resolve",
+        params,
+        paramsSha256: "0".repeat(64),
+        movesMoney: true,
+        level: 1,
+        reason: "fixture audit",
+        requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+        idempotencyKey: `idem-${tc.id}`,
+        status: "executed",
+        executor: "commerce",
+        approval: "person",
+        approverId: "owner-1",
+        decisionNote: "approved",
+        decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+        outcome: { ok: true, detail: { status: 200, body: tc.payload } },
+        createdAt: new Date("2026-04-01T09:59:00.000Z"),
+        expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+        claimedAt: null,
+        firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+        baseRequestId: null,
+      }));
+      const tool = toolWith((async () => Response.json({ approval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const res = await tool.run({ id: approvalId });
+      const parsed = parse(res);
+
+      if (tc.expectValid && tc.payload.resolved === true) {
+        assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
+        assert.equal(parsed.outcome, "applied", `${tc.id}: ${tc.description}`);
+      } else if (tc.expectValid && tc.payload.resolved === false) {
+        assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
+        if (tc.payload.resolutionStatus === "provider_failed") {
+          assert.equal(parsed.outcome, "refused", `${tc.id}: ${tc.description}`);
+        } else {
+          assert.equal(parsed.outcome, "pending", `${tc.id}: ${tc.description}`);
+        }
+      } else if (tc.envelopeError) {
+        assert.equal(parsed.outcome, "refused", `${tc.id}: envelope error must classify as refused`);
+        assert.notEqual(parsed.outcome, "applied", `${tc.id}: must never classify as applied`);
+      } else {
+        assert.equal(res.isError, true, `${tc.id} (${tc.description}) must fail closed with isError=true`);
+        assert.equal(parsed.outcome, "uncertain", `${tc.id} (${tc.description}) must classify as uncertain`);
+        assert.notEqual(parsed.outcome, "applied", `${tc.id} (${tc.description}) must never classify as applied`);
+      }
+    }
+  });
+
+  test("P1-15: 100% parity on shared balance-collection-contract.fixtures.json across Direct MCP, writeTool, Governed redacted MCP, and Governed detailed MCP", async (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/governance/balance-collection-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail(`shared balance-collection fixtures missing at ${fixturePath}`);
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      cases: {
+        id: string;
+        description: string;
+        request?: { idOrNumber?: string; scheduleId?: string };
+        expectedOutcome: "applied" | "pending" | "refused" | "uncertain" | "needs_approval";
+        payload: Record<string, unknown>;
+      }[];
+    };
+
+    assert.ok(fixtures.cases.length >= 55, "expected expanded shared balance-collection corpus");
+    const approvalId = "00000000-0000-4000-8000-000000000998";
+    const defaultOrderId = "00000000-0000-4000-8000-000000000901";
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const seenIds = new Set<string>();
+
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const balanceOrderRefManifest = {
+      ...manifest,
+      writes: manifest.writes.map((w) =>
+        w.tool === "cm_order_collect_balance"
+          ? {
+              ...w,
+              inputSchema: {
+                ...w.inputSchema,
+                properties: {
+                  ...w.inputSchema.properties,
+                  idOrNumber: { type: "string" },
+                },
+              },
+            }
+          : w,
+      ),
+    };
+
+    for (const tc of fixtures.cases) {
+      assert.equal(seenIds.has(tc.id), false, `duplicate balance-collection fixture id: ${tc.id}`);
+      seenIds.add(tc.id);
+      const orderId = tc.request?.idOrNumber ?? defaultOrderId;
+      const reqCtx = {
+        idOrNumber: orderId,
+        ...(tc.request?.scheduleId ? { scheduleId: tc.request.scheduleId } : {}),
+      };
+      const params: GovRequest["params"] = tc.request?.scheduleId
+        ? { idOrNumber: orderId, scheduleId: tc.request.scheduleId }
+        : { idOrNumber: orderId };
+
+      // 1. Direct MCP classifier
+      const directRes = classifyWriteAnswer(
+        engine,
+        "cm.order.collect_balance",
+        { status: 200, body: tc.payload, governanceRequest: null },
+        `bal-direct-${tc.id}`,
+        reqCtx,
+      );
+      const directOutcome = parse(directRes).outcome;
+      assert.equal(directOutcome, tc.expectedOutcome, `${tc.id} (direct): ${tc.description}`);
+      if (tc.expectedOutcome === "applied" || tc.expectedOutcome === "pending" || tc.expectedOutcome === "needs_approval") {
+        assert.equal(directRes.isError, undefined, `${tc.id} (direct isError)`);
+      } else {
+        assert.equal(directRes.isError, true, `${tc.id} (direct isError)`);
+      }
+
+      // 2. Direct MCP through real cm_order_collect_balance writeTool (real operatorManifest for UUID refs; order-ref schema for #number/GID refs)
+      const toolManifest = uuidPattern.test(orderId) ? manifest : balanceOrderRefManifest;
+      const collectTool = buildTools(
+        toolManifest,
+        engineClient(config, (async () => Response.json(tc.payload, { status: 200 })) as typeof fetch),
+      ).byName.get("cm_order_collect_balance")!;
+      const toolRes = await collectTool.run({
+        idOrNumber: orderId,
+        ...(tc.request?.scheduleId ? { scheduleId: tc.request.scheduleId } : {}),
+        idempotencyKey: `bal-tool-${tc.id}`,
+      });
+      const toolOutcome = parse(toolRes).outcome;
+      assert.equal(toolOutcome, tc.expectedOutcome, `${tc.id} (writeTool): ${tc.description}`);
+
+      // 3. Governed MCP through real viewOf -> redactPersonal -> commerce_approval_status
+      const redactedApproval = redactPersonal(viewOf({
+        id: approvalId,
+        orgId: ORG,
+        action: "cm.order.collect_balance",
+        params,
+        paramsSha256: "0".repeat(64),
+        movesMoney: true,
+        level: 2,
+        reason: "balance collection fixture",
+        requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+        idempotencyKey: `idem-bal-${tc.id}`,
+        status: "executed",
+        executor: "commerce",
+        approval: "person",
+        approverId: "owner-1",
+        decisionNote: "approved",
+        decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+        outcome: { ok: true, detail: { status: 200, body: tc.payload } },
+        createdAt: new Date("2026-04-01T09:59:00.000Z"),
+        expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+        claimedAt: null,
+        firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+        baseRequestId: null,
+      }));
+      const governedTool = toolWith((async () => Response.json({ approval: redactedApproval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const governedRes = await governedTool.run({ id: approvalId });
+      const governedOutcome = parse(governedRes).outcome;
+      assert.equal(governedOutcome, tc.expectedOutcome, `${tc.id} (governed redacted): ${tc.description}`);
+
+      // 4. Governed MCP with unredacted detailed outcome -> commerce_approval_status
+      const detailedTool = toolWith((async () => Response.json({
+        approval: {
+          id: approvalId,
+          action: "cm.order.collect_balance",
+          status: "executed",
+          level: 2,
+          reason: "balance collection fixture",
+          approverId: "owner-1",
+          decisionNote: "approved",
+          decidedAt: "2026-04-01T10:00:00.000Z",
+          expiresAt: "2026-04-02T10:00:00.000Z",
+          params,
+          outcome: { ok: true, detail: { status: 200, body: tc.payload } },
+        },
+      }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const detailedRes = await detailedTool.run({ id: approvalId });
+      const detailedOutcome = parse(detailedRes).outcome;
+      assert.equal(detailedOutcome, tc.expectedOutcome, `${tc.id} (governed detailed): ${tc.description}`);
+
+      // Assert zero discrepancy across all 4 MCP execution paths.
+      assert.equal(governedOutcome, directOutcome, `${tc.id}: governed vs direct discrepancy`);
+      assert.equal(detailedOutcome, directOutcome, `${tc.id}: detailed vs direct discrepancy`);
+      assert.equal(toolOutcome, directOutcome, `${tc.id}: writeTool vs direct discrepancy`);
+    }
+  });
+
+  test("P1-15: adversarial balance-collection mutations achieve 0 discrepancies across Direct MCP, writeTool, Governed redacted MCP, and Governed detailed MCP", async () => {
+    const approvalId = "00000000-0000-4000-8000-000000000996";
+    const orderUuid = "00000000-0000-4000-8000-000000000901";
+    const otherOrderUuid = "00000000-0000-4000-8000-000000000999";
+    const schedUuid = "00000000-0000-4000-8000-000000000501";
+    const otherSchedUuid = "00000000-0000-4000-8000-000000000502";
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+
+    const validBase = () => ({
+      outcome: "paid",
+      schedule: { id: schedUuid, orderId: orderUuid, status: "paid" },
+      order: { id: orderUuid, number: 1042, name: "#1042", gid: "gid://shopify/Order/1042", status: "open", financialStatus: "paid" },
+    });
+
+    const requestVariants: [string, { idOrNumber: string; scheduleId?: string }][] = [
+      ["uuid+sched", { idOrNumber: orderUuid, scheduleId: schedUuid }],
+      ["uuid-only", { idOrNumber: orderUuid }],
+      ["upper-uuid+sched", { idOrNumber: orderUuid.toUpperCase(), scheduleId: schedUuid }],
+      ["hash-num+sched", { idOrNumber: "#1042", scheduleId: schedUuid }],
+      ["plain-num-only", { idOrNumber: "1042" }],
+      ["gid+sched", { idOrNumber: "gid://shopify/Order/1042", scheduleId: schedUuid }],
+    ];
+
+    const payloadMutators: [string, (base: Record<string, unknown>) => Record<string, unknown>, string | null][] = [
+      ["control", (b) => b, "applied"],
+      ["wrong-order-uuid-and-number", (b) => ({ ...b, schedule: { id: schedUuid, status: "paid" }, order: { id: otherOrderUuid, number: 2099, name: "#2099", gid: "gid://shopify/Order/2099", status: "open", financialStatus: "paid" } }), "uncertain"],
+      ["nested-wrong-order-uuid", (b) => ({ ...b, data: { order: { id: otherOrderUuid, number: 2099, status: "open", financialStatus: "paid" } } }), "uncertain"],
+      ["schedule-wrong-orderId", (b) => ({ ...b, schedule: { id: schedUuid, orderId: otherOrderUuid, status: "paid" } }), "uncertain"],
+      ["top-wrong-orderId", (b) => ({ ...b, orderId: otherOrderUuid }), "uncertain"],
+      ["top-wrong-orderNumber", (b) => ({ ...b, orderNumber: 2099 }), "uncertain"],
+      ["approvalId-root", (b) => ({ ...b, approvalId: "appr_mut_1" }), "needs_approval"],
+      ["approvalRequired-root", (b) => ({ ...b, approvalRequired: true }), "needs_approval"],
+      ["requiresApproval-root", (b) => ({ ...b, requiresApproval: true }), "needs_approval"],
+      ["approvalId-nested-data", (b) => ({ ...b, data: { approvalId: "appr_mut_2" } }), "needs_approval"],
+      ["approval-obj-id-pending", (b) => ({ ...b, approval: { id: "appr_mut_3", status: "pending" } }), "needs_approval"],
+      ["approval-obj-pending", (b) => ({ ...b, approval: { status: "pending" } }), "needs_approval"],
+      ["status-needs-approval", (b) => ({ ...b, status: "needs_approval" }), "needs_approval"],
+      ["nested-schedule-due", (b) => ({ ...b, data: { paymentSchedules: [{ id: schedUuid, status: "due" }] } }), "uncertain"],
+      ["wrong-schedule-paid", (b) => ({ ...b, schedule: { id: otherSchedUuid, orderId: orderUuid, status: "paid" } }), null],
+      ["outcome-declined", (b) => ({ ...b, outcome: "declined" }), "refused"],
+      ["outcome-processing", (b) => ({ ...b, outcome: "processing" }), "pending"],
+      ["unknown-flag", (b) => ({ ...b, unknown: true }), "uncertain"],
+      ["nested-error", (b) => ({ ...b, data: { userErrors: [{ message: "declined" }] } }), "refused"],
+    ];
+
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const balanceOrderRefManifest = {
+      ...manifest,
+      writes: manifest.writes.map((w) =>
+        w.tool === "cm_order_collect_balance"
+          ? {
+              ...w,
+              inputSchema: {
+                ...w.inputSchema,
+                properties: {
+                  ...w.inputSchema.properties,
+                  idOrNumber: { type: "string" },
+                },
+              },
+            }
+          : w,
+      ),
+    };
+
+    const discrepancies: string[] = [];
+    let count = 0;
+    for (const [reqLabel, req] of requestVariants) {
+      for (const [mutLabel, mutate, expectedFixed] of payloadMutators) {
+        count++;
+        const payload = mutate(validBase());
+        const label = `${reqLabel}::${mutLabel}`;
+        const directRes = classifyWriteAnswer(
+          engine,
+          "cm.order.collect_balance",
+          { status: 200, body: payload, governanceRequest: null },
+          `bal-mut-${count}`,
+          req,
+        );
+        const directOutcome = String(parse(directRes).outcome);
+
+        const toolManifest = uuidPattern.test(req.idOrNumber) ? manifest : balanceOrderRefManifest;
+        const collectTool = buildTools(
+          toolManifest,
+          engineClient(config, (async () => Response.json(payload, { status: 200 })) as typeof fetch),
+        ).byName.get("cm_order_collect_balance")!;
+        const toolOutcome = String(parse(await collectTool.run({ ...req, idempotencyKey: `bal-tool-mut-${count}` })).outcome);
+
+        const redactedApproval = redactPersonal(viewOf({
+          id: approvalId,
+          orgId: ORG,
+          action: "cm.order.collect_balance",
+          params: req,
+          paramsSha256: "0".repeat(64),
+          movesMoney: true,
+          level: 2,
+          reason: "balance mutation audit",
+          requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+          idempotencyKey: `idem-bal-mut-${count}`,
+          status: "executed",
+          executor: "commerce",
+          approval: "person",
+          approverId: "owner-1",
+          decisionNote: "approved",
+          decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+          outcome: { ok: true, detail: { status: 200, body: payload } },
+          createdAt: new Date("2026-04-01T09:59:00.000Z"),
+          expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+          claimedAt: null,
+          firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+          baseRequestId: null,
+        }));
+        const govTool = toolWith((async () => Response.json({ approval: redactedApproval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+        const govOutcome = String(parse(await govTool.run({ id: approvalId })).outcome);
+
+        const detailedTool = toolWith((async () => Response.json({
+          approval: {
+            id: approvalId,
+            action: "cm.order.collect_balance",
+            status: "executed",
+            level: 2,
+            reason: "balance mutation audit",
+            approverId: "owner-1",
+            decisionNote: "approved",
+            decidedAt: "2026-04-01T10:00:00.000Z",
+            expiresAt: "2026-04-02T09:59:00.000Z",
+            params: req,
+            outcome: { ok: true, detail: { status: 200, body: payload } },
+          },
+        }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+        const detailedOutcome = String(parse(await detailedTool.run({ id: approvalId })).outcome);
+
+        const expected = expectedFixed ?? (req.scheduleId ? "uncertain" : "applied");
+        if (
+          directOutcome !== expected
+          || toolOutcome !== expected
+          || govOutcome !== expected
+          || detailedOutcome !== expected
+        ) {
+          discrepancies.push(
+            `${label}: expected=${expected} direct=${directOutcome} tool=${toolOutcome} gov=${govOutcome} detailed=${detailedOutcome}`,
+          );
+        }
+      }
+    }
+    assert.ok(count >= 100);
+    assert.deepEqual(discrepancies, [], `balance mutation discrepancies:\n${discrepancies.join("\n")}`);
+  });
+
+  test("P1-16: 2,500+ adversarial reconciliation mutations achieve 0 discrepancies across Server, Governance, CLI, Direct MCP, and Governed MCP", async (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail("shared reconciliation fixtures missing");
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: {
+        id: string;
+        expectValid: boolean;
+        payload: Record<string, unknown>;
+      }[];
+    };
+    const validBases = fixtures.resolveResponseCases.filter((tc) => tc.expectValid);
+    assert.ok(validBases.length >= 28, `expected >= 28 valid base fixtures, got ${validBases.length}`);
+
+    const flipCase = (s: string): string =>
+      s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase();
+    const titleCase = (s: string): string =>
+      s.length > 0 ? s[0]!.toUpperCase() + s.slice(1).toLowerCase() : s;
+
+    const approvalId = "00000000-0000-4000-8000-000000000997";
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const knownResolutions = new Set(["confirm", "refund_or_void", "bind_candidate", "mark_failed"]);
+
+    let totalMutations = 0;
+    const discrepancies: string[] = [];
+
+    const checkAllPaths = async (
+      label: string,
+      payload: Record<string, unknown>,
+      reqOpId: string,
+      reqResolution: string,
+    ) => {
+      totalMutations++;
+      const expectedIdentity = { operationId: reqOpId, resolution: reqResolution };
+
+      // Path 1: Server contract validator
+      const serverRes = validateReconciliationResolveResponse(payload, expectedIdentity);
+      const serverValid = serverRes.ok;
+
+      // Path 2: CLI wire-contract parser
+      let cliValid = true;
+      try {
+        parseCliReconciliationResolveResponse(payload, 200, undefined, expectedIdentity);
+      } catch {
+        cliValid = false;
+      }
+
+      // Path 3: Direct MCP classifier
+      const directRes = classifyWriteAnswer(
+        engine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: payload, governanceRequest: null },
+        `mut-${totalMutations}`,
+        expectedIdentity,
+      );
+      const directOutcome = String(parse(directRes).outcome);
+
+      // Path 4a: Governance viewOf -> redactPersonal -> Governed redacted MCP
+      const params: GovRequest["params"] = { operationId: reqOpId, resolution: reqResolution, reason: "mutation audit" };
+      const view = viewOf({
+        id: approvalId,
+        orgId: ORG,
+        action: "cm.payment.reconciliation_resolve",
+        params,
+        paramsSha256: "0".repeat(64),
+        movesMoney: true,
+        level: 1,
+        reason: "mutation audit",
+        requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+        idempotencyKey: `idem-mut-${totalMutations}`,
+        status: "executed",
+        executor: "commerce",
+        approval: "person",
+        approverId: "owner-1",
+        decisionNote: "approved",
+        decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+        outcome: { ok: true, detail: { status: 200, body: payload } },
+        createdAt: new Date("2026-04-01T09:59:00.000Z"),
+        expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+        claimedAt: null,
+        firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+        baseRequestId: null,
+      });
+      const redactedApproval = redactPersonal(view) as { outcome: { summary?: { contractValid?: boolean } } };
+      const govValid = redactedApproval.outcome?.summary?.contractValid === true;
+      const govTool = toolWith((async () => Response.json({ approval: redactedApproval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const govRedactedRes = await govTool.run({ id: approvalId });
+      const govRedactedOutcome = String(parse(govRedactedRes).outcome);
+
+      // Path 4b: Governed detailed MCP
+      const detailedTool = toolWith((async () => Response.json({
+        approval: {
+          id: approvalId,
+          action: "cm.payment.reconciliation_resolve",
+          status: "executed",
+          level: 1,
+          reason: "mutation audit",
+          approverId: "owner-1",
+          decisionNote: "approved",
+          decidedAt: "2026-04-01T10:00:00.000Z",
+          expiresAt: "2026-04-02T09:59:00.000Z",
+          params,
+          outcome: { ok: true, detail: { status: 200, body: payload } },
+        },
+      }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const govDetailedRes = await detailedTool.run({ id: approvalId });
+      const govDetailedOutcome = String(parse(govDetailedRes).outcome);
+
+      const expectedMcpOutcome = serverValid
+        ? payload.resolved === true
+          ? "applied"
+          : payload.resolutionStatus === "provider_failed"
+            ? "refused"
+            : "pending"
+        : !serverRes.ok && serverRes.hasEnvelopeError
+          ? "refused"
+          : "uncertain";
+
+      const allValidAgree =
+        serverValid === cliValid
+        && serverValid === govValid;
+      const allMcpAgree =
+        directOutcome === expectedMcpOutcome
+        && govRedactedOutcome === expectedMcpOutcome
+        && govDetailedOutcome === expectedMcpOutcome;
+
+      if (!allValidAgree || !allMcpAgree) {
+        discrepancies.push(
+          `${label}: server=${serverValid} gov=${govValid} cli=${cliValid} `
+          + `direct=${directOutcome} govRedacted=${govRedactedOutcome} govDetailed=${govDetailedOutcome} expectedMcp=${expectedMcpOutcome}`,
+        );
+      }
+    };
+
+    const stringEnumFields = ["operation", "provider", "resolution", "state", "resolutionStatus", "providerStatus", "nextDueAt", "operationId"] as const;
+    const requiredFields = ["ok", "operationId", "resolution", "state", "resolutionStatus", "resolved", "providerStatus", "nextDueAt"] as const;
+    const invalidDates: unknown[] = [
+      "not-a-date",
+      "2027-99-99",
+      "2027-02-30T00:00:00Z",
+      " 2027-01-02T00:00:00Z ",
+      "2027-01-02",
+      12345,
+      "",
+    ];
+    const flagMutations: [string, Record<string, unknown>][] = [
+      ["unknown=true", { unknown: true }],
+      ["uncertain=true", { uncertain: true }],
+      ["failed=true", { failed: true }],
+      ["refused=true", { refused: true }],
+      ["declined=true", { declined: true }],
+      ["rejected=true", { rejected: true }],
+      ["error=true", { error: true }],
+      ["pending=true", { pending: true }],
+      ["approvalId", { approvalId: "appr_1" }],
+      ["approvalRequired=true", { approvalRequired: true }],
+      ["requiresApproval=true", { requiresApproval: true }],
+      ["ok=false", { ok: false }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["error=str", { error: "downstream failure" }],
+      ["errors=arr", { errors: [{ message: "err" }] }],
+      ["userErrors=arr", { userErrors: [{ message: "uerr" }] }],
+      ["errorMessage=str", { errorMessage: "emsg" }],
+      ["failureReason=str", { failureReason: "declined" }],
+    ];
+    const statusOutcomeValues = ["failed", "declined", "pending", "unknown", "error", "processing", "requires_action", "needs_approval"] as const;
+
+    for (const tc of validBases) {
+      const base = tc.payload;
+      const reqOpId = String(base.operationId);
+      const reqResolution = typeof base.resolution === "string" && knownResolutions.has(base.resolution) ? base.resolution : "confirm";
+
+      // 0. Unmutated valid control
+      await checkAllPaths(`${tc.id}::base`, { ...base }, reqOpId, reqResolution);
+
+      // 1. Whitespace padding & case flips on every string/enum token
+      for (const field of stringEnumFields) {
+        const val = base[field];
+        if (typeof val !== "string") continue;
+        await checkAllPaths(`${tc.id}::pad-both:${field}`, { ...base, [field]: ` ${val} ` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::pad-lead:${field}`, { ...base, [field]: ` ${val}` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::pad-trail:${field}`, { ...base, [field]: `${val} ` }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::flip-case:${field}`, { ...base, [field]: flipCase(val) }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::title-case:${field}`, { ...base, [field]: titleCase(val) }, reqOpId, reqResolution);
+      }
+
+      // 2. Wrapped payload variations (data / result / payload with failed, ok=false, pending, clean outer envelopes)
+      for (const wrapKey of ["data", "result", "payload"] as const) {
+        await checkAllPaths(`${tc.id}::wrap-clean:${wrapKey}`, { [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-status-failed:${wrapKey}`, { status: "failed", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-ok-false:${wrapKey}`, { ok: false, [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::wrap-status-pending:${wrapKey}`, { status: "pending", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+      }
+
+      // 3. Invalid nextDueAt variations
+      for (const badDate of invalidDates) {
+        await checkAllPaths(`${tc.id}::bad-nextDueAt:${String(badDate)}`, { ...base, nextDueAt: badDate }, reqOpId, reqResolution);
+      }
+
+      // 4. Contradictory execution flags at root, inside data, and inside result (including nested opposite resolved)
+      for (const [fLabel, patch] of flagMutations) {
+        await checkAllPaths(`${tc.id}::root-flag:${fLabel}`, { ...base, ...patch }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::data-flag:${fLabel}`, { ...base, data: { ...patch } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::result-flag:${fLabel}`, { ...base, result: { ...patch } }, reqOpId, reqResolution);
+      }
+      await checkAllPaths(`${tc.id}::data-opposite-resolved`, { ...base, data: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::result-opposite-resolved`, { ...base, result: { resolved: !base.resolved } }, reqOpId, reqResolution);
+
+      // 5. Contradictory status & outcome strings at root and nested inside data/result
+      for (const st of statusOutcomeValues) {
+        await checkAllPaths(`${tc.id}::root-status:${st}`, { ...base, status: st }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::root-outcome:${st}`, { ...base, outcome: st }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::data-status:${st}`, { ...base, data: { status: st } }, reqOpId, reqResolution);
+        await checkAllPaths(`${tc.id}::result-outcome:${st}`, { ...base, result: { outcome: st } }, reqOpId, reqResolution);
+      }
+
+      // 6. Missing each required field & wrong field types
+      for (const field of requiredFields) {
+        const clone = { ...base };
+        delete clone[field];
+        await checkAllPaths(`${tc.id}::missing:${field}`, clone, reqOpId, reqResolution);
+      }
+      await checkAllPaths(`${tc.id}::wrong-type:ok-str`, { ...base, ok: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:resolved-str`, { ...base, resolved: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:checkoutReleased-str`, { ...base, checkoutReleased: "true" }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:operation-null`, { ...base, operation: null }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:provider-null`, { ...base, provider: null }, reqOpId, reqResolution);
+      await checkAllPaths(`${tc.id}::wrong-type:operationId-num`, { ...base, operationId: 12345 }, reqOpId, reqResolution);
+    }
+
+    assert.ok(totalMutations >= 2500, `expected >= 2500 adversarial mutations, ran ${totalMutations}`);
+    assert.deepEqual(discrepancies, [], `found ${discrepancies.length} discrepancies across ${totalMutations} mutations:\n${discrepancies.slice(0, 20).join("\n")}`);
   });
 });
