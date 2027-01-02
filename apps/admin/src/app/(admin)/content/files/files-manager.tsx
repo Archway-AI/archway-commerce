@@ -18,6 +18,7 @@ import {
   type FileSortKey,
 } from "../../../../lib/files-editor.ts";
 import { relativeDate } from "../../../../lib/relative.ts";
+import { BulkResults, useBulkScope, fileDeleteDescription, selectedFiles, type BulkResult } from "../bulk-results.tsx";
 import { ImageEditorModal } from "./image-editor-modal.tsx";
 
 export function FilesManager({
@@ -43,6 +44,10 @@ export function FilesManager({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editing, setEditing] = useState<AdminFileItem | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+
+  const bulk = useBulkScope();
+  const [result, setResult] = useState<BulkResult | null>(null);
+  const chosen = useMemo(() => selectedFiles(files, selectedIds), [files, selectedIds]);
 
   const visible = useMemo(() => {
     const filtered = sortFiles(filterFiles(files, { q, kind }), sort);
@@ -106,22 +111,20 @@ export function FilesManager({
     setConfirmDelete(false);
     setDeleting(true);
     setFeedback(null);
-    let deleted = 0;
-    const failed: string[] = [];
+    setResult(null);
     try {
-      for (const id of selectedIds) {
-        const res = await callAdminApi(`/files/${encodeURIComponent(id)}`, { method: "DELETE" });
-        if (res.ok) deleted++;
-        else failed.push(id);
-      }
-      setSelectedIds([]);
-      setShowSelectedOnly(false);
-      if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Deleted ${deleted}; ${failed.length} failed.` });
-      } else {
-        setFeedback({ kind: "ok", message: `Deleted ${deleted} ${deleted === 1 ? "file" : "files"}.` });
-      }
-      router.refresh();
+      await bulk.run(
+        "Delete files",
+        chosen,
+        ({ id }) => callAdminApi(`/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
+        (next) => {
+          setResult(next);
+          if (next.interrupted) return;
+          setSelectedIds([]);
+          setShowSelectedOnly(false);
+          router.refresh();
+        },
+      );
     } finally {
       setDeleting(false);
     }
@@ -160,6 +163,7 @@ export function FilesManager({
   return (
     <div className="space-y-4">
       <GovernedFeedback feedback={feedback} />
+      <BulkResults result={result} />
 
       <div
         onDragOver={(e) => {
@@ -454,7 +458,7 @@ export function FilesManager({
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title={`Delete ${selectedIds.length} ${selectedIds.length === 1 ? "file" : "files"}?`}
-        description="This removes the file records from your library."
+        description={fileDeleteDescription(chosen)}
         confirmLabel="Delete files"
         danger
         busy={deleting}

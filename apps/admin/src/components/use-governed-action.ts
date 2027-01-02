@@ -11,8 +11,9 @@
 //   While an outcome is unknown the page is re-read, and only the same request can be sent again; a changed form waits.
 //   A screen that opens and finds an unknown outcome says so (`watch`).
 //   A held request that sending again can never settle has a way out, "Start over", which lets the hold go: when the engine itself refused it and has no
-//   request under the key, when the request is with Base, when the earlier details are gone from the screen, or when the screen can see the order has
-//   moved on so the request cannot be made as sent (`Watch.outcomeShown`). A request that can still be made as sent has none: starting over would make a second.
+//   request under the key, when the request is with Base, when the request ended without proof of what happened (`RunSpec.judge`), when the earlier
+//   details are gone from the screen, or when the screen can see the order has moved on so the request cannot be made as sent (`Watch.outcomeShown`).
+//   A request that can still be made as sent has none: starting over would make a second.
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { ActionFeedback } from "./governed-notice.tsx";
@@ -40,6 +41,11 @@ export type RunSpec = {
    * who retypes the text must not be locked out by a try they cannot see). Default: held in sessionStorage.
    */
   durable?: boolean;
+  /**
+   * For a route whose answers prove less than `classify` reads into them: returns what this answer does prove.
+   * `earlierTry`: a try of this action from before is still open, or waits for approval.
+   */
+  judge?: (answer: Answer, outcome: Outcome, earlierTry: boolean) => Outcome;
 };
 
 /** An action whose unknown outcome this screen reports when it opens: its key prefix, and what to call it ("the refund"). */
@@ -101,9 +107,10 @@ export function useGovernedAction(watch: readonly Watch[] = []) {
     const key = same?.key ?? `${spec.keyPrefix}-${crypto.randomUUID()}`;
     try {
       const answer = await send(() => spec.call(key));
-      const outcome = classify(answer, same?.locked ? { requestId: same.requestId ?? null } : null);
+      const read = classify(answer, same?.locked ? { requestId: same.requestId ?? null } : null);
+      const outcome = answer && spec.judge ? spec.judge(answer, read, same !== null) : read;
       const requestId = answer?.requestId ?? same?.requestId;
-      const found: DeadEnd | undefined = outcome.kind !== "unknown" ? undefined : outcome.why === "unnamed" ? "refused" : outcome.why === "base" ? "base" : undefined;
+      const found: DeadEnd | undefined = outcome.kind !== "unknown" ? undefined : outcome.why === "unnamed" || outcome.ended ? "refused" : outcome.why === "base" ? "base" : undefined;
       // An answer that names the request means the engine has it now (a late arrival got there): sending again settles it, so an earlier dead end no longer holds.
       const deadEnd = found ?? (answer?.requestId ? undefined : same?.deadEnd);
       store.set(spec.keyPrefix, keyAfter(outcome) === "keep"

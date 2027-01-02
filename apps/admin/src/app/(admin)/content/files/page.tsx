@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Metadata } from "next";
 import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
@@ -11,6 +12,11 @@ export const dynamic = "force-dynamic";
 
 export default async function ContentFilesPage() {
   const session = await requireServerSession();
+  // A refresh keeps the last result only for the same store, operator and grants.
+  const { principal } = session;
+  const scope = createHash("sha256").update(JSON.stringify([
+    principal.orgId, principal.consoleStoreId, principal.id, principal.role, principal.scopes,
+  ])).digest("hex");
   const [res, timeZone] = await Promise.all([
     engineOrgFetch<{ files: AdminFileItem[] }>(session, "/files"),
     getShopTimezone(session),
@@ -23,7 +29,7 @@ export default async function ContentFilesPage() {
           Could not load files: {res.error}
         </div>
       )}
-      <FilesManager files={res.ok ? res.data.files : []} timeZone={timeZone} />
+      <FilesManager key={scope} files={res.ok ? res.data.files : []} timeZone={timeZone} />
     </Page>
   );
 }
