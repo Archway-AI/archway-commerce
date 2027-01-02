@@ -98,6 +98,8 @@ export function issuerCountry(card: PaymentMethodNonce) {
   }
 }
 
+export const BRAINTREE_SDK_3DS_LINKAGE_PROVEN = false;
+
 export const authenticationFields = ["threeDSecureAuthenticationId", "acsTransactionId", "dsTransactionId"] as const;
 
 export function authenticationId(info?: ThreeDSecureInfo) {
@@ -316,7 +318,7 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
         }
       },
     },
-    threeDSecureLinkageProven: false,
+    threeDSecureLinkageProven: BRAINTREE_SDK_3DS_LINKAGE_PROVEN,
     findNonce,
     paymentMethodNonce: { find: findNonce },
     clientToken: {

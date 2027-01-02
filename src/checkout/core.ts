@@ -13,6 +13,7 @@ import { parseShipmentRates } from "../cart/delivery-groups.ts";
 import { startPayPal, resumePayPal } from "./paypal.ts";
 import { hostedGateway, startHostedCard } from "./hosted-card.ts";
 import { checkoutGateway, resumeBraintree, settleBraintreeCheckout, startBraintree } from "./braintree.ts";
+import { BRAINTREE_SDK_3DS_LINKAGE_PROVEN } from "../payments/braintree-sdk.ts";
 import { settleGatewayCheckout } from "../payments/gateway-settlement.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { settlementTax } from "../tax/operations.ts";
@@ -85,6 +86,26 @@ export type ConfirmZeroDueOutcome =
   | { kind: "refused"; reason: RefusalReason | "invalid_link"; message: string; orgId?: string; validationErrors?: CheckoutRefused["validationErrors"] }
   | { kind: "paid"; sessionId: string; orgId: string; cartId: string; free?: true; duplicate?: true; successUrl?: string | null; commitMs?: number };
 
+function braintreeScaAllowed(deps: Pick<CheckoutDeps, "braintreeThreeDSecure" | "registry" | "paymentsShop">): boolean {
+  if ((deps.braintreeThreeDSecure ?? "off") === "off") return false;
+  if (BRAINTREE_SDK_3DS_LINKAGE_PROVEN) return true;
+  if (!deps.registry || !deps.paymentsShop) return false;
+  try {
+    for (const gateway of deps.registry(deps.paymentsShop).values()) {
+      if (
+        gateway.route.paymentProvider === "braintree" &&
+        "threeDSecureLinkageProven" in gateway &&
+        gateway.threeDSecureLinkageProven === true
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
  * `browserCompleted`: whether the request comes from the browser that completed the cart's checkout (its cookie, done-cookie.ts). The link of a
  * paid cart opens the order's thank-you page only then; anyone else who holds the link, such as an agent it was handed, gets the paid card.
@@ -129,7 +150,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     const prepared = await prepareCheckoutOrReview(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       reviewZeroDue: input.reviewZeroDue === true,
-      braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
+      braintreeSCA: braintreeScaAllowed(deps),
       modes: checkoutProviderModes(deps, adyen), paypalWallets: deps.paypalWallets,
       ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
