@@ -2442,9 +2442,15 @@ async function runLiveImport(
         rejected: number;
         errors?: { line?: number; message?: string }[];
       };
+      const created = summary.created ?? 0;
+      const updated = summary.updated ?? 0;
+      const unchanged = summary.unchanged ?? 0;
       const skippedStale = summary.skippedStale ?? 0;
       const skippedDeleted = summary.skippedDeleted ?? 0;
-      if (summary.rejected !== 0 || summary.accepted !== batch.length || skippedStale !== 0 || skippedDeleted !== 0) {
+      const accounted = created + updated + unchanged + skippedStale + skippedDeleted;
+      // Reject rejected, deleted/redacted, or unaccounted records immediately.
+      // skippedStale occurs on identical live reruns and must pass Step 7 persisted readback.
+      if (summary.rejected !== 0 || summary.accepted !== batch.length || skippedDeleted !== 0 || accounted !== batch.length) {
         const detail = summary.errors?.[0]?.message ? ` (${summary.errors[0].message})` : "";
         throw new Error(
           `Canonical NDJSON batch rejected, skipped, or incomplete: accepted=${summary.accepted}, expected=${batch.length}, rejected=${summary.rejected}, skippedStale=${skippedStale}, skippedDeleted=${skippedDeleted}${detail}`,

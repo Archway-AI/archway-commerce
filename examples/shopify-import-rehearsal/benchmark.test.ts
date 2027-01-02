@@ -281,7 +281,9 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     | "product-202"
     | "product-500"
     | "ndjson-rejected"
-    | "ndjson-skipped-stale"
+    | "ndjson-skipped-deleted"
+    | "ndjson-skipped-stale-missing"
+    | "ndjson-skipped-stale-diverged"
     | "sku-drift"
     | "stock-drift"
     | "tax-seo-drift"
@@ -390,6 +392,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   let idempotencyLog = new Map<string, { method: string; pathname: string; body: string; status: number; response: string }>();
   let metafieldCalls = 0;
   let collectionMemberCalls = 0;
+  let ndjsonCreatedTotal = 0;
+  let ndjsonSkippedStaleTotal = 0;
 
   const resetStore = () => {
     seq = 0;
@@ -405,6 +409,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     idempotencyLog = new Map();
     metafieldCalls = 0;
     collectionMemberCalls = 0;
+    ndjsonCreatedTotal = 0;
+    ndjsonSkippedStaleTotal = 0;
   };
 
   const server = createServer(async (req, res) => {
@@ -654,26 +660,57 @@ test("live mode writes products, stock, metafields, collections, and canonical N
         }));
         return;
       }
-      if (fault === "ndjson-skipped-stale") {
+      if (fault === "ndjson-skipped-deleted") {
         res.writeHead(200).end(JSON.stringify({
           dryRun: false,
           accepted: lines.length,
           created: lines.length - 1,
           updated: 0,
           unchanged: 0,
-          skippedStale: 1,
+          skippedStale: 0,
+          skippedDeleted: 1,
+          rejected: 0,
+          errors: [],
+        }));
+        return;
+      }
+      if (fault === "ndjson-skipped-stale-missing") {
+        res.writeHead(200).end(JSON.stringify({
+          dryRun: false,
+          accepted: lines.length,
+          created: 0,
+          updated: 0,
+          unchanged: 0,
+          skippedStale: lines.length,
           skippedDeleted: 0,
           rejected: 0,
           errors: [],
         }));
         return;
       }
+      let batchCreated = 0;
+      let batchSkippedStale = 0;
       for (const rawLine of lines) {
         const rec = JSON.parse(rawLine) as Record<string, unknown>;
         if (rec.entity_type === "customer") {
           const email = String(rec.email).toLowerCase();
-          if (customersByEmail.has(email)) continue;
+          if (customersByEmail.has(email)) {
+            batchSkippedStale++;
+            continue;
+          }
           const isFirstCustomer = customersByEmail.size === 0;
+          if (fault === "ndjson-skipped-stale-diverged" && isFirstCustomer) {
+            customersByEmail.set(email, {
+              id: `cust-${++seq}`,
+              email,
+              firstName: "FresherLiveName",
+              lastName: rec.last_name ? String(rec.last_name) : null,
+              acceptsMarketing: Boolean(rec.accepts_email_marketing),
+              redacted: false,
+            });
+            batchSkippedStale++;
+            continue;
+          }
           const acceptsMarketing = fault === "customer-marketing-drift" && isFirstCustomer
             ? !Boolean(rec.accepts_email_marketing)
             : Boolean(rec.accepts_email_marketing);
@@ -685,9 +722,13 @@ test("live mode writes products, stock, metafields, collections, and canonical N
             acceptsMarketing,
             redacted: false,
           });
+          batchCreated++;
         } else if (rec.entity_type === "order") {
           const sourceId = String(rec.external_id);
-          if (ordersBySource.has(sourceId)) continue;
+          if (ordersBySource.has(sourceId)) {
+            batchSkippedStale++;
+            continue;
+          }
           const customerEmail = String(rec.email ?? "").toLowerCase();
           const matchedCustomer = customersByEmail.get(customerEmail) ?? null;
           const payload = rec.payload_json as {
@@ -750,15 +791,18 @@ test("live mode writes products, stock, metafields, collections, and canonical N
           };
           ordersBySource.set(sourceId, order);
           ordersById.set(order.id, order);
+          batchCreated++;
         }
       }
+      ndjsonCreatedTotal += batchCreated;
+      ndjsonSkippedStaleTotal += batchSkippedStale;
       res.writeHead(200).end(JSON.stringify({
         dryRun: false,
-        accepted: lines.length,
-        created: lines.length,
+        accepted: batchCreated + batchSkippedStale,
+        created: batchCreated,
         updated: 0,
         unchanged: 0,
-        skippedStale: 0,
+        skippedStale: batchSkippedStale,
         skippedDeleted: 0,
         rejected: 0,
         errors: [],
@@ -851,8 +895,12 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   assert.equal(okReport.integrity.historyChecksumMatch, true);
   assert.ok(metafieldCalls > 0, "expected PUT /metafields calls for custom.material");
   assert.equal(collectionMemberCalls, okReport.dataset.products, "expected collection membership write per product");
+  assert.equal(ndjsonCreatedTotal, okReport.dataset.customers + okReport.dataset.orders);
+  assert.equal(ndjsonSkippedStaleTotal, 0);
 
-  // 1b. Identical live rerun against the same shop succeeds without HTTP 409 idempotency-key conflicts when collection versions advance.
+  // 1b. Identical live rerun returns skippedStale (matching real canonical-bulk-route), avoids HTTP 409 on collection versions, and passes via full persisted readback.
+  ndjsonCreatedTotal = 0;
+  ndjsonSkippedStaleTotal = 0;
   const rerunReport = await runMigrationBenchmark({
     skus: 25,
     orders: 12,
@@ -866,6 +914,8 @@ test("live mode writes products, stock, metafields, collections, and canonical N
   assert.equal(rerunReport.integrity.passed, true);
   assert.equal(rerunReport.integrity.catalogChecksumMatch, true);
   assert.equal(rerunReport.integrity.historyChecksumMatch, true);
+  assert.equal(ndjsonCreatedTotal, 0, "rerun must not report duplicate records as newly created");
+  assert.equal(ndjsonSkippedStaleTotal, okReport.dataset.customers + okReport.dataset.orders, "rerun must return skippedStale for duplicate records");
 
   // 2. Missing owner key fails closed before any HTTP call.
   await assert.rejects(
@@ -898,7 +948,9 @@ test("live mode writes products, stock, metafields, collections, and canonical N
     ["product-202", /HTTP 202 \(awaiting merchant approval\)/, 2],
     ["product-500", /POST \/products .* HTTP 500/, 2],
     ["ndjson-rejected", /Canonical NDJSON batch rejected, skipped, or incomplete.*invalid currency/, 2],
-    ["ndjson-skipped-stale", /skippedStale=1/, 2],
+    ["ndjson-skipped-deleted", /skippedDeleted=1/, 2],
+    ["ndjson-skipped-stale-missing", /Persisted readback GET \/customers\?email=.*returned missing/, 2],
+    ["ndjson-skipped-stale-diverged", /historyChecksumMatch=false/, 2],
     ["sku-drift", /catalogChecksumMatch=false/, 2],
     ["stock-drift", /catalogChecksumMatch=false/, 2],
     ["tax-seo-drift", /catalogChecksumMatch=false/, 2],
