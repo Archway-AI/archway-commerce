@@ -9,6 +9,7 @@
 import type { ActionName } from "./actions.ts";
 import type { Scope } from "./keys.ts";
 
+export type GovernanceMode = "standalone" | "base" | "action_ledger";
 export type Level = 0 | 1 | 2 | 3;
 export type Role = "owner" | "staff" | "agent";
 
@@ -103,7 +104,7 @@ export class GovernanceError extends Error {
 }
 
 export interface Governance {
-  readonly mode: "standalone" | "base";
+  readonly mode: GovernanceMode;
   /** Would this be allowed? Writes nothing. Never throws: a decider that cannot answer is a `deny` with code `decider_unavailable`. */
   preview(action: string, params: Params, actor: Actor): Promise<Decision>;
   /**

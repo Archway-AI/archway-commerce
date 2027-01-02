@@ -43,7 +43,7 @@ export function governedRoute(rt: GovRuntime, actions: readonly ActionName[], ha
 export function actorFor(rt: GovRuntime, c: Context, deciding = false): Actor {
   const credential: Credential = credentialOf(c);
   if (credential.sharedToken) {
-    if (rt.gov.mode === "base") throw new GovernanceError(403, "shared_token_refused", "this server takes its decisions from Base: use a person's or an agent's key, not the shared admin token");
+    if (rt.gov.mode === "base" || rt.gov.mode === "action_ledger") throw new GovernanceError(403, "shared_token_refused", `this server takes its decisions from ${rt.gov.mode === "action_ledger" ? "Action Ledger" : "Base"}: use a person's or an agent's key, not the shared admin token`);
     if (deciding) throw new GovernanceError(403, "shared_token_refused", "the shared admin token never approves, rejects or executes: use a person's key");
     if (!credential.sharedWrites) throw new GovernanceError(403, "shared_token_refused", "the shared admin token only reads here: use a person's or an agent's key to write");
   }

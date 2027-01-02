@@ -718,7 +718,7 @@ describe("governed admin API", () => {
       logged.length = 0;
       assert.equal(governanceFromEnv({}, t.db).mode, "standalone");
       assert.equal(governanceFromEnv({ ARCHWAY_GOVERNANCE: "standalone" }, t.db).mode, "standalone");
-      assert.throws(() => governanceFromEnv({ ARCHWAY_GOVERNANCE: "Base" }, t.db), /standalone or base/);
+      assert.throws(() => governanceFromEnv({ ARCHWAY_GOVERNANCE: "Base" }, t.db), /standalone, base, or action_ledger/);
       assert.throws(() => governanceFromEnv({ ARCHWAY_GOVERNANCE: "base" }, t.db), /BASE_API_URL and BASE_AGENT_KEY/);
       assert.throws(() => governanceFromEnv({ ARCHWAY_GOVERNANCE: "base", BASE_API_URL: "not a url", BASE_AGENT_KEY: "k" }, t.db), /Invalid URL/);
       const secret = "bak_super_secret_value";

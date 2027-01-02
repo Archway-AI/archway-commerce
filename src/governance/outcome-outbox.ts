@@ -9,7 +9,7 @@ import { logger } from "../ops/log.ts";
 import { paramsDigest } from "./canonical.ts";
 import { checkedOutcome, isRunnable, lockOutcomeCustomers, requireRequest, settleLockedRequest, withCustomerLocks } from "./ledger.ts";
 import { GovernanceError, isUnknownOutcome } from "./port.ts";
-import type { DeliveryResult, GovRequest, Outcome } from "./port.ts";
+import type { DeliveryResult, GovernanceMode, GovRequest, Outcome } from "./port.ts";
 
 const BASE_DELAY_MS = 10_000;
 const MAX_DELAY_MS = 15 * 60_000;
@@ -60,7 +60,7 @@ async function takeClaim(tx: Tx, request: GovRequest, key: ReportKey, outcome: O
   return { orgId: key.orgId, requestId: key.requestId, claimId, outcome, attempts, baseRequestId: request.baseRequestId };
 }
 
-async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date, lease: number): Promise<Finished> {
+async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date, lease: number, mode: GovernanceMode = "base"): Promise<Finished> {
   const failure: SendFailure | null = claim.baseRequestId
     ? await send(claim.baseRequestId, claim.outcome).catch((error): SendFailure => ({ kind: "unavailable", code: "send_failed", message: error instanceof Error ? error.message : String(error) }))
     : { kind: "refused", code: "no_base_request", message: "the request has no Base request id" };
@@ -88,7 +88,7 @@ async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date
     }
 
     const settled = !isUnknownOutcome(checked) && isRunnable(request.status)
-      ? await settleLockedRequest(tx, "base", request, checked) : request;
+      ? await settleLockedRequest(tx, mode, request, checked) : request;
     if (!failure || failure.kind === "already_settled") {
       await tx.update(govOutcomeOutbox).set({ ...cleared, state: "delivered", deliveredAt: at, lastError: failure?.code ?? null }).where(key);
       return { request: settled, status: "delivered" };
@@ -103,13 +103,13 @@ async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date
   }, { orgId: claim.orgId }));
 
   if ("claimId" in finished) {
-    const final = await sendClaim(db, finished, send, now, lease);
+    const final = await sendClaim(db, finished, send, now, lease, mode);
     return { request: final.request, status: final.status };
   }
   return finished;
 }
 
-export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, send: Send, now: () => Date, sendTimeoutMs: number): Promise<GovRequest> {
+export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, send: Send, now: () => Date, sendTimeoutMs: number, mode: GovernanceMode = "base"): Promise<GovRequest> {
   const lease = leaseMs(1, sendTimeoutMs);
   // The customers' rows first, then the request's, as everywhere (an erasure holds a customer until it commits). What is queued, sent to Base and settled is the outcome after the check that the settle
   // makes (`checkedOutcome`): an erasure that committed before this transaction, or ran while it waited, leaves the status and no body.
@@ -128,7 +128,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
         await tx.update(govOutcomeOutbox).set({ outcome, attempts: 0, updatedAt: at, createdAt: at }).where(reportKey(key));
         return current;
       }
-      return unknown ? settleLockedRequest(tx, "base", current, outcome) : current;
+      return unknown ? settleLockedRequest(tx, mode, current, outcome) : current;
     }
     if (priorIsFinal && row.state === "refused") {
       if (paramsDigest(row.outcome as Outcome) !== paramsDigest(outcome)) {
@@ -141,7 +141,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
     if (priorIsFinal && row.state === "delivered") return current;
 
     if (unknown) {
-      const marked = await settleLockedRequest(tx, "base", current, outcome);
+      const marked = await settleLockedRequest(tx, mode, current, outcome);
       if (marked.status !== "outcome_unknown") return marked;
     }
     const toSend = priorIsFinal ? row.outcome as Outcome : outcome;
@@ -149,7 +149,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
     return takeClaim(tx, current, key, toSend, attempts, at, lease);
   }, { orgId: key.orgId }));
   if (!("claimId" in claim)) return claim;
-  const result = await sendClaim(db, claim, send, now, lease);
+  const result = await sendClaim(db, claim, send, now, lease, mode);
   if (result.failure) {
     throw result.failure.error ?? new GovernanceError(409, result.failure.code, result.failure.message);
   }
@@ -157,7 +157,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
 }
 
 /** `sendTimeoutMs` bounds one send. Claim the batch for long enough to reach its last row. */
-export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { orgId?: string; limit?: number; sendTimeoutMs?: number } = {}): Promise<DeliveryResult> {
+export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { orgId?: string; limit?: number; sendTimeoutMs?: number; mode?: GovernanceMode } = {}): Promise<DeliveryResult> {
   const limit = opts.limit ?? DEFAULT_BATCH;
   const sendTimeoutMs = opts.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
   const now = clock();
@@ -185,7 +185,7 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
       return { ...key, outcome, attempts, claimId, baseRequestId: request.baseRequestId };
     }, { orgId: key.orgId });
     if (!claim) continue;
-    const finished = await sendClaim(db, claim, send, clock, leaseMs(1, sendTimeoutMs));
+    const finished = await sendClaim(db, claim, send, clock, leaseMs(1, sendTimeoutMs), opts.mode ?? "base");
     if (finished.status) result[finished.status]++;
   }
   return result;
