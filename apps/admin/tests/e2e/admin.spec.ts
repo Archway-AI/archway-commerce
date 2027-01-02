@@ -142,7 +142,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     }
 
     await page.goto("/discounts");
-    const table = page.getByTestId("index-discounts");
+    const table = page.getByRole("main").getByTestId("index-discounts");
     await expect(table.getByText("BULKA10")).toBeVisible();
 
     // Search narrows the list; a filter chip appears for a select filter.
@@ -170,7 +170,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     // A second staff member does not see the first one's view.
     await signIn(page, fx.keys.staff);
     await page.goto("/discounts");
-    await expect(page.getByTestId("index-discounts").getByRole("tab", { name: "Bulk codes" })).toHaveCount(0);
+    await expect(page.getByRole("main").getByTestId("index-discounts").getByRole("tab", { name: "Bulk codes" })).toHaveCount(0);
     await signIn(page, fx.keys.owner);
 
     // Column picker hides a column.
@@ -504,9 +504,9 @@ test.describe("Archway Commerce Admin E2E", () => {
       if (new URL(request.url()).pathname.endsWith("/section-references")) pickerReads.push(request.url());
     });
     await page.reload();
-    await expect(page.getByText("News from the studio", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("News from the studio", { exact: true })).toBeVisible();
     expect(pickerReads).toHaveLength(0);
-    await page.getByRole("button", { name: "Add section", exact: true }).click();
+    await page.getByRole("main").getByRole("button", { name: "Add section", exact: true }).click();
     await page.getByRole("searchbox", { name: "Search Add section" }).fill("Parcel questions");
     await page.getByRole("button", { name: "Parcel questions", exact: true }).click();
     const faq = page.getByRole("listitem").filter({ has: page.getByText("Parcel questions", { exact: true }) });
@@ -610,16 +610,16 @@ test.describe("Archway Commerce Admin E2E", () => {
     // 4. Analytics, Reports, Keys, Users, Gift cards, Returns.
     await page.goto("/analytics");
     await expect(page.getByRole("heading", { name: "Analytics" })).toBeVisible();
-    await expect(page.getByText("Total sales over time")).toBeVisible();
-    await expect(page.getByText("Total sales breakdown")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Total sales over time")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Total sales breakdown")).toBeVisible();
 
     await page.goto("/reports");
     await expect(page.getByRole("heading", { name: "Reports", exact: true, level: 1 })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Sales by product" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Sales over time" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Sales by discount" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Orders over time" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Inventory value" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Sales by product" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Sales over time" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Sales by discount" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Orders over time" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Inventory value" })).toBeVisible();
 
     await page.goto("/keys");
     await expect(page.getByRole("heading", { name: "API and agent keys", exact: true, level: 1 })).toBeVisible();
