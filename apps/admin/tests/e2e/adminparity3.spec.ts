@@ -142,13 +142,15 @@ test.describe("ADMINPARITY3 item 20: shared dialogs, menus and keyboard", () => 
       const menu = page.getByRole("menu");
       await expect(menu).toBeVisible();
       await inViewport(page, menu);
-      // Radix focuses the menu or its first item on a keyboard open; ArrowDown then moves between items.
+      // Radix focuses the menu or its first item asynchronously after keyboard open; wait for focus inside the menu before ArrowDown.
+      await expect.poll(() => menu.evaluate((el) => el.contains(document.activeElement))).toBe(true);
       await page.keyboard.press("ArrowDown");
+      await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
       const first = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
-      expect(await page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
+      expect(first.length).toBeGreaterThan(0);
       await page.keyboard.press("ArrowDown");
-      expect(await page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
-      expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "")).not.toBe(first);
+      await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
+      await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? "")).not.toBe(first);
       await page.screenshot({ path: path.join(SHOTS_DIR, `20-more-actions-menu-${w}.png`) });
       await page.keyboard.press("Escape");
       await expect(menu).toBeHidden();

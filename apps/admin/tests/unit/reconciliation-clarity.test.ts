@@ -527,6 +527,10 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     async (resolutionStatus, state, providerStatus, nextDueAt, checkoutReleased) => {
       hooks.reset();
       hooks.active = true;
+      const testOp: ReconciliationItem =
+        resolutionStatus === "checkout_release_pending"
+          ? { ...UNRESOLVED_OP, kind: "confirm" }
+          : UNRESOLVED_OP;
       const calls: string[] = [];
       vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
         const method = init?.method ?? "GET";
@@ -534,8 +538,8 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         if (method === "POST") {
           return Response.json({
             ok: true,
-            operationId: UNRESOLVED_OP.operationId,
-            provider: UNRESOLVED_OP.provider,
+            operationId: testOp.operationId,
+            provider: testOp.provider,
             resolution: resolutionStatus === "checkout_release_pending" ? "refund_or_void" : "confirm",
             state,
             resolutionStatus,
@@ -550,7 +554,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         return Response.json({
           items: [
             {
-              ...UNRESOLVED_OP,
+              ...testOp,
               state: resolutionStatus === "provider_failed" ? "needs_manual_resolution" : "reconciling",
               reason: resolutionStatus,
             },
@@ -568,7 +572,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
       const render = () => {
         hooks.begin();
         return ReconciliationQueue({
-          initialItems: [UNRESOLVED_OP],
+          initialItems: [testOp],
           initialCounts: { total: 1, reconciling: 0, needsManualResolution: 0, unknown: 1 },
           timeZone: "UTC",
         });

@@ -119,7 +119,7 @@ test.describe("INV purchase orders", () => {
     await shoot(page, "purchase-orders-receive");
     await dialog.getByRole("button", { name: "Receive items" }).click();
     await expect(page.getByText("Partially received", { exact: true }).first()).toBeVisible();
-    await expect(page.getByText("5 of 14 units received")).toBeVisible();
+    await expect(page.getByRole("main").getByText("5 of 14 units received")).toBeVisible();
     await expect(page.getByRole("row", { name: /Ceramic Mug/ }).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "5");
     const mugMid = await levelOf(dock, "MUG-12");
     expect(mugMid.onHand).toBe(mugBefore.onHand + 5);
@@ -214,9 +214,10 @@ test.describe("INV purchase orders", () => {
   test("a purchase order that does not exist says so, and an empty search shows the empty state", async ({ page }) => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
+    const main = page.getByRole("main");
     await page.goto("/inventory/purchase-orders?q=zzz-no-such-order");
-    await expect(page.getByText("No purchase orders match this view.")).toBeVisible();
+    await expect(main.getByText("No purchase orders match this view.")).toBeVisible();
     await page.goto("/inventory/purchase-orders/01a24efa-0000-7000-8000-000000000000");
-    await expect(page.getByText(/could not be found/i)).toBeVisible();
+    await expect(main.getByText(/could not be found/i)).toBeVisible();
   });
 });

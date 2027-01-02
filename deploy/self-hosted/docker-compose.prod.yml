@@ -20,6 +20,7 @@ services:
       ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:?Set canonical HTTPS ARCHWAY_PUBLIC_URL in .env}"
       ARCHWAY_STOREFRONT_URL: "${ARCHWAY_STOREFRONT_URL:-}"
       STOREFRONT_ORIGIN: "${STOREFRONT_ORIGIN:-}"
+      ARCHWAY_PLATFORM_ADMIN_KEY: "${ARCHWAY_PLATFORM_ADMIN_KEY:-}"
       ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:?Set 32-byte base64 ARCHWAY_SECRETS_KEY in .env}"
       ARCHWAY_WEBHOOK_KEY: "${ARCHWAY_WEBHOOK_KEY:?Set ARCHWAY_WEBHOOK_KEY in .env}"
       ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:?Set 32+ char ARCHWAY_CUSTOMER_SECRET in .env}"
@@ -63,3 +64,12 @@ services:
     environment:
       NODE_ENV: "production"
       CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET in .env}"
+      CRON_HEALTH_FILE: "${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}"
+      CRON_MAX_CONSECUTIVE_FAILURES: "${CRON_MAX_CONSECUTIVE_FAILURES:-3}"
+    healthcheck:
+      test: ["CMD", "node", "scripts/docker-cron.ts", "--check-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      start_interval: 2s
+      retries: 3

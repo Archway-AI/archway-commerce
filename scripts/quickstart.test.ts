@@ -126,6 +126,24 @@ test("validate_compose_env rejects an existing .env with empty Compose secrets o
     assert.equal(filled.status, 0, filled.stderr);
     assert.equal(filled.stderr, "");
 
+    const prebuiltDir = mkdtempSync(join(tmpdir(), "quickstart-prebuilt-validate-"));
+    try {
+      writeFileSync(join(prebuiltDir, ".env"), EXAMPLE_ENV, "utf8");
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.POSTGRES_PASSWORD;
+      delete env.POSTGRES_APP_PASSWORD;
+      delete env.ADMIN_SESSION_SECRET;
+      const prebuiltEmpty = spawnSync(
+        shell,
+        ["-c", 'source "$1" && PREBUILT=1 && validate_compose_env', "_", QUICKSTART_SH],
+        { cwd: prebuiltDir, encoding: "utf8", env },
+      );
+      assert.equal(prebuiltEmpty.status, 1, `${shell}: prebuilt empty .env must fail`);
+      assert.match(prebuiltEmpty.stderr, /mv \.env \.env\.bak && \.\/scripts\/quickstart\.sh --prebuilt/);
+    } finally {
+      rmSync(prebuiltDir, { recursive: true, force: true });
+    }
+
     const fromShell = validateWithQuickstart(shell, EXAMPLE_ENV, {
       POSTGRES_PASSWORD: "x",
       POSTGRES_APP_PASSWORD: "y",
@@ -233,12 +251,18 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
   }
 }
 
-test("quickstart.sh stops before Docker Compose builds when the existing .env has empty passwords", () => {
+test("quickstart.sh stops before Docker Compose builds when the existing .env has empty passwords and preserves --prebuilt in recovery hint", () => {
   const run = runQuickstartWithStubs([], EXAMPLE_ENV);
   assert.equal(run.status, 1, run.stdout + run.stderr);
   assert.match(run.stdout, /Using existing \.env/);
   assert.match(run.stderr, /POSTGRES_PASSWORD/);
+  assert.match(run.stderr, /mv \.env \.env\.bak && \.\/scripts\/quickstart\.sh$/m);
   assert.doesNotMatch(run.calls, /docker compose -f docker-compose\.yml (build|up|exec)/);
+
+  const prebuiltRun = runQuickstartWithStubs(["--prebuilt"], EXAMPLE_ENV);
+  assert.equal(prebuiltRun.status, 1, prebuiltRun.stdout + prebuiltRun.stderr);
+  assert.match(prebuiltRun.stderr, /mv \.env \.env\.bak && \.\/scripts\/quickstart\.sh --prebuilt$/m);
+  assert.doesNotMatch(prebuiltRun.calls, /docker compose -f docker-compose\.prebuilt\.yml (pull|up|exec)/);
 });
 
 test("quickstart.sh probes /health and /ready and prints the day-1 banner", () => {
@@ -255,17 +279,19 @@ test("quickstart.sh probes /health and /ready and prints the day-1 banner", () =
     /Admin GraphQL: +http:\/\/127\.0\.0\.1:4318\/admin\/api\/2026-10\/graphql\.json$/m,
     /Merchant Admin: +http:\/\/127\.0\.0\.1:3713\/sign-in$/m,
     new RegExp(`Demo owner key: +${OWNER_KEY}$`, "m"),
-    /ARCHWAY_OWNER_KEY/,
-    /1\. node examples\/tour\.ts +.*5-second zero-key end-to-end order tour/m,
-    /2\. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor$/m,
+    new RegExp(`^  export ARCHWAY_OWNER_KEY='${OWNER_KEY}'$`, "m"),
+    /1\. node examples\/tour\.ts +.*end-to-end \$0 order \+ Admin GraphQL verification/m,
+    /docker compose exec -T -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+    /2\. pnpm install --frozen-lockfile && pnpm doctor --demo$/m,
     /3\. node examples\/storefront-graphql\/cart-checkout\.ts$/m,
     /4\. \.\/scripts\/quickstart\.sh --mcp /m,
   ]) assert.match(run.stdout, line);
+  assert.doesNotMatch(run.stdout, /ARCHWAY_OWNER_KEY=</, "must not print shell redirection placeholders");
   assert.doesNotMatch(run.stdout, /claude mcp add/);
   assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
 });
 
-test("quickstart.sh --mcp mints an agent key for the demo owner and prints Claude Code and JSON MCP configs", () => {
+test("quickstart.sh --mcp mints an agent key for the demo owner and prints Claude Code, JSON stdio, and Streamable HTTP MCP configs", () => {
   const run = runQuickstartWithStubs(["--mcp"], `${FILLED_ENV}COMMERCE_PORT=4400\n`);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(
@@ -275,11 +301,14 @@ test("quickstart.sh --mcp mints an agent key for the demo owner and prints Claud
   assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4400\/ready$/m);
   const cli = `${run.root}/packages/mcp/src/cli.ts`;
   const expectedNode = execFileSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).trim();
+  assert.match(run.stdout, /over stdio from this checkout/);
   assert.ok(run.stdout.includes("claude mcp add archway-commerce \\\n"), run.stdout);
   assert.ok(run.stdout.includes("--env ARCHWAY_API_URL=http://127.0.0.1:4400 \\\n"));
   assert.ok(run.stdout.includes(`--env ARCHWAY_ORG_ID=${DEMO_ORG} \\\n`));
   assert.ok(run.stdout.includes(`--env ARCHWAY_AGENT_KEY=${AGENT_KEY} \\\n`));
   assert.ok(run.stdout.includes(`-- node ${cli} --toolsets core\n`));
+  assert.ok(run.stdout.includes("Optional Streamable HTTP transport (http://127.0.0.1:4715/mcp"));
+  assert.ok(run.stdout.includes(`ARCHWAY_API_URL=http://127.0.0.1:4400 ARCHWAY_ORG_ID=${DEMO_ORG} ARCHWAY_AGENT_KEY=${AGENT_KEY} \\\n  node ${cli} --http --port 4715 --toolsets core`));
   assert.ok(run.stdout.includes(`node ${cli} --check --toolsets core`));
   assert.match(run.stdout, /4\. Paste the MCP config below/);
 
@@ -332,6 +361,20 @@ test("print_mcp_config escapes JSON strings including control chars, resolves no
       { encoding: "utf8" },
     );
     assert.equal(JSON.parse(encoded), controlInput, `${shell}: json_string control char roundtrip`);
+
+    const sqPlain = execFileSync(
+      shell,
+      ["-c", 'source "$1" && shell_single_quote "$2"', "_", QUICKSTART_SH, "cmk_abc_123"],
+      { encoding: "utf8" },
+    );
+    assert.equal(sqPlain, "'cmk_abc_123'", `${shell}: shell_single_quote plain`);
+
+    const sqQuoted = execFileSync(
+      shell,
+      ["-c", 'source "$1" && eval "v=$(shell_single_quote "$2")" && printf "%s" "$v"', "_", QUICKSTART_SH, "a'b$c"],
+      { encoding: "utf8" },
+    );
+    assert.equal(sqQuoted, "a'b$c", `${shell}: shell_single_quote roundtrip`);
   }
 });
 
@@ -363,14 +406,48 @@ test("quickstart.sh fails with the PostgreSQL hint when /ready returns 503 even 
   }
 });
 
-test("quickstart.sh --prebuilt keeps --prebuilt in the MCP next step", () => {
+test("quickstart.sh --prebuilt keeps --prebuilt in the container tour, MCP, and stop steps", () => {
   const run = runQuickstartWithStubs(["--prebuilt"], FILLED_ENV);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(run.calls, /^docker compose -f docker-compose\.prebuilt\.yml pull$/m);
+  assert.match(run.stdout, new RegExp(`^  export ARCHWAY_OWNER_KEY='${OWNER_KEY}'$`, "m"));
   assert.match(run.stdout, /1\. node examples\/tour\.ts /m);
+  assert.match(
+    run.stdout,
+    /docker compose -f docker-compose\.prebuilt\.yml exec -T -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+  );
+  assert.match(run.stdout, /2\. pnpm install --frozen-lockfile && pnpm doctor --demo$/m);
   assert.match(run.stdout, /4\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
   assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
   assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
+});
+
+test("quickstart.sh includes ARCHWAY_API_URL in host and container tour next-steps when COMMERCE_PORT is customized", () => {
+  const localRun = runQuickstartWithStubs([], `${FILLED_ENV}COMMERCE_PORT=4399\n`);
+  assert.equal(localRun.status, 0, localRun.stdout + localRun.stderr);
+  assert.match(
+    localRun.stdout,
+    /1\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/tour\.ts /m,
+  );
+  assert.match(
+    localRun.stdout,
+    /docker compose exec -T -e ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4318 -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+  );
+  assert.match(
+    localRun.stdout,
+    /3\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/storefront-graphql\/cart-checkout\.ts$/m,
+  );
+
+  const prebuiltRun = runQuickstartWithStubs(["--prebuilt"], `${FILLED_ENV}COMMERCE_PORT=4399\n`);
+  assert.equal(prebuiltRun.status, 0, prebuiltRun.stdout + prebuiltRun.stderr);
+  assert.match(
+    prebuiltRun.stdout,
+    /1\. ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4399 node examples\/tour\.ts /m,
+  );
+  assert.match(
+    prebuiltRun.stdout,
+    /docker compose -f docker-compose\.prebuilt\.yml exec -T -e ARCHWAY_API_URL=http:\/\/127\.0\.0\.1:4318 -e ARCHWAY_OWNER_KEY="\$ARCHWAY_OWNER_KEY" app node examples\/tour\.ts$/m,
+  );
 });
 
 test("node_tour_mode classifies Node 22/23/24/26 versions accurately across bash versions", () => {

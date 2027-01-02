@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -138,5 +138,37 @@ describe("engine / image version", () => {
     assert.ok(compareVersions("0.1.0", "0.1.0-beta.8") > 0);
     assert.ok(compareVersions("v1.2.3", "1.2.3") === 0);
     assert.ok(compareVersions("0.2.0", "0.10.0") < 0);
+  });
+});
+
+describe("node runtime check under --demo Docker stack vs local source dev", () => {
+  const nodeCheckOf = async (o: DoctorOptions) => (await doctor(o)).find((c) => c.name === "node")!;
+
+  test("host Node 22/24 LTS passes with informational ok when --demo probes a running Docker stack", async (t) => {
+    for (const nodeVersion of ["v22.18.0", "v24.11.0"]) {
+      const o = options(t, {
+        ...current(),
+        [`${ENGINE}/api/${API_VERSION}/graphql.json`]: () => Response.json({ data: { shop: { name: "Archway Demo" } } }),
+      }, { demo: true, nodeVersion });
+      writeFileSync(join(o.cwd, ".env"), "POSTGRES_PASSWORD=a\nPOSTGRES_APP_PASSWORD=b\n");
+      const check = await nodeCheckOf(o);
+      assert.equal(check.status, "ok", nodeVersion);
+      assert.match(check.detail, /Node 22\/24 LTS works for the CLI and Docker demo tour; local source development uses Node 26\+/);
+    }
+  });
+
+  test("Node 22/24 LTS still fails without --demo, in host-Node-only DATABASE_URL mode, or on Node 20", async (t) => {
+    const noDemo = await nodeCheckOf(options(t, current(), { demo: false, nodeVersion: "v24.11.0" }));
+    assert.equal(noDemo.status, "fail");
+
+    const hostNode = options(t, current(), { demo: true, nodeVersion: "v24.11.0" });
+    writeFileSync(join(hostNode.cwd, ".env"), "DATABASE_URL=postgres://u:p@db/x\n");
+    assert.equal((await nodeCheckOf(hostNode)).status, "fail");
+
+    const engineDown = await nodeCheckOf(options(t, {}, { demo: true, nodeVersion: "v24.11.0" }));
+    assert.equal(engineDown.status, "fail");
+
+    const node20 = await nodeCheckOf(options(t, current(), { demo: true, nodeVersion: "v20.19.0" }));
+    assert.equal(node20.status, "fail");
   });
 });

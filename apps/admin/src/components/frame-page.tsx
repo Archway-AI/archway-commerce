@@ -4,6 +4,7 @@ import type { ArchwayMenuNotice } from "@archwayai/ui/frame";
 import { createPortal } from "react-dom";
 import { usePathname } from "next/navigation";
 import { createContext, useContext, useLayoutEffect, type ReactNode } from "react";
+import type { SettingsMenuItem } from "../lib/settings-rail.ts";
 
 export type FrameBack = { label: string; href: string };
 export type FramePageState = { pathname: string; hideTabs?: boolean; tabCount?: { id: string; value: number }; title: string; back: FrameBack | undefined };
@@ -20,6 +21,8 @@ type FrameSlots = {
   settingsColumn: HTMLElement | null;
   /** The settings list as its own page, which a phone goes back to. */
   setSettingsHref: (href: string) => void;
+  /** Active Settings menu items so Back to Settings resolves immediately across sibling layouts. */
+  setSettingsItems?: ((items: readonly SettingsMenuItem[]) => void) | undefined;
   /** Null while a Console store cannot be identified. Standalone stores default to false. */
   isShadowStore?: boolean | null | undefined;
   storeStatusLoading?: boolean;

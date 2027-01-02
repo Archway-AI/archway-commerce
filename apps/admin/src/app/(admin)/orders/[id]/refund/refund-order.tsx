@@ -631,6 +631,7 @@ export function RefundOrder({
   ): Promise<{
     status: "settled" | "pending_provider" | "failed" | null;
     refunds?: readonly OrderRefundSummary[];
+    refundTransactions?: readonly OrderRefundTxRef[];
     refundPlans?: readonly OrderRefundPlanRef[];
   } | null> {
     const snap = await fetchLiveOrderSnapshot();
@@ -643,6 +644,7 @@ export function RefundOrder({
     return {
       status: lookupOrderRefundStatus(snap.refunds, effectiveIds),
       refunds: snap.refunds,
+      refundTransactions: snap.refundTransactions,
       refundPlans: snap.refundPlans,
     };
   }
@@ -659,6 +661,7 @@ export function RefundOrder({
         fetchLiveOrderSnapshot(),
       ]);
       if (!approvalRes.ok || !approvalRes.data?.approval) return null;
+      if (approvalRes.data.approval.status === "executed" && !orderSnap) return null;
       return {
         approval: approvalRes.data.approval,
         refunds: orderSnap?.refunds ?? liveRefunds,
@@ -686,6 +689,13 @@ export function RefundOrder({
       if (pendingSingleRefund) {
         for (const id of expandRefundIdsWithPlans(pendingSingleRefund, liveRefundPlans)) currentRefundIds.add(id);
         if (pendingSingleRefund.requestId) currentApprovalIds.add(pendingSingleRefund.requestId);
+      }
+      if (coordinatedRun) {
+        for (const receipt of coordinatedRun.outcome.receipts) {
+          if (receipt.requestId && receipt.approvalStatus !== undefined && receipt.approvalStatus !== null) {
+            currentApprovalIds.add(receipt.requestId);
+          }
+        }
       }
       setTrackedApprovalIds([...currentApprovalIds]);
       setTrackedRefundIds([...currentRefundIds]);

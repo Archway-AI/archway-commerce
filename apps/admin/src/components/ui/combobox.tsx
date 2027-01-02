@@ -60,12 +60,12 @@ export function Combobox({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
-    return options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q) || (o.hint ?? "").toLowerCase().includes(q));
+    return options.filter((o) => (o.label ?? "").toLowerCase().includes(q) || (o.value ?? "").toLowerCase().includes(q) || (o.hint ?? "").toLowerCase().includes(q));
   }, [options, query]);
 
   const currentLabel = options.find((o) => o.value === value)?.label ?? (value || "");
   const trimmedQuery = query.trim();
-  const exactMatch = options.some((o) => o.label.toLowerCase() === trimmedQuery.toLowerCase() || o.value.toLowerCase() === trimmedQuery.toLowerCase());
+  const exactMatch = options.some((o) => (o.label ?? "").toLowerCase() === trimmedQuery.toLowerCase() || (o.value ?? "").toLowerCase() === trimmedQuery.toLowerCase());
 
   function pick(next: string) {
     onChange(next);
@@ -197,7 +197,7 @@ export function MultiCombobox({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
-    return options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase() === q);
+    return options.filter((o) => (o.label ?? "").toLowerCase().includes(q) || (o.value ?? "").toLowerCase() === q);
   }, [options, query]);
 
   function toggle(val: string) {

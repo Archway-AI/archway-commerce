@@ -9,8 +9,22 @@
   "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/packages/mcp#readme",
   "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
   "engines": { "node": ">=26" },
-  "bin": { "archway-commerce-mcp": "./src/cli.ts" },
+  "bin": { "archway-commerce-mcp": "./dist/cli.js" },
+  "exports": {
+    ".": { "types": "./dist/server.d.ts", "import": "./dist/server.js" },
+    "./cli": { "types": "./dist/cli.d.ts", "import": "./dist/cli.js" },
+    "./config": { "types": "./dist/config.d.ts", "import": "./dist/config.js" },
+    "./engine": { "types": "./dist/engine.d.ts", "import": "./dist/engine.js" },
+    "./http": { "types": "./dist/http.d.ts", "import": "./dist/http.js" },
+    "./tools": { "types": "./dist/tools.d.ts", "import": "./dist/tools.js" }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
+    "build": "node scripts/build.ts",
+    "prepack": "node scripts/build.ts",
     "start": "node src/cli.ts",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "node scripts/lint.ts",

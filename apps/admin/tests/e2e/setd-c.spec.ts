@@ -42,9 +42,10 @@ test.describe("Apps, Sales channels, Domains, Events and pixels, Languages", () 
     await expect(page).toHaveTitle(/Apps/);
     await expect(page.getByRole("heading", { name: "Apps and sales channels" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Develop apps" }).first()).toHaveAttribute("href", "/settings/apps/develop");
-    await expect(page.getByText("No apps yet").or(page.getByRole("navigation", { name: "Apps view" }))).toBeVisible();
-    if (await page.getByRole("navigation", { name: "Apps view" }).count()) {
-      await expect(page.getByRole("navigation", { name: "Apps view" }).getByRole("link")).toHaveText(["All", "Installed", "Uninstalled"]);
+    const main = page.getByRole("main");
+    await expect(main.getByText("No apps yet").or(main.getByRole("navigation", { name: "Apps view" }))).toBeVisible();
+    if (await main.getByRole("navigation", { name: "Apps view" }).count()) {
+      await expect(main.getByRole("navigation", { name: "Apps view" }).getByRole("link")).toHaveText(["All", "Installed", "Uninstalled"]);
       await headers(page, ["App", "Actions"]);
     }
     await noSidewaysScroll(page);
@@ -116,18 +117,23 @@ test.describe("Apps, Sales channels, Domains, Events and pixels, Languages", () 
     if (await page.getByRole("columnheader").count()) await headers(page, ["App", "Status"]);
   });
 
-  test("Sales channels: the Online Store row with a menu that opens Domains", async ({ page }) => {
+  test("Sales channels: lists Online Store and feed channels with switches and Preferences link", async ({ page }) => {
     await page.goto("/settings/sales-channels");
     await h1(page, "Sales channels");
-    await headers(page, ["App", "Actions"]);
-    const row = page.getByRole("row").filter({ hasText: "Online Store" });
+    const main = page.getByRole("main");
+    await expect(main.getByRole("columnheader")).toHaveText(["Channel", "Products", "Active", "Auto-publish", "Feed"]);
+    const row = main.getByRole("row").filter({ hasText: "Online Store" });
     await expect(row).toContainText("Storefront at ");
-    await expect(page.getByText("not available yet")).toHaveCount(0);
-    await row.getByRole("button", { name: "More actions for Online Store" }).click();
-    await expect(page.getByRole("menuitem", { name: "View domains" })).toHaveAttribute("href", "/settings/domains");
-    await page.getByRole("menuitem", { name: "View domains" }).click();
-    await expect(page).toHaveURL(/\/settings\/domains$/);
-    await h1(page, "Domains");
+    await expect(row.getByRole("switch", { name: "Online Store active" })).toBeChecked();
+    await expect(row.getByRole("switch", { name: "Online Store active" })).toBeDisabled();
+    await expect(row.getByRole("switch", { name: "Online Store auto-publish" })).toBeChecked();
+    await expect(row.getByRole("switch", { name: "Online Store auto-publish" })).toBeDisabled();
+    await expect(main.getByText("not available yet")).toHaveCount(0);
+    await expect(main.getByRole("link", { name: "manage Storefront access token" })).toHaveAttribute("href", "/settings/archway/api-access");
+    await expect(main.getByRole("button", { name: "Add custom channel" })).toBeVisible();
+    await expect(row.getByRole("link", { name: "Preferences", exact: true })).toHaveAttribute("href", "/settings/sales-channels/preferences");
+    await row.getByRole("link", { name: "Preferences", exact: true }).click();
+    await expect(page).toHaveURL(/\/settings\/sales-channels\/preferences$/);
   });
 
   test("Domains: a Domain / Status table with the Primary badge, the store address nested under it, and DNS records", async ({ page }) => {
@@ -147,16 +153,21 @@ test.describe("Apps, Sales channels, Domains, Events and pixels, Languages", () 
   test("Events and pixels: provider consent, custom pixels and browser events", async ({ page }) => {
     await page.goto("/settings/customer-events");
     await h1(page, "Events and pixels");
-    const provider = page.getByRole("region", { name: "Provider pixels", exact: true });
-    await expect(provider.getByRole("columnheader")).toHaveText(["Pixels", "Status", "Data"]);
-    const row = page.getByRole("row").filter({ hasText: "Archway pixel" });
+    const pixels = page.getByRole("region", { name: "Provider pixels", exact: true });
+    await expect(pixels.getByRole("columnheader")).toHaveText(["Pixels", "Status", "Data"]);
+    const row = pixels.getByRole("row").filter({ hasText: "Archway pixel" });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("Connected");
     await expect(row).toContainText("Needs analytics consent");
     await expect(row).toContainText("events in the last 7 days");
-    await expect(page.getByRole("region", { name: "Custom pixels", exact: true })).toContainText("Only an owner can add or change a pixel");
+    const customPixels = page.getByRole("region", { name: "Custom pixels", exact: true });
+    await expect(customPixels.getByRole("heading", { name: "Custom pixels", level: 2 })).toBeVisible();
+    await expect(customPixels.getByRole("link", { name: "Add custom pixel" })).toHaveAttribute("href", "/settings/customer-events/pixels/new");
+    await expect(customPixels).toContainText("Only an owner can add or change a pixel");
+    await expect(page.getByRole("heading", { name: "Events from the browser, last 7 days" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Browser events, last 7 days", exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Browser events, last 7 days", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "About Provider pixels" }).click();
+    await pixels.getByRole("button", { name: "About Provider pixels" }).click();
     await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
     await noSidewaysScroll(page);
   });

@@ -55,9 +55,9 @@ test.describe("Archway Commerce settings", () => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings");
     const nav = page.getByRole("navigation", { name: "Settings", exact: true });
-    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Partner billing", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Sales channels", "Domains", "Events and pixels", "Notifications", "Custom fields", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2
+    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Bulk operations", "Sales channels", "Domains", "Events and pixels", "Notifications", "Custom fields", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2; Partner billing hidden in standalone mode (5d1e1611)
     await expect(nav.getByRole("link")).toHaveText([
-      "Back to admin", ...storeLinks, ...PAGES.map(([, title]) => title), "Approvals", "Storefront filters",
+      "Back to admin", ...storeLinks, ...PAGES.map(([, title]) => title), "Approvals", "Storefront filters", "Search and discovery",
     ]);
     const archway = nav.locator("#archway-commerce");
     await expect(archway.getByRole("heading", { name: "Archway Commerce" })).toBeVisible();
@@ -78,8 +78,11 @@ test.describe("Archway Commerce settings", () => {
   test("Payments shows capture settings and links to provider credentials", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/payments");
-    await expect(page.getByText(/Automatically at checkout/)).toBeVisible();
-    await expect(page.getByLabel("Secret key")).toHaveCount(0);
+    const main = page.getByRole("main");
+    const capture = main.getByLabel("Payment capture method");
+    await expect(capture).toHaveValue("automatic");
+    await expect(capture.locator("option:checked")).toHaveText("Automatically at checkout");
+    await expect(main.getByLabel("Secret key")).toHaveCount(0);
     await page.getByRole("link", { name: "Manage payment provider credentials" }).click();
     await expect(page).toHaveURL(/\/settings\/archway\/payment-provider$/);
     await shoot(page, "payments");
@@ -88,22 +91,24 @@ test.describe("Archway Commerce settings", () => {
   test("Payment provider credentials: a key is only Set or Not set, and replacing it never shows it", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/payment-provider");
-    await expect(page.getByText("Test", { exact: true }).first()).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("region", { name: "Provider readiness" }).getByText("Test mode", { exact: true })).toBeVisible();
     const secret = "sk_test_e2e" + "z".repeat(16);
-    await page.getByRole("button", { name: "Replace secret key" }).click();
-    await page.getByLabel("Secret key").fill(secret);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await main.getByRole("button", { name: "Replace secret key" }).click();
+    await main.getByLabel("Secret key").fill(secret);
+    await main.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "stored encrypted" })).toBeVisible();
     expect(await page.content()).not.toContain(secret);
     await page.reload();
-    await expect(page.getByRole("button", { name: "Replace secret key" })).toBeVisible();
+    await expect(main.getByRole("button", { name: "Replace secret key" })).toBeVisible();
     expect(await page.content()).not.toContain(secret);
   });
 
   test("a private key in the publishable field is masked and refused, then a public key saves", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/payment-provider");
-    const field = page.getByLabel("Publishable key", { exact: true });
+    const main = page.getByRole("main");
+    const field = main.getByLabel("Publishable key", { exact: true });
     const save = page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save" });
     const invalid = "rk_" + crypto.randomUUID();
     await field.fill(invalid);
@@ -125,19 +130,21 @@ test.describe("Archway Commerce settings", () => {
     // The seed stores a number in serverEvents.tiktokPixelCode (scripts/e2e-setx-engine.mjs): not text, so the engine reads it as unset.
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/server-events");
-    await expect(page.getByLabel("Pixel code", { exact: true })).toHaveValue("");
-    await expect(page.getByText("Not in use: invalid")).toHaveCount(1);
-    await expect(page.getByText("The engine ignores the stored value")).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByLabel("Pixel code", { exact: true })).toHaveValue("");
+    await expect(main.getByText("Not in use: invalid")).toHaveCount(1);
+    await expect(main.getByText("The engine ignores the stored value")).toBeVisible();
     await page.goto("/settings/archway/media");
-    await expect(page.getByText("Not in use")).toHaveCount(0);
+    await expect(main.getByText("Not in use")).toHaveCount(0);
   });
 
   test("Media: a choice saves through the save bar, and Test connection answers in plain words", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/media");
-    await page.getByRole("button", { name: "Test connection" }).click();
+    const main = page.getByRole("main");
+    await main.getByRole("button", { name: "Test connection" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Connected" })).toBeVisible();
-    const storage = page.locator("select").first();
+    const storage = main.locator("select").first();
     const current = await storage.inputValue();
     const options = await storage.locator("option").evaluateAll((els) => els.map((e) => (e as HTMLOptionElement).value).filter(Boolean));
     // The database outlives a run: pick a value other than the saved one, or the page has nothing to save the second time.
@@ -148,18 +155,19 @@ test.describe("Archway Commerce settings", () => {
     await bar.getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Saved" })).toBeVisible();
     await page.reload();
-    await expect(page.locator("select").first()).toHaveValue(choice);
+    await expect(main.locator("select").first()).toHaveValue(choice);
   });
 
   test("Email delivery shows log-only delivery for a store without an email service", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     const cleared = await page.request.patch("/api/admin/settings", {
-      headers: { "idempotency-key": crypto.randomUUID() },
+      headers: { origin: new URL(page.url()).origin, "idempotency-key": crypto.randomUUID() },
       data: { email: { provider: null } },
     });
     expect(cleared.status()).toBe(200);
     await page.goto("/settings/archway/email");
-    const service = page.getByLabel("Service", { exact: true });
+    const main = page.getByRole("main");
+    const service = main.getByLabel("Service", { exact: true });
     await expect(service).toHaveValue("log");
     await expect(service.locator('option[value=""]')).toHaveCount(0);
     await expect(service.locator("option:checked")).toHaveText(/don't send/i);
@@ -169,7 +177,7 @@ test.describe("Archway Commerce settings", () => {
     await page.reload();
     await expect(service).toHaveValue("resend");
     const legacy = await page.request.patch("/api/admin/settings", {
-      headers: { "idempotency-key": crypto.randomUUID() }, data: { email: { provider: " Resend " } },
+      headers: { origin: new URL(page.url()).origin, "idempotency-key": crypto.randomUUID() }, data: { email: { provider: " Resend " } },
     });
     expect(legacy.status()).toBe(200);
     await page.reload();
@@ -179,8 +187,9 @@ test.describe("Archway Commerce settings", () => {
   test("Email delivery: Send test goes to the sender and says so", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/email");
-    await expect(page.getByText("orders@archwaygoods.example").first()).toBeVisible();
-    await page.getByRole("button", { name: "Send test email" }).click();
+    const main = page.getByRole("main");
+    await expect(main.getByText("orders@archwaygoods.example").first()).toBeVisible();
+    await main.getByRole("button", { name: "Send test email" }).click();
     await expect(page.getByRole("status").filter({ hasText: /Test email sent to or\*\*\*@archwaygoods\.example/ })).toBeVisible();
     await nothingLeaks(page);
   });
@@ -189,10 +198,11 @@ test.describe("Archway Commerce settings", () => {
     const fx = fixture();
     await signIn(page, fx.keys.staff);
     await page.goto("/settings/archway/payment-provider");
+    const main = page.getByRole("main");
     const secret = "sk_test_staff" + "q".repeat(16);
-    await page.getByRole("button", { name: /(Replace|Add) secret key/ }).click();
-    await page.getByLabel("Secret key").fill(secret);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await main.getByRole("button", { name: /(Replace|Add) secret key/ }).click();
+    await main.getByLabel("Secret key").fill(secret);
+    await main.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "Needs approval from an owner" })).toBeVisible();
     expect(await page.content()).not.toContain(secret);
     await nothingLeaks(page);
@@ -201,7 +211,10 @@ test.describe("Archway Commerce settings", () => {
     await page.goto("/settings/archway/media");
     await expect(page.getByRole("alert").filter({ hasText: "Agent credentials cannot open store settings" })).toBeVisible();
     expect((await page.request.get("/api/admin/settings-pages")).status()).toBe(403);
-    expect((await page.request.post("/api/admin/settings-pages/email/test-send", { data: {} })).status()).toBe(403);
+    expect((await page.request.post("/api/admin/settings-pages/email/test-send", {
+      headers: { origin: new URL(page.url()).origin },
+      data: {},
+    })).status()).toBe(403);
   });
 
   for (const kind of ["smtp", "webhook"] as const) {
@@ -209,8 +222,9 @@ test.describe("Archway Commerce settings", () => {
       await signIn(page, fixture().keys.owner);
       const smtp = kind === "smtp";
       await page.goto(`/settings/archway/${smtp ? "email" : "hosting"}`);
-      if (smtp) await page.getByLabel("Service", { exact: true }).selectOption("smtp");
-      const address = page.getByLabel(smtp ? "Host" : "Revalidation webhook URL", { exact: true });
+      const main = page.getByRole("main");
+      if (smtp) await main.getByLabel("Service", { exact: true }).selectOption("smtp");
+      const address = main.getByLabel(smtp ? "Host" : "Revalidation webhook URL", { exact: true });
       const label = smtp ? "Password" : "Deployment protection bypass";
       const save = async () => {
         await page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save" }).click();
@@ -221,20 +235,20 @@ test.describe("Archway Commerce settings", () => {
         const host = `mail-${crypto.randomUUID()}.example`;
         const endpoint = smtp ? host : `https://${host}/revalidate`;
         const replace = async () => {
-          await page.getByRole("button", { name: `${edit === "add" ? "Add" : "Replace"} ${label.toLowerCase()}` }).click();
-          await page.getByLabel(label, { exact: true }).fill(crypto.randomUUID());
+          await main.getByRole("button", { name: `${edit === "add" ? "Add" : "Replace"} ${label.toLowerCase()}` }).click();
+          await main.getByLabel(label, { exact: true }).fill(crypto.randomUUID());
         };
         if (edit === "secret first") await replace();
         await address.fill(endpoint);
-        if (smtp) await page.getByLabel("User name").fill("operator");
+        if (smtp) await main.getByLabel("User name").fill("operator");
         if (edit !== "secret first") await replace();
         await save();
         await expect(address).toHaveValue(endpoint);
-        await expect(page.getByRole("button", { name: `Replace ${label.toLowerCase()}` })).toBeVisible();
+        await expect(main.getByRole("button", { name: `Replace ${label.toLowerCase()}` })).toBeVisible();
       }
       await address.fill("");
       await save();
-      await expect(page.getByRole("button", { name: `Add ${label.toLowerCase()}` })).toBeVisible();
+      await expect(main.getByRole("button", { name: `Add ${label.toLowerCase()}` })).toBeVisible();
     });
   }
 

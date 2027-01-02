@@ -44,7 +44,7 @@ jobs:
           for id in $candidates; do
             if gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" | jq -e '
               .jobs as $jobs
-              | ["scope", "admin", "backend-checks", "rust-wasm", "pressure", "gate",
+              | ["scope", "admin", "admin-browser-smoke", "backend-checks", "rust-wasm", "pressure", "gate",
                  (range(1; 9) | "test-shard-" + tostring)]
               | all(.[]; . as $name
                   | [$jobs[] | select(.name == $name)]
@@ -74,6 +74,7 @@ jobs:
       run_backend: ${{ steps.classify.outputs.run_backend }}
       run_pressure: ${{ steps.classify.outputs.run_pressure }}
       run_admin: ${{ steps.classify.outputs.run_admin }}
+      run_admin_browser_smoke: ${{ steps.classify.outputs.run_admin_browser_smoke }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
       history: ${{ steps.history.outputs.jobs }}
     steps:
@@ -252,6 +253,107 @@ jobs:
       - name: API log
         if: failure()
         run: tail -n 100 "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/cart.log" 2>/dev/null || true
+
+  # Fast mandatory Admin browser smoke job against the real engine and disposable Postgres 18.
+  # Runs whenever Admin or backend scope is touched so browser E2E drift cannot accumulate silently.
+  admin-browser-smoke:
+    needs: [dedupe, scope]
+    if: ${{ !cancelled() && needs.dedupe.outputs.skip != 'true' && needs.scope.result == 'success' && needs.scope.outputs.run_admin_browser_smoke != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services: *backend-services
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: dev
+      DATABASE_URL: postgres://postgres:dev@127.0.0.1:5432/commerce_t_ci_admin_smoke
+      ENGINE_PORT: "4751"
+      ADMIN_PORT: "3751"
+      COMMERCE_ENGINE_URL: http://127.0.0.1:4751
+      ADMIN_BASE_URL: http://127.0.0.1:3751
+      NEXT_TELEMETRY_DISABLED: "1"
+      PG_DIRECT: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - *postgres-client
+      - *setup-pnpm
+      - *setup-node-with-cache
+
+      - run: pnpm install --frozen-lockfile --filter @archway-ai/commerce --filter @archway-ai/commerce-admin...
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium
+        run: pnpm --filter @archway-ai/commerce-admin exec playwright install --with-deps chromium
+
+      - name: Build Admin production bundle
+        run: pnpm --filter @archway-ai/commerce-admin run build
+
+      - name: Run Admin browser smoke suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/admin-browser-smoke"
+          mkdir -p "$work/shots"
+          export E2E_FIXTURE_FILE="$work/fixture.json"
+          export E2E_SHOTS_DIR="$work/shots"
+          export ADMIN_SESSION_SECRET="$(openssl rand -base64 48)"
+          export ADMIN_COOKIE_INSECURE=1
+
+          db_name="$(node apps/admin/scripts/e2e-database-guard.mjs)"
+          sh scripts/db-reset.sh "$db_name"
+
+          engine_pid=""
+          next_pid=""
+          cleanup() {
+            local code=$?
+            if [ -n "$next_pid" ]; then kill "$next_pid" 2>/dev/null || true; wait "$next_pid" 2>/dev/null || true; fi
+            if [ -n "$engine_pid" ]; then kill "$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true; fi
+            rm -f "$E2E_FIXTURE_FILE"
+            if [ "$code" -ne 0 ]; then
+              echo "=== engine.log (last 100 lines) ===" >&2
+              tail -n 100 "$work/engine.log" 2>/dev/null >&2 || true
+              echo "=== next.log (last 100 lines) ===" >&2
+              tail -n 100 "$work/next.log" 2>/dev/null >&2 || true
+            fi
+            exit "$code"
+          }
+          trap cleanup EXIT INT TERM
+
+          node apps/admin/scripts/e2e-engine.mjs > "$work/engine.log" 2>&1 &
+          engine_pid=$!
+          for _ in $(seq 1 120); do
+            if curl -sf "${COMMERCE_ENGINE_URL}/health" >/dev/null 2>&1 && [ -f "$E2E_FIXTURE_FILE" ]; then
+              break
+            fi
+            kill -0 "$engine_pid" 2>/dev/null || { echo "e2e-engine exited early" >&2; exit 1; }
+            sleep 0.5
+          done
+          curl -sf "${COMMERCE_ENGINE_URL}/health" >/dev/null
+          test -f "$E2E_FIXTURE_FILE"
+
+          cp -r apps/admin/.next/static apps/admin/.next/standalone/apps/admin/.next/static
+          (cd apps/admin && HOSTNAME=127.0.0.1 PORT="$ADMIN_PORT" exec node .next/standalone/apps/admin/server.js) > "$work/next.log" 2>&1 &
+          next_pid=$!
+          for _ in $(seq 1 120); do
+            if curl -sf "${ADMIN_BASE_URL}/sign-in" >/dev/null 2>&1; then
+              break
+            fi
+            kill -0 "$next_pid" 2>/dev/null || { echo "admin standalone server exited early" >&2; exit 1; }
+            sleep 0.5
+          done
+          curl -sf "${ADMIN_BASE_URL}/sign-in" >/dev/null
+
+          pnpm --filter @archway-ai/commerce-admin exec playwright test \
+            --config playwright.config.ts \
+            --output "$work/test-results" \
+            tests/e2e/admin.spec.ts \
+            tests/e2e/reconciliation-and-refund-recovery.spec.ts
 
   # Runs the Rust checks once so the test shards do not install rustup: `cargo test` in crates/pricing,
   # crates/function-host, crates/reconciler and crates/taxonomy, then the tests that rebuild each Wasm crate and compare it with the committed file, and the
@@ -461,7 +563,7 @@ jobs:
   test-shard-8: *test-shard
 
   gate:
-    needs: [dedupe, scope, admin, backend-checks, rust-wasm, pressure, test-shard-1, test-shard-2, test-shard-3, test-shard-4, test-shard-5, test-shard-6, test-shard-7, test-shard-8]
+    needs: [dedupe, scope, admin, admin-browser-smoke, backend-checks, rust-wasm, pressure, test-shard-1, test-shard-2, test-shard-3, test-shard-4, test-shard-5, test-shard-6, test-shard-7, test-shard-8]
     if: ${{ always() && needs.dedupe.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -475,11 +577,13 @@ jobs:
             | def check($name; $flag):
                 $jobs[$name].result == (if $flag == "true" then "success" else "skipped" end);
             .scope.result == "success"
-            and ([$flags.run_backend, $flags.run_pressure, $flags.run_rust, $flags.run_admin]
+            and ([$flags.run_backend, $flags.run_pressure, $flags.run_rust, $flags.run_admin, $flags.run_admin_browser_smoke]
                  | all(.[]; . == "true" or ($event == "pull_request" and . == "false")))
             and $flags.run_pressure == $flags.run_backend
+            and $flags.run_admin_browser_smoke == (if $flags.run_admin == "true" or $flags.run_backend == "true" then "true" else "false" end)
             and ($flags.run_backend == "true" or ($flags.run_admin == "true" and $flags.run_rust == "false"))
             and check("admin"; $flags.run_admin)
+            and check("admin-browser-smoke"; $flags.run_admin_browser_smoke)
             and check("backend-checks"; $flags.run_backend)
             and check("pressure"; $flags.run_pressure)
             and check("rust-wasm"; $flags.run_rust)
@@ -499,7 +603,7 @@ jobs:
       - name: Verify shard coverage
         if: needs.scope.outputs.run_backend != 'false'
         run: |
-          shards=$(jq -er 'del(.dedupe, .scope, .admin, ."backend-checks", ."rust-wasm", .pressure) | .[].outputs.shard' <<< "$BACKEND_NEEDS")
+          shards=$(jq -er 'del(.dedupe, .scope, .admin, ."admin-browser-smoke", ."backend-checks", ."rust-wasm", .pressure) | .[].outputs.shard' <<< "$BACKEND_NEEDS")
           mapfile -t specs <<< "$shards"
           node scripts/test.ts --check-shards "${specs[@]}"
 
@@ -527,5 +631,5 @@ jobs:
       # The proof that dedupe reads from the jobs API. It runs, and so succeeds, only for a full run when the trees match. Otherwise it is skipped.
       # Do not rename this step or give it continue-on-error: dedupe looks for a step named `same-tree` with conclusion success.
       - name: same-tree
-        if: github.event_name == 'pull_request' && steps.tree.outputs.same == 'true' && needs.scope.outputs.run_backend == 'true' && needs.scope.outputs.run_rust == 'true' && needs.scope.outputs.run_admin == 'true'
+        if: github.event_name == 'pull_request' && steps.tree.outputs.same == 'true' && needs.scope.outputs.run_backend == 'true' && needs.scope.outputs.run_rust == 'true' && needs.scope.outputs.run_admin == 'true' && needs.scope.outputs.run_admin_browser_smoke == 'true'
         run: echo "The merge tree equals the head tree."

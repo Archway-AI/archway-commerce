@@ -18,11 +18,19 @@ const moneyList = (list: { amount: string; currencyCode: string }[]) => (list.le
 export default async function PayoutsPage() {
   const gate = await settingsSession(metadata.title, { ownerOnly: true });
   if (gate.denied) return gate.denied;
-  const [summary, payouts, payments] = await Promise.all([
+  const [rawSummary, rawPayouts, payments] = await Promise.all([
     financeRead<FinanceSummaryResponse>(gate.session, "summary"),
     financeRead<FinancePayoutListResponse>(gate.session, "payouts", { limit: "5" }),
     engineOrgFetch<PaymentsView>(gate.session, "/payments"),
   ]);
+  // If one parallel finance read won the cold-cache sync lease while the sibling returned busy/stale, re-read the stale one once.
+  const [summary, payouts] =
+    rawSummary.kind === "ok" && rawPayouts.kind === "ok" && rawSummary.data.stale !== rawPayouts.data.stale
+      ? await Promise.all([
+          rawSummary.data.stale ? financeRead<FinanceSummaryResponse>(gate.session, "summary") : Promise.resolve(rawSummary),
+          rawPayouts.data.stale ? financeRead<FinancePayoutListResponse>(gate.session, "payouts", { limit: "5" }) : Promise.resolve(rawPayouts),
+        ])
+      : [rawSummary, rawPayouts];
   if (summary.kind !== "ok" || payouts.kind !== "ok") return <SettingsFrame title={metadata.title}><LoadError what="Payouts" /></SettingsFrame>;
   const connect = payments.ok ? payments.data.connect : undefined;
   const { balance, pendingBalance, nextPayout, configured } = summary.data;

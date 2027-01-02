@@ -4,7 +4,7 @@
 //   EMAIL_FROM                the From header, e.g. `Mock Shop <orders@shop.example>`. resend and smtp refuse to send without it.
 //   EMAIL_ALLOWED_RECIPIENTS  outside production (ARCHWAY_ENV, else VERCEL_ENV), the only addresses mail goes to: a comma list of addresses and `*@domain`
 //   RESEND_API_KEY            for resend
-//   SMTP_HOST, SMTP_PORT, SMTP_SECURITY (starttls|tls), SMTP_USER, SMTP_PASSWORD   for smtp
+//   SMTP_HOST, SMTP_PORT, SMTP_SECURITY (starttls|tls; true/false accepted for SMTP_SECURE compatibility), SMTP_USER, SMTP_PASSWORD   for smtp
 //
 // A bad setting must not take the storefront down, so building the settings never throws. A problem is kept as text and
 // raised as EmailNotConfigured when something tries to send.
@@ -52,6 +52,14 @@ export function recipientAllowed(allowed: string[] | null, address: string): boo
   return allowed.some((entry) => entry === lower || (entry.startsWith("*@") && entry.slice(2) === domain));
 }
 
+/** Normalizes SMTP_SECURITY (accepting boolean true/false from legacy SMTP_SECURE fallbacks). */
+export function normalizeSmtpSecurity(value: string | undefined): "starttls" | "tls" | null {
+  const raw = value?.trim().toLowerCase() || "starttls";
+  if (raw === "tls" || raw === "true") return "tls";
+  if (raw === "starttls" || raw === "false") return "starttls";
+  return null;
+}
+
 /** Returns the transport for EMAIL_PROVIDER, or the reason there is none. */
 function buildTransport(env: ShopSettings["email"]): { transport?: EmailTransport; problem?: string } {
   const provider = (env.provider || "log").trim().toLowerCase();
@@ -61,8 +69,8 @@ function buildTransport(env: ShopSettings["email"]): { transport?: EmailTranspor
   }
   if (provider === "smtp") {
     if (!env.smtpHost) return { problem: "EMAIL_PROVIDER=smtp needs SMTP_HOST" };
-    const security = (env.smtpSecurity || "starttls").trim().toLowerCase();
-    if (security !== "starttls" && security !== "tls") return { problem: "SMTP_SECURITY must be starttls or tls" };
+    const security = normalizeSmtpSecurity(env.smtpSecurity);
+    if (!security) return { problem: "SMTP_SECURITY must be starttls or tls" };
     if (!smtpHostname(env.smtpHost)) return { problem: "SMTP_HOST must be a DNS hostname" };
     const port = env.smtpPort ? Number(env.smtpPort) : undefined;
     if (port !== undefined && !(Number.isInteger(port) && port > 0 && port < 65536)) return { problem: "SMTP_PORT must be a port number" };

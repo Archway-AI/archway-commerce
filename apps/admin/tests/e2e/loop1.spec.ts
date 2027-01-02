@@ -33,7 +33,7 @@ test.describe("LOOP1 order flows", () => {
     const commit = await api(page.request, "post", `/edit-sessions/${session}/commit`, { collectBalance: "payment_link" });
     expect(commit.status, JSON.stringify(commit.json)).toBeLessThan(300);
     await page.goto(`/orders/${order.id}`);
-    await expect(page.getByText(/Amount to collect/)).toBeVisible();
+    await expect(page.getByRole("main").getByText(/Amount to collect/)).toBeVisible();
     await shoot(page, "loop1-order-edited", `/orders/${order.id}`);
   });
 
@@ -118,11 +118,12 @@ test.describe("LOOP1 order flows", () => {
     const commit = await api(page.request, "post", `/edit-sessions/${session}/commit`, { collectBalance: "payment_link" });
     expect(commit.status, JSON.stringify(commit.json)).toBeLessThan(300);
     await page.goto(`/orders/${edited.id}/refund`);
-    await expect(page.getByTestId("items-fenced")).toHaveText("Item refunds and returns are not available on edited or exchanged orders yet. Refund an amount instead.");
-    await expect(page.getByLabel(/^Quantity of .+ to refund$/)).toHaveCount(0);
-    await page.getByLabel("Reason for refund").fill("Goodwill");
-    await page.getByRole("textbox", { name: /available for refund$/ }).first().fill("1.00");
-    await page.getByRole("button", { name: "Refund $1.00" }).click();
+    const main = page.getByRole("main");
+    await expect(main.getByTestId("items-fenced")).toHaveText("Item refunds and returns are not available on edited or exchanged orders yet. Refund an amount instead.");
+    await expect(main.getByLabel(/^Quantity of .+ to refund$/)).toHaveCount(0);
+    await main.getByLabel("Reason for refund").fill("Goodwill");
+    await main.getByRole("textbox", { name: /available for refund$/ }).first().fill("1.00");
+    await main.getByRole("button", { name: "Refund $1.00" }).click();
     await page.getByRole("dialog", { name: "Confirm refund" }).getByRole("button", { name: "Refund $1.00" }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${edited.id}$`));
   });

@@ -47,15 +47,15 @@ Keep the original operation key. Compare the provider payment ID, currency, and 
 Use either Merchant Admin or the CLI with an owner key (`cmk_...`) to resolve stuck provider captures, pending refunds, and ambiguous untagged refunds tracked by `/settings/payments/reconciliation`. Mixed-tax refund split warnings appear separately on `orders.attention_reason` (`TAX_SPLIT_FLAG`).
 
 1. Open Merchant Admin **Settings > Payments > Reconciliation** (`/settings/payments/reconciliation`) to view every open `reconciling`, `needs_manual_resolution`, and `unknown` item with its provider reference ID, captured or refunded minor units, refund candidates, and immutable snapshot.
-2. From the terminal, run the CLI reconciliation commands against the same audited endpoints. Pass `--provider-reference-id` when `--resolution` is `bind_candidate`, and pass `--idempotency-key <key>` when retrying a failed request.
+2. From the terminal, run the CLI reconciliation commands against the same audited endpoints (use `pnpm archway` inside a checkout, or `archway` when `@archway/commerce-cli` is installed on `PATH`). Set `--resolution` to `confirm`, `refund_or_void`, `bind_candidate`, or `mark_failed`. Pass `--provider-reference-id` when `--resolution` is `bind_candidate`, and pass `--idempotency-key "recon-retry-1"` when retrying a failed request.
 
 ```sh
-archway payments reconciliation list --api-url "$ARCHWAY_API_URL" --org-id "$ARCHWAY_ORG_ID"
-archway payments reconciliation resolve \
-  --operation-id <id> \
-  --resolution <confirm|refund_or_void|bind_candidate|mark_failed> \
-  --provider-reference-id <id> \
-  --reason "<text>" \
+pnpm archway payments reconciliation list --api-url "$ARCHWAY_API_URL" --org-id "$ARCHWAY_ORG_ID"
+pnpm archway payments reconciliation resolve \
+  --operation-id "00000000-0000-4000-8000-000000000002" \
+  --resolution "bind_candidate" \
+  --provider-reference-id "re_1234567890" \
+  --reason "Matched provider refund after merchant account verification" \
   --api-url "$ARCHWAY_API_URL" --org-id "$ARCHWAY_ORG_ID"
 ```
 

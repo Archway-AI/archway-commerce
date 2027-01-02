@@ -78,7 +78,7 @@ export function SettingsMenu({
   const pathname = usePathname();
   const params = useSearchParams();
   const phone = usePhoneLayout();
-  const { settingsColumn, setSettingsHref } = useFrameSlots();
+  const { settingsColumn, setSettingsHref, setSettingsItems } = useFrameSlots();
   const route = `${pathname}?${params}`;
   const [filter, setFilter] = useState({ route, text: "" });
   if (filter.route !== route) setFilter({ route, text: "" });
@@ -94,7 +94,10 @@ export function SettingsMenu({
   const railScrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   useFocusHeadingAfterChoice(route);
-  useEffect(() => setSettingsHref(listHref), [setSettingsHref, listHref]);
+  useLayoutEffect(() => {
+    setSettingsItems?.(items);
+    if (!index) setSettingsHref(listHref);
+  }, [index, items, listHref, setSettingsHref, setSettingsItems]);
   const titles = { store: storeName, platform: "Archway Commerce" };
 
   // Preserve the Settings rail scroll position across group, child, and layout transitions (e.g. /users, /approvals).

@@ -13,15 +13,16 @@ test.describe("LOOPFIX order flows", () => {
     const order = await freshPaidOrder(request, fx, 2, "B");
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}/edit`);
+    const main = page.getByRole("main");
     // The page opens an edit session through /api/admin/orders/:id/edit-sessions; the proxy refused it ('Path prefix "edit-sessions" is not allowed').
-    await expect(page.getByText("New total")).toBeVisible();
-    await expect(page.getByText(/is not allowed/)).toHaveCount(0);
-    await page.getByLabel("Add a product").fill("Tee");
-    await page.getByRole("button", { name: /Heavyweight Cotton Tee/ }).first().click();
-    await expect(page.getByText("Amount to collect")).toBeVisible();
-    await page.getByRole("button", { name: "Update order" }).click();
+    await expect(main.getByText("New total")).toBeVisible();
+    await expect(main.getByText(/is not allowed/)).toHaveCount(0);
+    await main.getByLabel("Add a product").fill("Tee");
+    await main.getByRole("button", { name: /Heavyweight Cotton Tee/ }).first().click();
+    await expect(main.getByText("Amount to collect")).toBeVisible();
+    await main.getByRole("button", { name: "Update order" }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
-    await expect(page.getByText(/Amount to collect: /)).toBeVisible();
+    await expect(main.getByText(/Amount to collect: /)).toBeVisible();
     await expect(page.getByRole("button", { name: /payment link/i }).first()).toBeVisible();
     await shoot(page, "loopfix-order-edited", `/orders/${order.id}`);
   });
@@ -38,9 +39,10 @@ test.describe("LOOPFIX order flows", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}`);
+    const main = page.getByRole("main");
     // The card names the shop's default location (the seed calls it Warehouse), not a fixed "Shop location" label.
-    await expect(page.getByTestId("unfulfilled-location")).toHaveText("Warehouse");
-    await page.locator('a[data-archway-action="cm.fulfillment.create"]').first().click();
+    await expect(main.getByTestId("unfulfilled-location")).toHaveText("Warehouse");
+    await main.locator('a[data-archway-action="cm.fulfillment.create"]').first().click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByLabel(/^Quantity to fulfill of/)).toBeVisible();
     await expect(dialog.getByLabel("Location")).toHaveCount(0);
@@ -53,14 +55,14 @@ test.describe("LOOPFIX order flows", () => {
     await expect(dialog.getByText(/Fulfilment recorded/)).toBeVisible();
     await page.goto(`/orders/${order.id}`);
 
-    const card = page.getByTestId("fulfillment-card").first();
+    const card = main.getByTestId("fulfillment-card").first();
     await expect(card.getByRole("link", { name: "1Z999AA10123456784" })).toHaveAttribute("href", /track\.example\.test/);
     await expect(card).toContainText("UPS");
     await expect(card).toContainText("Warehouse");
     await expect(card).not.toContainText("Annex");
     // One unit is still to ship, and the timeline says what shipped, from where, and with whom.
-    await expect(page.getByRole("heading", { name: "Unfulfilled" })).toBeVisible();
-    const timeline = page.getByRole("region", { name: "Timeline" });
+    await expect(main.getByRole("heading", { name: "Unfulfilled" })).toBeVisible();
+    const timeline = main.getByRole("region", { name: "Timeline" });
     await expect(timeline).toContainText(/Fulfilled #\d+-F1/);
     await expect(timeline).toContainText("from Warehouse");
     await expect(timeline).toContainText("UPS 1Z999AA10123456784");
@@ -124,23 +126,24 @@ test.describe("LOOPFIX order flows", () => {
     const draft = await freshDraft(page, fx);
     await page.route("**/api/admin/orders/*/mark-as-paid", (route) => route.abort());
     await page.goto(`/drafts/${draft.id}`);
-    await page.getByRole("button", { name: "Mark as paid" }).click();
-    const alert = page.getByTestId("draft-order-waiting");
+    const main = page.getByRole("main");
+    await main.getByRole("button", { name: "Mark as paid" }).click();
+    const alert = main.getByTestId("draft-order-waiting");
     await expect(alert).toBeVisible();
     await expect(alert).toContainText(/Order #\d+ was created and is waiting for payment\./);
     await expect(alert).not.toContainText("..");
     const open = alert.getByRole("link", { name: /Open order #\d+/ });
     await expect(open).toBeVisible();
     // The draft page now shows what the order says (waiting), never "paid by hand".
-    await expect(page.getByTestId("draft-completed")).toContainText("is waiting for payment");
-    await expect(page.getByTestId("draft-completed")).not.toContainText("paid by hand");
+    await expect(main.getByTestId("draft-completed")).toContainText("is waiting for payment");
+    await expect(main.getByTestId("draft-completed")).not.toContainText("paid by hand");
     await shoot(page, "loopfix-draft-waiting", `/drafts/${draft.id}`);
     // A reload shows the same, from the order.
     await page.unroute("**/api/admin/orders/*/mark-as-paid");
     await page.goto(`/drafts/${draft.id}`);
-    await expect(page.getByTestId("draft-completed")).toContainText(/Order #\d+ was created and is waiting for payment\./);
+    await expect(main.getByTestId("draft-completed")).toContainText(/Order #\d+ was created and is waiting for payment\./);
     // The order page offers Mark as paid for an order that waits for a manual payment and was never edited.
-    await page.getByTestId("draft-completed").getByRole("link", { name: /order/i }).first().click();
+    await main.getByTestId("draft-completed").getByRole("link", { name: /order/i }).first().click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
     await expect(page.getByText("This order was edited")).toHaveCount(0);
     await page.getByRole("button", { name: "Mark as paid" }).click();
@@ -171,12 +174,13 @@ test.describe("LOOPFIX order flows", () => {
   const made = await proxy(page.request, "post", "/draft-orders", { lineItems: [{ variantId: fx.variantBId, quantity: 2 }] });
     expect(made.status, JSON.stringify(made.json)).toBeLessThan(300);
     await page.goto(`/drafts/${idOf(made.json, "draftOrder", "id")}`);
-    await expect(page.getByRole("button", { name: "Send payment link" })).toBeDisabled();
-    await page.getByLabel("Customer email for this draft").fill("late.customer@example.com");
-    await page.getByRole("button", { name: "Add customer" }).click();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("button", { name: "Send payment link" })).toBeDisabled();
+    await main.getByLabel("Customer email for this draft").fill("late.customer@example.com");
+    await main.getByRole("button", { name: "Add customer" }).click();
     await expect(page.getByText("late.customer@example.com").first()).toBeVisible();
-    await page.getByRole("button", { name: "Send payment link" }).click();
-    await expect(page.getByTestId("draft-completed")).toBeVisible();
+    await main.getByRole("button", { name: "Send payment link" }).click();
+    await expect(main.getByTestId("draft-completed")).toBeVisible();
     await expect(page.getByLabel("Payment link")).toHaveValue(/^https?:\/\//);
     // The engine reports no invoice email, so the page does not claim one and does not tell the merchant to send what is already emailed (L5).
     const status = page.getByRole("status").filter({ hasText: /Order #\d+/ }).first();

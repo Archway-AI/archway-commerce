@@ -1763,3 +1763,422 @@ describe("P1-4 authoritative multi-leg approval recovery (>16 legs, missing expe
     expect(step2Keys).toEqual([legs[1]!.idempotencyKey]);
   });
 });
+
+describe("P1-7 & P1-8: two-consecutive-check leg count preservation and strict leg completeness", () => {
+  it("P1-8: classifyRefundAnswer and executeCoordinatedRefund reject incomplete or duplicated legs and NEVER advance Step 2", async () => {
+    const leg1 = { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "1500" };
+    const missingLeg = okAnswer({
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1] },
+    });
+    const dupLeg = okAnswer({
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1, { ...leg1 }] },
+    });
+
+    expect(classifyRefundAnswer(missingLeg)).toMatchObject({ kind: "uncertain", why: "malformed" });
+    expect(classifyRefundAnswer(dupLeg)).toMatchObject({ kind: "uncertain", why: "malformed" });
+
+    for (const badAnswer of [missingLeg, dupLeg]) {
+      const requests = buildTwoLegRequests("p1-8-stop");
+      const posted: string[] = [];
+      const outcome = await executeCoordinatedRefund({
+        baseKey: "p1-8-stop",
+        legs: requests,
+        call: async (_body, key) => {
+          posted.push(key);
+          return badAnswer;
+        },
+      });
+      expect(posted).toEqual(["p1-8-stop:return"]);
+      expect(outcome.status).toBe("stopped_at_first_leg");
+      expect(outcome.receipts[0]?.status).toBe("unknown");
+      expect(outcome.receipts[1]?.status).toBe("pending");
+    }
+  });
+
+  it.each([
+    { label: "2 expected legs, 1 visible succeeded, WITHOUT refundPlans", totalLegs: 2, visibleCount: 1, withPlans: false },
+    { label: "2 expected legs, 1 visible succeeded, WITH refundPlans", totalLegs: 2, visibleCount: 1, withPlans: true },
+    { label: "18 expected legs, 17 visible succeeded, WITHOUT refundPlans", totalLegs: 18, visibleCount: 17, withPlans: false },
+    { label: "18 expected legs, 17 visible succeeded, WITH refundPlans", totalLegs: 18, visibleCount: 17, withPlans: true },
+  ])(
+    "P1-7: $label stays pending across check #1 and check #2 with 0 Step 2 POSTs, then settles cleanly when missing leg succeeds",
+    async ({ totalLegs, visibleCount, withPlans }) => {
+      const requestId = `apr-p17-${totalLegs}-${withPlans ? "plan" : "noplan"}`;
+      const baseKey = `coord-p17-${totalLegs}-${withPlans ? "plan" : "noplan"}`;
+      const requests = buildTwoLegRequests(baseKey);
+
+      // Step 1 pauses at pending_approval.
+      const initial = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        call: async () => ({
+          ok: true,
+          status: 202,
+          data: { status: "pending_approval", requestId, reason: "Needs approval", level: 1 },
+          pending: { requestId, reason: "Needs approval", level: 1 },
+          error: null,
+          requestId,
+        }),
+      });
+      expect(initial.status).toBe("pending_approval");
+
+      const allRows = Array.from({ length: totalLegs }, (_, idx) => ({
+        id: idx === 0 ? requestId : derivedRefundLegId(requestId, idx),
+        stripeRefundId: `re_p17_${totalLegs}_${idx + 1}`,
+        status: "succeeded",
+        amountMinor: "100",
+      }));
+      const partialRows = allRows.slice(0, visibleCount);
+      const refundPlans = withPlans
+        ? [
+            {
+              requestId,
+              refundIds: allRows.map((r) => r.stripeRefundId),
+              legs: allRows.map((r, idx) => ({
+                refundId: r.stripeRefundId,
+                provider: "stripe",
+                status: idx < visibleCount ? "succeeded" : "pending",
+                amountMinor: r.amountMinor,
+              })),
+            },
+          ]
+        : [];
+      const executedApproval: OrderApprovalRef = {
+        id: requestId,
+        action: "cm.payment.refund",
+        status: "executed",
+        reason: "Needs approval",
+        params: { idOrNumber: "ord-p17", amountMinor: 2500 },
+        outcome: {
+          ok: true,
+          summary: {
+            httpStatus: 201,
+            resourceKind: "refund",
+            hasResourceId: true,
+            status: "pending",
+            refundLegCount: totalLegs,
+            pendingLegCount: totalLegs - visibleCount,
+            failedLegCount: 0,
+          },
+        },
+      };
+
+      // Check #1: approval executed, only visibleCount legs present as succeeded -> pending_provider, 0 next-step calls!
+      const posted1: string[] = [];
+      let approvalChecks = 0;
+      const check1 = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        priorReceipts: initial.receipts,
+        checkApprovalStatus: async () => {
+          approvalChecks += 1;
+          return { approval: executedApproval, refunds: partialRows, refundPlans };
+        },
+        checkRefundIdsStatus: async () => ({
+          status: "settled",
+          refunds: partialRows,
+          refundPlans,
+        }),
+        call: async (_body, key) => {
+          posted1.push(key);
+          return okAnswer({ refund: { id: "never-1", status: "succeeded" } });
+        },
+      });
+      expect(posted1).toEqual([]);
+      expect(approvalChecks).toBe(1);
+      expect(check1.status).toBe("pending_provider");
+      expect(check1.receipts[0]?.status).toBe("pending_provider");
+      expect(check1.receipts[0]?.expectedLegCount).toBe(totalLegs);
+      expect(check1.receipts[1]?.status).toBe("pending");
+
+      // Reload round-trip preserves expectedLegCount in persisted intent!
+      const serialized = JSON.stringify({
+        version: 1,
+        orderId: "ord-p17",
+        baseKey,
+        fingerprint: "fp-p17",
+        requests,
+        outcome: check1,
+        savedAt: Date.now(),
+      });
+      const parsedAfterReload = parseCoordinatedRefundIntent(serialized, "ord-p17");
+      expect(parsedAfterReload?.outcome.receipts[0]?.expectedLegCount).toBe(totalLegs);
+
+      // Reconciling on reload with ONLY partialRows (no approvals, no plans) MUST ALSO stay pending_provider!
+      const reconciledReload = reconcileIntentWithServerState(parsedAfterReload!, {
+        refunds: partialRows,
+        refundPlans,
+      });
+      expect(reconciledReload.outcome.status).toBe("pending_provider");
+      expect(reconciledReload.outcome.receipts[0]?.status).toBe("pending_provider");
+      expect(reconciledReload.outcome.receipts[0]?.expectedLegCount).toBe(totalLegs);
+
+      // Check #2: STILL only visibleCount succeeded legs -> MUST stay pending_provider with 0 Step 2 POST calls!
+      const posted2: string[] = [];
+      const check2 = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        priorReceipts: parsedAfterReload!.outcome.receipts,
+        checkApprovalStatus: async () => {
+          approvalChecks += 1;
+          return { approval: executedApproval, refunds: partialRows, refundPlans };
+        },
+        checkRefundIdsStatus: async () => ({
+          status: "settled",
+          refunds: partialRows,
+          refundPlans,
+        }),
+        call: async (_body, key) => {
+          posted2.push(key);
+          return okAnswer({ refund: { id: "never-2", status: "succeeded" } });
+        },
+      });
+      expect(posted2).toEqual([]);
+      expect(approvalChecks).toBe(2);
+      expect(check2.status).toBe("pending_provider");
+      expect(check2.receipts[0]?.status).toBe("pending_provider");
+      expect(check2.receipts[0]?.expectedLegCount).toBe(totalLegs);
+      expect(check2.receipts[1]?.status).toBe("pending");
+
+      // Check #2b (transient approval refresh failure while attached approval exists): fails closed, 0 Step 2 POST calls!
+      const postedTransient: string[] = [];
+      const checkTransient = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        priorReceipts: check2.receipts,
+        checkApprovalStatus: async () => null,
+        checkRefundIdsStatus: async () => ({
+          status: "settled",
+          refunds: allRows,
+          refundPlans,
+        }),
+        call: async (_body, key) => {
+          postedTransient.push(key);
+          return okAnswer({ refund: { id: "never-transient", status: "succeeded" } });
+        },
+      });
+      expect(postedTransient).toEqual([]);
+      expect(checkTransient.status).toBe("pending_provider");
+      expect(checkTransient.receipts[0]?.expectedLegCount).toBe(totalLegs);
+
+      // Check #3: missing leg appears as succeeded -> transitions cleanly to settled and dispatches Step 2!
+      const posted3: string[] = [];
+      const check3 = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        priorReceipts: check2.receipts,
+        checkApprovalStatus: async () => {
+          approvalChecks += 1;
+          return {
+            approval: executedApproval,
+            refunds: allRows,
+            refundPlans: withPlans
+              ? [
+                  {
+                    requestId,
+                    refundIds: allRows.map((r) => r.stripeRefundId),
+                    legs: allRows.map((r) => ({
+                      refundId: r.stripeRefundId,
+                      provider: "stripe",
+                      status: "succeeded",
+                      amountMinor: r.amountMinor,
+                    })),
+                  },
+                ]
+              : [],
+          };
+        },
+        call: async (_body, key) => {
+          posted3.push(key);
+          return okAnswer({ refund: { id: "rf_step2_ok", status: "succeeded", amountMinor: 5000, currency: "USD" } });
+        },
+      });
+      expect(posted3).toEqual([`${baseKey}:cancel`]);
+      expect(check3.status).toBe("completed");
+      expect(check3.receipts[0]?.status).toBe("succeeded");
+      expect(check3.receipts[0]?.refundIds).toHaveLength(totalLegs);
+      expect(check3.receipts[1]?.status).toBe("succeeded");
+    },
+  );
+
+  it("High #4: routes direct (non-approval) pending_provider receipts with requestId through resolveApprovalRefundSettlement when refundPlans is absent", () => {
+    const requestId = "req-direct-split-1";
+    const derivedLeg2 = derivedRefundLegId(requestId, 1);
+    const requests = buildTwoLegRequests("direct-split");
+    const directPendingIntent = {
+      version: 1 as const,
+      orderId: "ord-direct-split",
+      baseKey: "direct-split",
+      fingerprint: "fp-direct-split",
+      requests,
+      outcome: {
+        status: "pending_provider" as const,
+        baseKey: "direct-split",
+        receipts: [
+          {
+            legId: "return" as const,
+            label: "Step 1: Return fulfilled items",
+            idempotencyKey: "direct-split:return",
+            status: "pending_provider" as const,
+            providerStatus: "pending",
+            refundId: "re_direct_leg_1",
+            requestId,
+            amountMinor: 2500,
+            error: "Pending at provider",
+            replacementCard: null,
+          },
+          {
+            legId: "cancel" as const,
+            label: "Step 2: Cancel unfulfilled items",
+            idempotencyKey: "direct-split:cancel",
+            status: "pending" as const,
+            providerStatus: null,
+            refundId: null,
+            requestId: null,
+            amountMinor: 5000,
+            error: null,
+            replacementCard: null,
+          },
+        ],
+      },
+      savedAt: Date.now(),
+    };
+
+    // Leg 1 succeeded, derived split Leg 2 is still pending, NO refundPlans, NO approvalStatus: MUST stay pending_provider!
+    const stillPending = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "pending", amountMinor: "1000" },
+      ],
+    });
+    expect(stillPending.outcome.status).toBe("pending_provider");
+    expect(stillPending.outcome.receipts[0]?.status).toBe("pending_provider");
+    expect(stillPending.outcome.receipts[0]?.approvalStatus).toBeUndefined();
+    expect(stillPending.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "re_direct_leg_2"]);
+    expect(stillPending.outcome.receipts[0]?.expectedLegCount).toBe(2);
+
+    // Split-tender gift card leg matched via refundTransactions (still pending) ALSO blocks premature promotion!
+    const giftPending = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: "rf_gc_split", giftTransactionId: "tx_gc_split", status: "pending", amountMinor: "1000" },
+      ],
+      refundTransactions: [
+        { id: "tx_gc_split", provider: "gift_card", kind: "refund", status: "pending", amountMinor: "1000", providerEventId: requestId },
+      ],
+    });
+    expect(giftPending.outcome.status).toBe("pending_provider");
+    expect(giftPending.outcome.receipts[0]?.status).toBe("pending_provider");
+    expect(giftPending.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "rf_gc_split"]);
+
+    // If derived split Leg 2 fails -> promotes accurately to failed.
+    const failed = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "failed", amountMinor: "1000" },
+      ],
+    });
+    expect(failed.outcome.status).toBe("stopped_at_first_leg");
+    expect(failed.outcome.receipts[0]?.status).toBe("failed");
+
+    // Once ALL legs settle -> promotes cleanly to succeeded without fabricating approvalStatus.
+    const settled = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "succeeded", amountMinor: "1000" },
+      ],
+    });
+    expect(settled.outcome.status).toBe("partial_failure");
+    expect(settled.outcome.receipts[0]?.status).toBe("succeeded");
+    expect(settled.outcome.receipts[0]?.approvalStatus).toBeUndefined();
+    expect(settled.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "re_direct_leg_2"]);
+  });
+
+  it("Medium #5: holds resolveApprovalRefundSettlement as pending_provider when refundPlans is absent and outcomeSummary status is unknown or pending without refundLegCount", () => {
+    const receiptBase = {
+      legId: "return" as const,
+      label: "Step 1: Return fulfilled items",
+      idempotencyKey: "med5:return",
+      status: "pending_approval" as const,
+      providerStatus: "pending_approval",
+      refundId: null,
+      requestId: "apr-med5-unknown",
+      approvalStatus: "pending" as const,
+      approvalTerminal: false,
+      amountMinor: 2500,
+      error: "Waiting for approval",
+      replacementCard: null,
+    };
+
+    // Case 1: outcomeSummary.status === "unknown" with 1 visible succeeded row and NO refundPlan -> MUST stay pending_provider!
+    const unknownApproval: OrderApprovalRef = {
+      id: "apr-med5-unknown",
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Malformed leg summary",
+      params: { idOrNumber: "ord-med5", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "unknown",
+          refundLegCount: 1,
+          pendingLegCount: 0,
+          failedLegCount: 0,
+        },
+      },
+    };
+    const oneRow = [{ id: "apr-med5-unknown", stripeRefundId: "re_med5_1", status: "succeeded", amountMinor: "1500" }];
+    expect(reconcileApprovalReceipt(receiptBase, unknownApproval, oneRow).status).toBe("pending_provider");
+    const srvUnknown = deriveServerRefundRecovery({
+      orderId: "ord-med5",
+      orderNumber: 5501,
+      refunds: oneRow,
+      approvals: [unknownApproval],
+      trackedApprovalIds: new Set(["apr-med5-unknown"]),
+    });
+    expect(srvUnknown).toHaveLength(1);
+    expect(srvUnknown[0]?.kind).toBe("pending_provider");
+
+    // Case 2: outcomeSummary.status === "pending" WITHOUT refundLegCount and NO refundPlan -> MUST stay pending_provider!
+    const pendingNoCountApproval: OrderApprovalRef = {
+      id: "apr-med5-pending-nocount",
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Pending without count",
+      params: { idOrNumber: "ord-med5", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+        },
+      },
+    };
+    const oneRowPending = [{ id: "apr-med5-pending-nocount", stripeRefundId: "re_med5_p1", status: "succeeded", amountMinor: "1500" }];
+    expect(
+      reconcileApprovalReceipt({ ...receiptBase, requestId: "apr-med5-pending-nocount" }, pendingNoCountApproval, oneRowPending).status,
+    ).toBe("pending_provider");
+    const srvPendingNoCount = deriveServerRefundRecovery({
+      orderId: "ord-med5",
+      orderNumber: 5501,
+      refunds: oneRowPending,
+      approvals: [pendingNoCountApproval],
+      trackedApprovalIds: new Set(["apr-med5-pending-nocount"]),
+    });
+    expect(srvPendingNoCount).toHaveLength(1);
+    expect(srvPendingNoCount[0]?.kind).toBe("pending_provider");
+
+    // Case 3: Once an authoritative refundPlan proves all expected legs settled -> settles cleanly!
+    const authoritativePlan = {
+      requestId: "apr-med5-unknown",
+      refundIds: ["re_med5_1"],
+      legs: [{ refundId: "re_med5_1", provider: "stripe", status: "succeeded", amountMinor: "1500" }],
+    };
+    expect(reconcileApprovalReceipt(receiptBase, unknownApproval, oneRow, [], [authoritativePlan]).status).toBe("succeeded");
+  });
+});

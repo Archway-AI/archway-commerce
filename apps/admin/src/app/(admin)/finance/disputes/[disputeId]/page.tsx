@@ -28,7 +28,10 @@ const Row = ({ label, children, testId }: { label: string; children: React.React
 export default async function DisputePage({ params }: { params: Promise<{ disputeId: string }> }) {
   const session = await requireServerSession();
   const { disputeId } = await params;
-  const [read, timeZone] = await Promise.all([financeRead<FinanceDisputeDetailResponse>(session, `disputes/${encodeURIComponent(disputeId)}`), getShopTimezone(session)]);
+  // Next.js leaves percent-encoded slashes in dynamic params (gid%3A%2F%2F...); decode once so the engine path is not double-encoded.
+  let decodedDisputeId = disputeId;
+  try { decodedDisputeId = decodeURIComponent(disputeId); } catch {}
+  const [read, timeZone] = await Promise.all([financeRead<FinanceDisputeDetailResponse>(session, `disputes/${encodeURIComponent(decodedDisputeId)}`), getShopTimezone(session)]);
 
   if (read.kind === "notfound") notFound();
   if (read.kind === "forbidden") return <Page title="Chargeback or inquiry" breadcrumb={BACK}><NoFinanceAccess /></Page>;

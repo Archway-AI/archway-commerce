@@ -25,11 +25,12 @@ test.describe("ADMINPARITY4 Item 43: Settings > Webhooks", () => {
     const failUrl = "https://example.com/fail-404";
 
     await signIn(page, fx.keys.owner);
+    const main = page.getByRole("main");
     await page.goto("/settings/notifications/webhooks");
     await expect(page.getByRole("heading", { name: "Webhooks", exact: true })).toBeVisible();
 
     // 1. Open Create webhook: Save/Create button is disabled while required fields are blank
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
+    await main.getByRole("button", { name: "Create webhook" }).first().click();
     const dialog = page.getByRole("dialog", { name: "Create webhook" });
     await expect(dialog).toBeVisible();
     const submitBtn = dialog.getByRole("button", { name: "Create webhook" });
@@ -73,11 +74,11 @@ test.describe("ADMINPARITY4 Item 43: Settings > Webhooks", () => {
     await dialog.getByLabel("Filter (optional)").fill("status:active");
     await submitBtn.click();
     await expect(dialog).toBeHidden();
-    await expect(page.getByText("Webhook created.")).toBeVisible();
+    await expect(main.getByText("Webhook created.")).toBeVisible();
 
     // Persists across reload
     await page.reload();
-    const row = page.getByRole("row").filter({ hasText: okUrl }).first();
+    const row = main.getByRole("row").filter({ hasText: okUrl }).first();
     await expect(row).toBeVisible();
     await expect(row).toContainText("products/update");
     await expect(row).toContainText("Catalog sync");
@@ -85,15 +86,15 @@ test.describe("ADMINPARITY4 Item 43: Settings > Webhooks", () => {
     // 5. Open detail page and run Send test notification -> 200 OK from local engine receiver
     await row.getByRole("link").first().click();
     await expect(page).toHaveURL(/\/settings\/notifications\/webhooks\?subscription=/);
-    await expect(page.getByText("id, title, status")).toBeVisible();
-    await expect(page.getByText("status:active")).toBeVisible();
+    await expect(main.getByText("id, title, status")).toBeVisible();
+    await expect(main.getByText("status:active")).toBeVisible();
 
-    await page.getByRole("button", { name: "Send test notification" }).click();
-    await expect(page.getByRole("status").filter({ hasText: /Test notification sent .* answered 200/i })).toBeVisible();
+    await main.getByRole("button", { name: "Send test notification" }).click();
+    await expect(main.getByRole("status").filter({ hasText: /Test notification sent .* answered 200/i })).toBeVisible();
     await shots(page, "item43-webhooks-detail-sendtest");
 
     // 6. Edit webhook: blank URL disables Save; switching URL to /fail-404 yields a 404 test notification error
-    await page.getByRole("button", { name: "Edit" }).click();
+    await main.getByRole("button", { name: "Edit" }).click();
     const editDialog = page.getByRole("dialog", { name: "Edit webhook" });
     await expect(editDialog).toBeVisible();
     const saveBtn = editDialog.getByRole("button", { name: "Save" });
@@ -103,15 +104,15 @@ test.describe("ADMINPARITY4 Item 43: Settings > Webhooks", () => {
     await expect(saveBtn).toBeEnabled();
     await saveBtn.click();
     await expect(editDialog).toBeHidden();
-    await expect(page.getByText("Webhook saved.")).toBeVisible();
+    await expect(main.getByText("Webhook saved.")).toBeVisible();
 
-    await page.getByRole("button", { name: "Send test notification" }).click();
-    await expect(page.getByRole("alert").filter({ hasText: /answered 404/i })).toBeVisible();
+    await main.getByRole("button", { name: "Send test notification" }).click();
+    await expect(main.getByRole("alert").filter({ hasText: /answered 404/i })).toBeVisible();
 
     // 7. Staff permission gate: staff sees read-only notice and cannot create or test webhooks
     await signIn(page, fx.keys.staff);
     await page.goto("/settings/notifications/webhooks");
-    await expect(page.getByText(/Only an owner can create/i)).toBeVisible();
-    await expect(page.getByRole("button", { name: "Create webhook" })).toHaveCount(0);
+    await expect(main.getByText(/Only an owner can create/i)).toBeVisible();
+    await expect(main.getByRole("button", { name: "Create webhook" })).toHaveCount(0);
   });
 });

@@ -5,16 +5,23 @@ import { expect as baseExpect, test, type Page } from "@playwright/test";
 import { ENGINE, loadFixture, SHOTS_DIR } from "./helpers";
 
 const expect = baseExpect.configure({ timeout: 30_000 });
+const ORIGIN = process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3751";
 
 test.use({ viewport: { width: 1440, height: 900 }, trace: "off" });
 test.describe.configure({ timeout: 240_000 });
 test.beforeEach(async ({ page }) => {
-  const session = await page.request.post("/api/auth/sign-in", { data: { key: loadFixture().keys.owner } });
+  const session = await page.request.post("/api/auth/sign-in", {
+    headers: { origin: ORIGIN },
+    data: { key: loadFixture().keys.owner },
+  });
   expect(session.status()).toBe(200);
 });
 
 async function createRedirect(page: Page, from: string, to: string) {
-  const response = await page.request.post("/api/admin/redirects", { data: { path: from, target: to } });
+  const response = await page.request.post("/api/admin/redirects", {
+    headers: { origin: ORIGIN },
+    data: { path: from, target: to },
+  });
   expect(response.status()).toBe(201);
   return await response.json() as { id: string; version: number };
 }
@@ -117,6 +124,7 @@ test("a stale redirect edit keeps the merchant's draft", async ({ page }) => {
   await edit.getByLabel("Redirect from").fill(`${from}-draft`);
   await edit.getByLabel("Redirect to").fill("/pages/draft");
   const concurrent = await page.request.patch(`/api/admin/redirects/${item.id}`, {
+    headers: { origin: new URL(page.url()).origin },
     data: { expectedVersion: item.version, target: "/pages/current" },
   });
   expect(concurrent.status()).toBe(200);

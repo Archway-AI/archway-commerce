@@ -6,7 +6,7 @@ name: archway-commerce-migrate
 
 services:
   migrator:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
+    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG}}}"
     restart: "no"
     security_opt:
       - no-new-privileges:true

@@ -12,14 +12,17 @@ type Shop = { version: number; name: string; orderNumberFormatSuffix: string; cu
 type Checkout = { version: number; shippingPhone: string };
 type Accounts = { version: number; customerAccounts: "DISABLED" | "OPTIONAL" | "REQUIRED" };
 
-const saved = (page: Page) => page.getByText("Saved", { exact: true });
+const saved = (page: Page) => page.getByRole("main").getByText("Saved", { exact: true });
 const tag = () => String(Date.now() % 100000);
 const get = async <T,>(page: Page, path: string) => (await (await page.request.get(`/api/admin${path}`)).json()) as T;
 const shop = (page: Page) => get<Shop>(page, "/shop");
 const checkout = async (page: Page) => { const j = await get<{ settings?: Checkout } & Checkout>(page, "/checkout-settings"); return j.settings ?? j; };
 const accounts = async (page: Page) => { const j = await get<{ settings?: Accounts } & Accounts>(page, "/customer-account/settings"); return j.settings ?? j; };
 const patch = async (page: Page, path: string, data: Record<string, unknown>) => {
-  const res = await page.request.patch(`/api/admin${path}`, { data });
+  const res = await page.request.patch(`/api/admin${path}`, {
+    headers: { origin: new URL(page.url()).origin },
+    data,
+  });
   expect(res.status(), await res.text()).toBe(200);
 };
 const setAccounts = async (page: Page, to: Accounts["customerAccounts"]) => {
@@ -40,7 +43,7 @@ test.describe("a Settings form never sends a stale write or shows a false confli
   test("V2 Checkout: two phone saves in a row before the refresh lands are not a conflict", async ({ page }) => {
     const c0 = await checkout(page);
     await page.goto("/settings/checkout");
-    const select = page.getByLabel("Shipping address phone number");
+    const select = page.getByRole("main").getByLabel("Shipping address phone number");
     const save = page.getByRole("button", { name: "Save", exact: true });
     const refresh = await holdRefresh(page, "/settings/checkout");
     try {
@@ -64,7 +67,7 @@ test.describe("a Settings form never sends a stale write or shows a false confli
     const a0 = await accounts(page);
     await setAccounts(page, "OPTIONAL");
     await page.goto("/settings/checkout");
-    const box = page.getByLabel("Require customers to sign in to their account before checkout");
+    const box = page.getByRole("main").getByLabel("Require customers to sign in to their account before checkout");
     const save = page.getByRole("button", { name: "Save", exact: true });
     const refresh = await holdRefresh(page, "/settings/checkout");
     try {
@@ -89,9 +92,9 @@ test.describe("a Settings form never sends a stale write or shows a false confli
       const a0 = await accounts(page);
       await setAccounts(page, "OPTIONAL");
       await page.goto("/settings/checkout");
-      const box = page.getByLabel("Require customers to sign in to their account before checkout");
+      const box = page.getByRole("main").getByLabel("Require customers to sign in to their account before checkout");
       await expect(box).not.toBeChecked();
-      const select = page.getByLabel("Shipping address phone number");
+      const select = page.getByRole("main").getByLabel("Shipping address phone number");
       const save = page.getByRole("button", { name: "Save", exact: true });
       const refresh = await holdRefresh(page, "/settings/checkout");
       try {
@@ -129,7 +132,7 @@ test.describe("a Settings form never sends a stale write or shows a false confli
   test("V4 Currency formats: two saves in a row before the refresh lands are not a conflict", async ({ page }) => {
     const s0 = await shop(page);
     await page.goto("/markets");
-    const html = page.getByLabel("HTML without currency", { exact: true });
+    const html = page.getByRole("main").getByLabel("HTML without currency", { exact: true });
     const save = page.getByRole("button", { name: "Save", exact: true });
     const t = tag();
     const refresh = await holdRefresh(page, "/markets");
@@ -152,7 +155,7 @@ test.describe("a Settings form never sends a stale write or shows a false confli
   test("V5 General: a dialog opened before the refresh lands, cancelled after it, keeps the other tab's value and leaves no unsaved edit", async ({ page }) => {
     const s0 = await shop(page);
     await page.goto("/settings/general");
-    const suffix = page.getByLabel("Suffix", { exact: true });
+    const suffix = page.getByRole("main").getByLabel("Suffix", { exact: true });
     const save = page.getByRole("button", { name: "Save", exact: true });
     const t = tag();
     const refresh = await holdRefresh(page, "/settings/general");

@@ -26,7 +26,8 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
   // The engine decides (src/orders/fence.ts); on a fenced order the items are not offered and the message says why. A refund of an amount stays.
   const itemsFenced = fence?.unitRefunds ?? null;
   const locations = locationsRes.ok ? locationsRes.data.locations.filter((l) => l.active).map(({ id, name }) => ({ id, name })) : [];
-  const refundableMinor = Math.max(0, Number(order.totals.capturedMinor) - Number(order.totals.refundedMinor));
+  const pendingRefundMinor = (refunds ?? []).filter((r) => r.status === "pending").reduce((sum, r) => sum + Number(r.amountMinor), 0);
+  const refundableMinor = Math.max(0, Number(order.totals.capturedMinor) - Number(order.totals.refundedMinor) - pendingRefundMinor);
   const existingApprovals = approvalsRes.ok
     ? filterOrderRefundApprovals(approvalsRes.data.approvals, order.id, order.number, order.legacyId)
     : [];

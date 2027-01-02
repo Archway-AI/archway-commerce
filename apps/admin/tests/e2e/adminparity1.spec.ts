@@ -43,64 +43,65 @@ test.describe("Product editing, inventory and order management", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
+    const main = page.getByRole("main");
 
-    await expect(page.getByTestId("media-save-scope")).toContainText("Media changes save immediately");
+    await expect(main.getByTestId("media-save-scope")).toContainText("Media changes save immediately");
 
     // Make title dirty so SaveBar appears with explicit scope note
-    const titleInput = page.locator("#product-title");
+    const titleInput = main.locator("#product-title");
     await titleInput.fill(`Dirty Title ${tag}`);
-    await expect(page.getByTestId("save-bar")).toBeVisible();
-    await expect(page.getByTestId("save-bar-note")).toContainText("Media saves immediately");
+    await expect(main.getByTestId("save-bar")).toBeVisible();
+    await expect(main.getByTestId("save-bar-note")).toContainText("Media saves immediately");
 
     // Add 2 images by URL while title is dirty
-    await page.getByRole("button", { name: "Add from URL" }).click();
-    await page.getByLabel("Image URL").fill("https://cdn.example.com/first.png");
-    await page.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(page.getByTestId("media-tile")).toHaveCount(1);
-    await expect(page.getByTestId("featured-media-badge")).toHaveText("Featured");
+    await main.getByRole("button", { name: "Add from URL" }).click();
+    await main.getByLabel("Image URL").fill("https://cdn.example.com/first.png");
+    await main.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(main.getByTestId("media-tile")).toHaveCount(1);
+    await expect(main.getByTestId("featured-media-badge")).toHaveText("Featured");
 
-    await page.getByRole("button", { name: "Add from URL" }).click();
-    await page.getByLabel("Image URL").fill("https://cdn.example.com/second.png");
-    await page.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
+    await main.getByRole("button", { name: "Add from URL" }).click();
+    await main.getByLabel("Image URL").fill("https://cdn.example.com/second.png");
+    await main.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(main.getByTestId("media-tile")).toHaveCount(2);
 
     // Edit alt text on image 2 and move image 2 earlier so it becomes Featured
-    const alt2 = page.getByLabel("Alt text for image 2");
+    const alt2 = main.getByLabel("Alt text for image 2");
     await alt2.fill("Studio back view");
     await alt2.blur();
-    await expect(page.getByText("Saved product media.")).toBeVisible();
+    await expect(main.getByText("Saved product media.")).toBeVisible();
 
-    await page.getByLabel("Move image 2 earlier").click();
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await main.getByLabel("Move image 2 earlier").click();
+    await expect(main.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
 
     await captureModes(page, "01-product-media-dirty");
 
     // Discard dirty title: title reverts, persisted media survives!
-    await page.getByTestId("save-bar").getByRole("button", { name: "Discard" }).click();
-    await expect(page.getByTestId("save-bar")).toHaveCount(0);
+    await main.getByTestId("save-bar").getByRole("button", { name: "Discard" }).click();
+    await expect(main.getByTestId("save-bar")).toHaveCount(0);
     await expect(titleInput).toHaveValue(`Media Parity ${tag}`);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await expect(main.getByTestId("media-tile")).toHaveCount(2);
+    await expect(main.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
 
     // Reload to prove media persisted while discarded title did not
     await page.reload();
     await expect(titleInput).toHaveValue(`Media Parity ${tag}`);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await expect(main.getByTestId("media-tile")).toHaveCount(2);
+    await expect(main.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
 
     // Simulate upload succeeding while PUT /products/:id/media attachment fails -> error must NOT be clobbered and tiles must revert
     await page.route(`**/api/admin/products/${productId}/media`, (route) =>
       route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Attachment policy refused" }) }),
     );
-    await page.getByLabel("Upload product media").setInputFiles({
+    await main.getByLabel("Upload product media").setInputFiles({
       name: "reject.png",
       mimeType: "image/png",
       buffer: TINY_PNG,
     });
-    const alert = page.getByTestId("detail-layout").getByRole("alert");
+    const alert = main.getByTestId("detail-layout").getByRole("alert");
     await expect(alert).toContainText("Attachment policy refused");
-    await expect(page.getByText(/^Uploaded and saved/)).toHaveCount(0);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
+    await expect(main.getByText(/^Uploaded and saved/)).toHaveCount(0);
+    await expect(main.getByTestId("media-tile")).toHaveCount(2);
     await page.unroute(`**/api/admin/products/${productId}/media`);
   });
 
@@ -130,65 +131,66 @@ test.describe("Product editing, inventory and order management", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`, { waitUntil: "networkidle" });
+    const main = page.getByRole("main");
 
     // Add 2D options: Color (Black, Cream) x Size (S, M)
-    await page.getByRole("button", { name: "Add options like size or color" }).click();
-    await page.getByLabel("Option 1 name").fill("Color");
-    await page.getByLabel("Add value for Color").fill("Black, Cream");
-    await page.getByLabel("Add value for Color").press("Enter");
+    await main.getByRole("button", { name: "Add options like size or color" }).click();
+    await main.getByLabel("Option 1 name").fill("Color");
+    await main.getByLabel("Add value for Color").fill("Black, Cream");
+    await main.getByLabel("Add value for Color").press("Enter");
 
-    await page.getByRole("button", { name: "Add another option" }).click();
-    await page.getByLabel("Option 2 name").fill("Size");
-    await page.getByLabel("Add value for Size").fill("S, M");
-    await page.getByLabel("Add value for Size").press("Enter");
+    await main.getByRole("button", { name: "Add another option" }).click();
+    await main.getByLabel("Option 2 name").fill("Size");
+    await main.getByLabel("Add value for Size").fill("S, M");
+    await main.getByLabel("Add value for Size").press("Enter");
 
-    const grid = page.getByTestId("variant-grid");
+    const grid = main.getByTestId("variant-grid");
     for (const v of ["Black / S", "Black / M", "Cream / S", "Cream / M"]) {
       await expect(grid).toContainText(v);
     }
 
     // Filter to Color = Black, select visible, bulk edit prices & SKUs
-    await page.getByLabel("Filter by Color").selectOption("Black");
+    await main.getByLabel("Filter by Color").selectOption("Black");
     await expect(grid).toContainText("Black / S");
     await expect(grid).not.toContainText("Cream / S");
 
-    await page.getByLabel("Select all variants").check();
-    await page.getByRole("button", { name: "Edit prices" }).click();
-    await page.getByLabel("Bulk price").fill("55.00");
-    await page.getByRole("button", { name: "Apply" }).click();
+    await main.getByLabel("Select all variants").check();
+    await main.getByRole("button", { name: "Edit prices" }).click();
+    await main.getByLabel("Bulk price").fill("55.00");
+    await main.getByRole("button", { name: "Apply" }).click();
 
-    await page.getByRole("button", { name: "Edit SKUs" }).click();
-    await page.getByLabel("Bulk sku").fill("BLK-");
-    await page.getByRole("button", { name: "Apply" }).click();
+    await main.getByRole("button", { name: "Edit SKUs" }).click();
+    await main.getByLabel("Bulk sku").fill("BLK-");
+    await main.getByRole("button", { name: "Apply" }).click();
 
     // Clear filter and verify Cream variants preserved original 40.00 price
-    await page.getByRole("button", { name: "Clear filters" }).click();
-    await expect(page.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Black / M")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
-    await expect(page.getByLabel("Grid price for Cream / M")).toHaveValue("40.00");
+    await main.getByRole("button", { name: "Clear filters" }).click();
+    await expect(main.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
+    await expect(main.getByLabel("Grid price for Black / M")).toHaveValue("55.00");
+    await expect(main.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
+    await expect(main.getByLabel("Grid price for Cream / M")).toHaveValue("40.00");
 
     // Group by Color
-    await page.getByLabel("Group variants by").selectOption("Color");
-    await expect(page.getByTestId("variant-group-row")).toHaveCount(2);
+    await main.getByLabel("Group variants by").selectOption("Color");
+    await expect(main.getByTestId("variant-group-row")).toHaveCount(2);
 
     // Assign image to Black / S via variant image picker
-    await page.getByRole("button", { name: "Black / S", exact: true }).click();
-    const assignBtn = page.getByRole("button", { name: "Assign image Black photo to Black / S" });
+    await main.getByRole("button", { name: "Black / S", exact: true }).click();
+    const assignBtn = main.getByRole("button", { name: "Assign image Black photo to Black / S" });
     await assignBtn.click();
     await expect(assignBtn).toHaveAttribute("aria-pressed", "true");
 
     // Save and reload to verify persistence
-    await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Saved product changes.")).toBeVisible();
+    await main.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
+    await expect(main.getByText("Saved product changes.")).toBeVisible();
 
     await captureModes(page, "02-product-2d-variants");
 
     await page.reload();
-    await expect(page.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
-    await expect(page.getByLabel("Grid SKU for Black / S")).toHaveValue("BLK-1");
-    await expect(page.getByRole("button", { name: "Assign image Black photo to Black / S" })).toHaveAttribute("aria-pressed", "true");
+    await expect(main.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
+    await expect(main.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
+    await expect(main.getByLabel("Grid SKU for Black / S")).toHaveValue("BLK-1");
+    await expect(main.getByRole("button", { name: "Assign image Black photo to Black / S" })).toHaveAttribute("aria-pressed", "true");
   });
 
   test("3. Location-scoped inventory edits in Product Editor: 2 locations + unavailable stock without clobbering", async ({ page, request }) => {
@@ -237,29 +239,30 @@ test.describe("Product editing, inventory and order management", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
+    const main = page.getByRole("main");
 
-    const locTable = page.getByTestId("variant-location-inventory");
+    const locTable = main.getByTestId("variant-location-inventory");
     await expect(locTable).toBeVisible();
     await expect(locTable).toContainText(defaultLoc.name);
     await expect(locTable).toContainText(`West Hub ${tag}`);
 
-    const loc1OnHand = page.getByLabel(`On hand at ${defaultLoc.name} for Default Title`);
-    const loc2OnHand = page.getByLabel(`On hand at West Hub ${tag} for Default Title`);
+    const loc1OnHand = main.getByLabel(`On hand at ${defaultLoc.name} for Default Title`);
+    const loc2OnHand = main.getByLabel(`On hand at West Hub ${tag} for Default Title`);
     await expect(loc1OnHand).toHaveValue("10");
     await expect(loc2OnHand).toHaveValue("15");
 
     // Edit ONLY loc1 onHand from 10 -> 14 and save
     await loc1OnHand.fill("14");
-    await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Saved product changes.")).toBeVisible();
+    await main.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
+    await expect(main.getByText("Saved product changes.")).toBeVisible();
 
     await captureModes(page, "03-product-location-inventory");
 
     await page.reload();
-    await expect(page.getByLabel(`On hand at ${defaultLoc.name} for Default Title`)).toHaveValue("14");
-    await expect(page.getByLabel(`Available at ${defaultLoc.name} for Default Title`)).toHaveValue("12");
-    await expect(page.getByLabel(`On hand at West Hub ${tag} for Default Title`)).toHaveValue("15");
-    await expect(page.getByLabel(`Available at West Hub ${tag} for Default Title`)).toHaveValue("15");
+    await expect(main.getByLabel(`On hand at ${defaultLoc.name} for Default Title`)).toHaveValue("14");
+    await expect(main.getByLabel(`Available at ${defaultLoc.name} for Default Title`)).toHaveValue("12");
+    await expect(main.getByLabel(`On hand at West Hub ${tag} for Default Title`)).toHaveValue("15");
+    await expect(main.getByLabel(`Available at West Hub ${tag} for Default Title`)).toHaveValue("15");
   });
 
   test("4. Refund quote freshness guard: recalculating blocks Confirm while delayed or errored", async ({ page, request }) => {
@@ -335,16 +338,18 @@ test.describe("Product editing, inventory and order management", () => {
     expect(truncatedCount).toBe(0);
 
     // Sort by Total descending across pages
-    await page.getByRole("button", { name: "Sort" }).click();
+    const main = page.getByRole("main");
+    await main.getByRole("button", { name: "Sort" }).click();
     await page.getByRole("menuitem", { name: /^Total/ }).click();
     await expect(page).toHaveURL(/sort=total_desc/);
 
     const readTotals = async () => {
-      const cells = await page.locator("tbody tr td:nth-child(7)").allTextContents();
+      const cells = await main.locator("tbody tr td:nth-child(6)").allTextContents();
       return cells.map((t) => Number(t.replace(/[^0-9.]/g, "")));
     };
     const page1Totals = await readTotals();
     expect(page1Totals.length).toBe(20);
+    expect(page1Totals[0]!).toBeGreaterThan(0);
     for (let i = 1; i < page1Totals.length; i++) {
       expect(page1Totals[i - 1]!).toBeGreaterThanOrEqual(page1Totals[i]!);
     }
@@ -352,25 +357,26 @@ test.describe("Product editing, inventory and order management", () => {
     await captureModes(page, "05-orders-sorted");
 
     // Navigate to page 2 -> sort=total_desc preserved and page 2 starts <= page 1 last total!
-    await page.getByRole("link", { name: /Next/i }).click();
+    await main.getByRole("link", { name: /Next/i }).click();
     await expect(page).toHaveURL(/sort=total_desc/);
     await expect(page).toHaveURL(/cursor=/);
     const page2Totals = await readTotals();
     expect(page2Totals.length).toBeGreaterThanOrEqual(2);
+    expect(page2Totals[0]!).toBeGreaterThan(0);
     expect(page1Totals.at(-1)!).toBeGreaterThanOrEqual(page2Totals[0]!);
 
     // Switching built-in tab preserves sort
-    await page.getByRole("tab", { name: "Open" }).click();
+    await main.getByRole("tab", { name: "Open" }).click();
     await expect(page).toHaveURL(/status=open/);
     await expect(page).toHaveURL(/sort=total_desc/);
 
     // Save sorted view and restore it
-    await page.getByRole("button", { name: "Save as view" }).click();
-    await page.getByLabel("View name").fill("Top open");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("tab", { name: "Top open" })).toBeVisible();
+    await main.getByRole("button", { name: "Save as view" }).click();
+    await main.getByLabel("View name").fill("Top open");
+    await main.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(main.getByRole("tab", { name: "Top open" })).toBeVisible();
     await page.goto("/orders");
-    await page.getByRole("tab", { name: "Top open" }).click();
+    await main.getByRole("tab", { name: "Top open" }).click();
     await expect(page).toHaveURL(/sort=total_desc/);
     await expect(page).toHaveURL(/status=open/);
   });
@@ -381,8 +387,9 @@ test.describe("Product editing, inventory and order management", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}/edit`);
+    const main = page.getByRole("main");
 
-    const banner = page.getByTestId("edit-draft-status");
+    const banner = main.getByTestId("edit-draft-status");
     await expect(banner).toContainText("Edit draft started");
     await expect(banner).toHaveAttribute("data-draft-state", "started");
 
@@ -391,19 +398,24 @@ test.describe("Product editing, inventory and order management", () => {
     // Click Back -> Order detail shows unfinished draft banner and Resume edit button
     await page.getByRole("banner").getByRole("link", { name: `Order #${order.number}` }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
-    await expect(page.getByTestId("open-edit-draft-banner")).toBeVisible();
-    await expect(page.getByRole("link", { name: "Resume edit" }).first()).toBeVisible();
+    const openBanner = main.getByTestId("open-edit-draft-banner");
+    await expect(openBanner).toBeVisible();
+    const resumeLink = openBanner.getByRole("link", { name: "Resume edit" });
+    await expect(resumeLink).toBeVisible();
 
     // Re-enter -> Resumed open edit draft banner!
-    await page.getByRole("link", { name: "Resume edit" }).first().click();
+    await resumeLink.click();
     await expect(banner).toContainText("Resumed open edit draft");
     await expect(banner).toHaveAttribute("data-draft-state", "resumed");
 
-    // Discard -> draft deleted, Order detail no longer shows unfinished draft banner
-    await page.getByRole("button", { name: "Discard" }).click();
+    // Discard -> confirm dialog deletes draft, Order detail no longer shows unfinished draft banner
+    await main.getByRole("button", { name: "Discard" }).click();
+    const discardDialog = page.getByRole("dialog", { name: "Discard edit draft?" });
+    await expect(discardDialog).toBeVisible();
+    await discardDialog.getByRole("button", { name: "Discard draft" }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
-    await expect(page.getByTestId("open-edit-draft-banner")).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Edit", exact: true })).toBeVisible();
+    await expect(main.getByTestId("open-edit-draft-banner")).toHaveCount(0);
+    await expect(main.getByTestId("page-actions").getByRole("link", { name: "Edit", exact: true })).toBeVisible();
   });
 
   test("7. P2 polish: Escape/focus-return across menus, Settings return-arrow label, and expired-but-enabled gift card", async ({ page, request }) => {

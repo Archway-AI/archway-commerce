@@ -2211,3 +2211,131 @@ test("PG18: P1-1 PayPal beta.10 legacy 8-hex reversal keys parse deterministical
   assert.equal(c2Quarantined.nextDueAt, null);
   assert.equal(f.fake.refunds.size, refundsBeforePoll);
 });
+
+test("PG18: P1-12 resolveAmbiguousPayPalRefund binds only current-attempt custom_id or non-prior untagged refunds and rejects historical failed attempt candidates", async (t) => {
+  const f = await paypalRefundFixture(t, "pp_p12_current_attempt_bind");
+  const tokRes = await f.fake.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: {
+      authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: "grant_type=client_credentials",
+  });
+  const accessToken = (await tokRes.json() as { access_token: string }).access_token;
+  const authAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: f.merchantRef })).toString("base64url") + ".";
+
+  // Case 1: failed attempt 1 (RF-ATTEMPT-1, attempt-1 custom_id) -> uncertain attempt 2 -> reject RF-ATTEMPT-1 and attempt-1 tag, accept attempt-2 tag!
+  const order1 = await f.placeOrder(10_000n);
+  const key1 = "pp-p12-a2-" + randomUUID();
+  f.fake.nextRefundStatus = "FAILED";
+  const a1 = await f.freshGateway().refund({ key: key1, paymentId: order1.captureId, amount: { currency: "CAD", minor: 2500n } }, call);
+  assert.ok(a1.ok && a1.value.status === "failed");
+  const attempt1Id = a1.value.id;
+
+  f.fake.fault("timeout", /\/refund$/);
+  const a2 = await f.freshGateway().refund({ key: key1, paymentId: order1.captureId, amount: { currency: "CAD", minor: 2500n } }, call);
+  assert.equal(a2.ok, false);
+
+  const attempt2Ref = [...f.fake.refunds.values()].find((r) => r.custom_id === paypalRefundAttemptCustomId(key1, 2));
+  assert.ok(attempt2Ref);
+
+  // Reject failed attempt 1 refund ID (both while FAILED and if flipped COMPLETED).
+  const rejectFailedA1 = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key1,
+    refundId: attempt1Id,
+    actor: "ops@merchant.test",
+    reason: "Try binding failed attempt-1 refund",
+  }, call);
+  assert.deepEqual(rejectFailedA1, { ok: false, error: { kind: "provider", code: "conflict", unknown: false } });
+
+  f.fake.setRefundStatus(attempt1Id, "COMPLETED");
+  const rejectFlippedA1 = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key1,
+    refundId: attempt1Id,
+    actor: "ops@merchant.test",
+    reason: "Try binding attempt-1 refund after status flip",
+  }, call);
+  assert.deepEqual(rejectFlippedA1, { ok: false, error: { kind: "provider", code: "conflict", unknown: false } });
+
+  // Reject a distinct refund tagged with attempt-1's custom_id.
+  const staleTagRes = await f.fake.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${order1.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "paypal-auth-assertion": authAssertion,
+      "paypal-request-id": "pp-p12-stale-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      amount: { currency_code: "CAD", value: "25.00" },
+      custom_id: paypalRefundAttemptCustomId(key1, 1),
+    }),
+  });
+  assert.equal(staleTagRes.status, 201);
+  const staleTagRefund = await staleTagRes.json() as { id: string };
+  const rejectStaleA1Tag = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key1,
+    refundId: staleTagRefund.id,
+    actor: "ops@merchant.test",
+    reason: "Try binding historical attempt-1 custom_id",
+  }, call);
+  assert.deepEqual(rejectStaleA1Tag, { ok: false, error: { kind: "provider", code: "conflict", unknown: false } });
+
+  const [op1BeforeBind] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, key1)));
+  assert.equal(op1BeforeBind.state, "unknown");
+  assert.equal(op1BeforeBind.remoteId, null);
+
+  // Accept current attempt-2 refund!
+  const acceptA2 = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key1,
+    refundId: attempt2Ref.id,
+    actor: "ops@merchant.test",
+    reason: "Bind verified attempt-2 refund",
+  }, call);
+  assert.ok(acceptA2.ok && acceptA2.value.id === attempt2Ref.id);
+
+  // Case 2: on attempt 2, an untagged refund NOT matching any priorFailedRefundId MAY bind,
+  // while an untagged refund whose ID IS recorded in priorFailedRefundIds MUST be rejected!
+  const order2 = await f.placeOrder(2500n);
+  const key2 = "pp-p12-untagged-" + randomUUID();
+  f.fake.nextRefundStatus = "FAILED";
+  const o2a1 = await f.freshGateway().refund({ key: key2, paymentId: order2.captureId, amount: { currency: "CAD", minor: 1000n } }, call);
+  assert.ok(o2a1.ok && o2a1.value.status === "failed");
+  // Strip custom_id from attempt-1 refund in FakePayPal to prove priorFailedRefundIds alone blocks it even if untagged!
+  delete f.fake.refunds.get(o2a1.value.id)!.custom_id;
+
+  f.fake.fault("503", /\/refund$/);
+  const o2a2 = await f.freshGateway().refund({ key: key2, paymentId: order2.captureId, amount: { currency: "CAD", minor: 1000n } }, call);
+  assert.equal(o2a2.ok, false);
+
+  const rejectUntaggedPrior = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key2,
+    refundId: o2a1.value.id,
+    actor: "ops@merchant.test",
+    reason: "Try binding untagged prior failed refund ID",
+  }, call);
+  assert.deepEqual(rejectUntaggedPrior, { ok: false, error: { kind: "provider", code: "conflict", unknown: false } });
+
+  const extUntaggedRes = await f.fake.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${order2.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "paypal-auth-assertion": authAssertion,
+      "paypal-request-id": "pp-p12-ext-untagged-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ amount: { currency_code: "CAD", value: "10.00" } }),
+  });
+  assert.equal(extUntaggedRes.status, 201);
+  const extUntagged = await extUntaggedRes.json() as { id: string };
+  const acceptExtUntagged = await resolveAmbiguousPayPalRefund(f.freshGateway(), {
+    operationKey: key2,
+    refundId: extUntagged.id,
+    actor: "ops@merchant.test",
+    reason: "Bind verified untagged dashboard refund for attempt 2",
+  }, call);
+  assert.ok(acceptExtUntagged.ok && acceptExtUntagged.value.id === extUntagged.id);
+});

@@ -7,6 +7,66 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.14] - 2027-01-02
+
+### Added
+
+- Added `./scripts/quickstart.sh --prebuilt --tour` (and `--tour --mcp`) with
+  Node 22/24/26 runtime detection and container stdin fallback, GitHub
+  Codespaces `.devcontainer/devcontainer.json`, and
+  `docs/assets/checkout-to-refund-demo.gif`. (#64)
+- Added a zero-dependency live demo storefront in `examples/demo-storefront/`
+  (`http://127.0.0.1:4321`) backed by Shopify `2026-10` Storefront GraphQL with
+  one-click `$0` demo checkout, a live GraphQL Wire Inspector, strict JSON CSRF
+  checks, bounded upstream proxy streaming, and serialized cart mutations. (#65)
+- Added a canonical 4-layer reconciliation contract fixture corpus
+  (`src/payments/reconciliation-contract.fixtures.json`) enforced across Server,
+  Merchant Admin, CLI, and MCP. (#65)
+- Added real-browser reconciliation and interrupted multi-leg refund recovery
+  coverage (`apps/admin/tests/e2e/reconciliation-and-refund-recovery.spec.ts`)
+  and wired a mandatory fail-closed `admin-browser-smoke` job into CI. (#65)
+- Added independent `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` digest
+  pinning across prebuilt, VPS, and production Compose files, shared PostgreSQL
+  18 `pg_dump`/`pg_restore` auto-discovery (`scripts/lib/pg-tools.ts`),
+  `scripts/create-shop.ts`, compiled `dist/` packaging for `@archway-ai/mcp`,
+  Streamable HTTP `--transport http` MCP config output, and Day-2 backup,
+  restore, upgrade, and troubleshooting runbooks in `docs/self-hosting.md`. (#65)
+
+### Fixed
+
+- Hardened manual capture/void and PayPal async refund reconciliation under
+  concurrency: active-lease and `attemptFence` revalidation before provider
+  calls and inside transactions, read-only `retrievePayment` lookups in place of
+  side-effecting `findOperation`, competing-sibling and late-dispatch blocks,
+  and attempt-scoped PayPal ambiguous candidate snapshots. (#65)
+- Fixed coordinated multi-leg refund recovery across Admin, Governance
+  `outcomeSummaryOf`, and MCP: persisted `expectedLegCount`, forced approval
+  refresh on retry, required complete unique declared refund legs, preserved
+  unknown `operation`/`provider`/`financialStatus` as `"unknown"` instead of
+  dropping them, and enforced positive schedule-level proof in
+  `cm.order.collect_balance`. (#65)
+- Fixed 9 Merchant Admin UI bugs across all 5 Playwright E2E families: TipTap
+  toolbar focus loss, stale mobile Settings back links, double-encoded
+  `disputeId` 404s in Next.js 16, dropped `Idempotency-Key` and holds on
+  `/orders/[id]/return`, `MenuTree` rAF focus races, premature `FulfillPanel`
+  close on refresh, `pendingRefundMinor` omission on `/orders/[id]/refund`,
+  GDPR-erased customer SSR crash on `/drafts/new`, and cold-cache
+  `/finance/payouts` lease races. (#65)
+- Fixed cron startup stalls with an immediate atomic `bootOnly` health snapshot
+  and `start_interval: 2s` across Compose templates, normalized `SMTP_SECURE`
+  booleans in `src/email/config.ts`, enabled first-click `/playground` demo
+  checkout with distinct clean-room editorial SVG placeholders, and hardened
+  `archway` CLI error reporting, currency formatting, and LTS `--demo` checks. (#65)
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.14`.
+
 ## [0.1.0-beta.13] - 2027-01-01
 
 ### Fixed
@@ -545,7 +605,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...HEAD
+[0.1.0-beta.14]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...v0.1.0-beta.12
 [0.1.0-beta.11]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...v0.1.0-beta.11

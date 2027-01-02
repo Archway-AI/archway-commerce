@@ -32,6 +32,7 @@ vi.mock("@archwayai/ui/frame", async (original) => {
           "data-testid": "frame",
           "data-title": title,
           "data-back-label": nav.kind === "list" && nav.back ? nav.back.label : "",
+          "data-back-href": nav.kind === "list" && nav.back ? nav.back.href : "",
         },
         nav.kind === "list" ? createElement("div", { "data-testid": "column" }, nav.children as never) : null,
         createElement("main", null, children as never),
@@ -227,5 +228,61 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
       listInColumn: false,
       inlineNav: false,
     });
+  });
+
+  it("resolves Back to Settings for sibling layouts without flashing stale general href on phone", async () => {
+    const realisticItems: MenuItem[] = [
+      { id: "general", label: "General", href: "/settings/general", scope: "store" },
+      { id: "data", label: "Data", href: "/settings/archway/data", scope: "platform" },
+      { id: "approvals", label: "Approvals", href: "/approvals", scope: "platform" },
+    ];
+    const renderWithMenu = (includeMenu: boolean) =>
+      createElement(
+        AdminShell,
+        {
+          hasSettings: true,
+          consoleSession: null,
+          accountName: "Sam Staff",
+          storeName: "Fieldwork Goods",
+          storeAction: { label: "General settings", href: "/settings/general" },
+          nav: navForRole("owner"),
+          signOutAction: "/api/auth/sign-out",
+        } as never,
+        includeMenu
+          ? createElement(
+              SettingsMenu,
+              {
+                items: realisticItems,
+                loadFailed: false,
+                storeName: "Fieldwork Goods",
+                domain: "shop.example.com",
+              } as never,
+              createElement("p", null, "Page content"),
+            )
+          : createElement("p", null, "Loading sibling layout"),
+      );
+
+    state.pathname = "/settings/archway/data";
+    state.search = "";
+    setViewport(390, 16);
+    root = createRoot(container as never);
+    await act(async () => { root!.render(renderWithMenu(true)); });
+    const backHref = () => container.descendants().find((n) => n.getAttribute("data-testid") === "frame")!.getAttribute("data-back-href");
+    expect(backHref()).toBe("/settings?selected=data");
+
+    // Returning to the phone Settings index must not clobber Back to Settings with selected=general.
+    state.pathname = "/settings";
+    state.search = "selected=data";
+    await act(async () => { root!.render(renderWithMenu(true)); });
+
+    // Approvals is a workspace page of the shared frame, not a Settings page: the workspace menu with Home marked, and no link back to Settings.
+    const appFrame = vi.spyOn(await import("@archwayai/ui/frame"), "AppFrame");
+    state.pathname = "/approvals";
+    state.search = "";
+    await act(async () => { root!.render(renderWithMenu(false)); });
+    expect(appFrame.mock.lastCall![0].nav).toMatchObject({ kind: "menu", currentId: "home" });
+    expect(appFrame.mock.lastCall![0].back).toBeUndefined();
+    expect(backHref()).toBe("");
+    appFrame.mockRestore();
   });
 });

@@ -2,6 +2,7 @@
 // schema.ts. The SQL is authoritative, so any difference fails the test. Needs DATABASE_URL (the server's admin
 // login); the test creates `<database>_drift_<pid>` beside it and drops it afterwards.
 import { firstDiffSummary, generateCanonicalSchema, SCHEMA_SNAPSHOT_PATH } from "../../scripts/db-schema-snapshot.ts";
+import { requirePgTool } from "../../scripts/lib/pg-tools.ts";
 import { runMigrationFile } from "./migration-sql.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -169,9 +170,10 @@ describe("Drizzle models match the migrated catalog", () => {
       connection.hostname = "127.0.0.1";
       connection.port = "5432";
     }
+    const pgDumpBin = container ? null : requirePgTool("pg_dump", { minMajor: 18 }).bin;
     const dumpKey = randomUUID().replaceAll("-", "");
     const args = ["--schema-only", "--restrict-key", dumpKey, "--dbname", connection.href];
-    const dump = () => execFileSync(container ? "docker" : "pg_dump",
+    const dump = () => execFileSync(container ? "docker" : pgDumpBin!,
       container ? ["exec", "-e", "PGPASSWORD", container, "pg_dump", ...args] : args, {
         encoding: "utf8",
         maxBuffer: 16 << 20,

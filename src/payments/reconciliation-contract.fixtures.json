@@ -1,0 +1,1645 @@
+{
+  "version": 1,
+  "description": "Canonical shared reconciliation contract test fixtures for Server, Admin, CLI, and MCP.",
+  "allowedResolutionsCases": [
+    {
+      "id": "allow-paypal-refund",
+      "description": "PayPal refund allows confirm, bind_candidate, and mark_failed",
+      "provider": "paypal",
+      "operation": "refund",
+      "expected": ["confirm", "bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-refund",
+      "description": "Braintree refund allows confirm, bind_candidate, and mark_failed",
+      "provider": "braintree",
+      "operation": "refund",
+      "expected": ["confirm", "bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-refund",
+      "description": "Stripe refund never allows bind_candidate or generic confirm",
+      "provider": "stripe",
+      "operation": "refund",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-adyen-refund",
+      "description": "Adyen refund never allows bind_candidate",
+      "provider": "adyen",
+      "operation": "refund",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-nmi-refund",
+      "description": "NMI refund never allows bind_candidate",
+      "provider": "nmi",
+      "operation": "refund",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-authorizenet-refund",
+      "description": "Authorize.Net refund never allows bind_candidate",
+      "provider": "authorizenet",
+      "operation": "refund",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-paypal-external-refund",
+      "description": "PayPal external_refund allows confirm and mark_failed only",
+      "provider": "paypal",
+      "operation": "external_refund",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-external-refund",
+      "description": "Braintree external_refund allows confirm and mark_failed only",
+      "provider": "braintree",
+      "operation": "external_refund",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-external-refund",
+      "description": "Stripe external_refund has no live verification path",
+      "provider": "stripe",
+      "operation": "external_refund",
+      "expected": []
+    },
+    {
+      "id": "allow-braintree-refund-poll",
+      "description": "refund_poll never allows bind_candidate",
+      "provider": "braintree",
+      "operation": "refund_poll",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-paypal-credit",
+      "description": "credit never allows bind_candidate",
+      "provider": "paypal",
+      "operation": "credit",
+      "expected": ["mark_failed"]
+    },
+    {
+      "id": "allow-paypal-confirm",
+      "description": "confirm allows confirm, refund_or_void, and mark_failed",
+      "provider": "paypal",
+      "operation": "confirm",
+      "expected": ["confirm", "refund_or_void", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-confirm",
+      "description": "Stripe confirm allows confirm, refund_or_void, and mark_failed",
+      "provider": "stripe",
+      "operation": "confirm",
+      "expected": ["confirm", "refund_or_void", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-capture",
+      "description": "capture allows confirm and mark_failed only",
+      "provider": "stripe",
+      "operation": "capture",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-order-capture",
+      "description": "order_capture allows confirm and mark_failed only",
+      "provider": "braintree",
+      "operation": "order_capture",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-paypal-void",
+      "description": "void allows confirm and mark_failed only",
+      "provider": "paypal",
+      "operation": "void",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-order-void",
+      "description": "order_void allows confirm and mark_failed only",
+      "provider": "stripe",
+      "operation": "order_void",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-authorize-chargeMit-payment",
+      "description": "authorize allows confirm and mark_failed",
+      "provider": "adyen",
+      "operation": "authorize",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-chargeMit",
+      "description": "chargeMit allows confirm and mark_failed",
+      "provider": "stripe",
+      "operation": "chargeMit",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "allow-payment",
+      "description": "payment allows confirm and mark_failed",
+      "provider": "nmi",
+      "operation": "payment",
+      "expected": ["confirm", "mark_failed"]
+    },
+    {
+      "id": "deny-createSession",
+      "description": "createSession is not reconcilable",
+      "provider": "paypal",
+      "operation": "createSession",
+      "expected": []
+    },
+    {
+      "id": "deny-unknown-provider",
+      "description": "unknown provider fails closed",
+      "provider": "mystery",
+      "operation": "confirm",
+      "expected": []
+    }
+  ],
+  "resolveResponseCases": [
+    {
+      "id": "valid-base-confirm-paid",
+      "description": "Base confirm without operation accepts paid",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_confirm_paid",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-base-confirm-authorized",
+      "description": "Base confirm without operation accepts authorized",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_confirm_auth",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "AUTH-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-base-confirm-voided",
+      "description": "Base confirm without operation accepts voided for manual void compatibility",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_confirm_void",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "tx_void_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-capture-paid",
+      "description": "capture confirm accepts paid",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-order-capture-settled-case-insensitive",
+      "description": "order_capture confirm normalizes whitespace and casing on settled",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ord_cap_settled",
+        "operation": "order_capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "  SETTLED  ",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-void-voided",
+      "description": "void confirm accepts voided",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_void_ok",
+        "operation": "void",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "AUTH-VOID-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-order-void-voided",
+      "description": "order_void confirm accepts voided",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ord_void_ok",
+        "operation": "order_void",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_void_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-checkout-authorized",
+      "description": "checkout confirm accepts authorized for manual-capture checkout",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_chk_auth",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "AUTH-CHK-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-chargeMit-paid",
+      "description": "chargeMit confirm accepts paid",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_mit_paid",
+        "operation": "chargeMit",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_mit_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-refund-succeeded",
+      "description": "refund confirm accepts succeeded",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ref_ok",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "succeeded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-confirm-external-refund-refunded",
+      "description": "external_refund confirm accepts refunded",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "rf_ext_1",
+        "operation": "external_refund",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rf_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-bind-candidate-paypal-refunded",
+      "description": "PayPal refund bind_candidate accepts refunded",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pp_bind",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-PP-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-bind-candidate-braintree-settled",
+      "description": "Braintree refund bind_candidate accepts settled",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bt_bind",
+        "operation": "refund",
+        "provider": "braintree",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "settled",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rf_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-refund-or-void-refunded",
+      "description": "refund_or_void on confirm accepts refunded",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_ref",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-ROV-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "checkoutReleased": true
+      }
+    },
+    {
+      "id": "valid-refund-or-void-voided",
+      "description": "refund_or_void on confirm accepts voided",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_void",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_tx_void_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "checkoutReleased": true
+      }
+    },
+    {
+      "id": "valid-mark-failed-capture-authorized",
+      "description": "capture mark_failed accepts authorized (capture never executed)",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_mf_auth",
+        "operation": "capture",
+        "provider": "braintree",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_auth_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-mark-failed-order-capture-voided",
+      "description": "order_capture mark_failed accepts voided",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ocap_mf_void",
+        "operation": "order_capture",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_voided_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-mark-failed-void-paid",
+      "description": "void mark_failed accepts paid (void lost race to capture)",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_void_mf_paid",
+        "operation": "void",
+        "provider": "paypal",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-mark-failed-order-void-authorized",
+      "description": "order_void mark_failed accepts authorized",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ovoid_mf_auth",
+        "operation": "order_void",
+        "provider": "adyen",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "adyen_auth_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-mark-failed-confirm-authorization-expired",
+      "description": "confirm mark_failed accepts authorization_expired",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_chk_mf_exp",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorization_expired",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_exp_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-mark-failed-refund-payment-failed",
+      "description": "refund mark_failed accepts payment_failed",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ref_mf_fail",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "payment_failed",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-FAIL-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-non-resolved-provider-pending",
+      "description": "provider_pending with reconciling state and nextDueAt is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bt_sfs",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_tx_sfs",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-non-resolved-ownership-bound-pending",
+      "description": "ownership_bound_pending on PayPal bind_candidate is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pp_bound_pend",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "bind_candidate",
+        "state": "reconciling",
+        "resolutionStatus": "ownership_bound_pending",
+        "resolved": false,
+        "providerStatus": "pending",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "RF-PEND-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-non-resolved-provider-failed",
+      "description": "provider_failed with needs_manual_resolution and null nextDueAt is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bt_bind_fail",
+        "operation": "refund",
+        "provider": "braintree",
+        "resolution": "bind_candidate",
+        "state": "needs_manual_resolution",
+        "resolutionStatus": "provider_failed",
+        "resolved": false,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rf_fail",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-non-resolved-checkout-release-pending",
+      "description": "checkout_release_pending with checkoutReleased=false is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_rel_pend",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "reconciling",
+        "resolutionStatus": "checkout_release_pending",
+        "resolved": false,
+        "providerStatus": "voided",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "AUTH-REL-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "checkoutReleased": false
+      }
+    },
+    {
+      "id": "valid-non-resolved-local-settlement-pending-reconciling",
+      "description": "local_settlement_pending with reconciling and nextDueAt is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_lsp_rec",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "local_settlement_pending",
+        "resolved": false,
+        "providerStatus": "paid",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "pi_lsp_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "valid-non-resolved-local-settlement-pending-manual",
+      "description": "local_settlement_pending with needs_manual_resolution and null nextDueAt is coherent",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_lsp_man",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "needs_manual_resolution",
+        "resolutionStatus": "local_settlement_pending",
+        "resolved": false,
+        "providerStatus": "succeeded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-LATE-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-pending",
+      "description": "v6 probe: confirm resolved rejects pending",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_pend",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "pending",
+        "nextDueAt": null,
+        "providerReferenceId": "tx_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-submitted-for-settlement",
+      "description": "v6 probe: confirm resolved rejects submitted_for_settlement",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_sfs",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": null,
+        "providerReferenceId": "tx_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-failed",
+      "description": "v6 probe: confirm resolved rejects failed",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_fail",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_fail",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-cancelled",
+      "description": "v6 probe: confirm resolved rejects cancelled",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_cancelled",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "cancelled",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-CANC",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-canceled",
+      "description": "v6 probe: confirm resolved rejects canceled",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_canceled",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "canceled",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_canc",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-authorization-expired",
+      "description": "v6 probe: confirm resolved rejects authorization_expired",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_authexp",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorization_expired",
+        "nextDueAt": null,
+        "providerReferenceId": "tx_authexp",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-payment-failed",
+      "description": "v6 probe: confirm resolved rejects payment_failed",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_payfail",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "payment_failed",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_payfail",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-requires-review",
+      "description": "v6 probe: confirm resolved rejects requires_review",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_review",
+        "provider": "adyen",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "requires_review",
+        "nextDueAt": null,
+        "providerReferenceId": "adyen_rev",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-unknown-string",
+      "description": "v6 probe: confirm resolved rejects arbitrary unknown status strings",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_unknown",
+        "provider": "nmi",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "gateway_limbo_status",
+        "nextDueAt": null,
+        "providerReferenceId": "nmi_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-null-provider-status",
+      "description": "confirm resolved rejects null providerStatus",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_null",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": null,
+        "nextDueAt": null,
+        "providerReferenceId": "pi_null",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-capture-voided",
+      "description": "v6 probe: capture confirm rejects voided",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_voided",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_void",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-capture-authorized",
+      "description": "v6 probe: capture confirm rejects authorized",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_auth",
+        "operation": "capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_auth_cap",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-order-capture-authorized",
+      "description": "order_capture confirm rejects authorized",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ocap_auth",
+        "operation": "order_capture",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "AUTH-OCAP",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-void-paid",
+      "description": "void confirm rejects paid",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_void_paid",
+        "operation": "void",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_paid_void",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-confirm-chargeMit-authorized",
+      "description": "chargeMit confirm rejects authorized",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_mit_auth",
+        "operation": "chargeMit",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_mit_auth",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-bind-candidate-paid",
+      "description": "v6 probe: bind_candidate resolved rejects paid",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bind_paid",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-PAID",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-bind-candidate-pending",
+      "description": "v6 probe: bind_candidate resolved rejects pending",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bind_pend",
+        "operation": "refund",
+        "provider": "braintree",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "pending",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rf_pend",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-bind-candidate-stripe",
+      "description": "bind_candidate rejects stripe provider",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bind_stripe",
+        "operation": "refund",
+        "provider": "stripe",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "re_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-refund-or-void-paid",
+      "description": "v6 probe: refund_or_void resolved rejects paid",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_paid",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-ROV",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-refund-or-void-failed",
+      "description": "v6 probe: refund_or_void resolved rejects failed",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_fail",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-FAIL",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-refund-or-void-requires-review",
+      "description": "v6 probe: refund_or_void resolved rejects requires_review",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_rev",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "requires_review",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rev",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-void-voided",
+      "description": "v6 probe: void mark_failed forbids voided",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_void_mf_voided",
+        "operation": "void",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "voided",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_v",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-order-void-cancelled",
+      "description": "order_void mark_failed forbids cancelled",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ovoid_mf_canc",
+        "operation": "order_void",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "cancelled",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_vc",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-capture-paid",
+      "description": "v6 probe: capture mark_failed forbids paid",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_mf_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_paid",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-order-capture-settled",
+      "description": "order_capture mark_failed forbids settled",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ocap_mf_settled",
+        "operation": "order_capture",
+        "provider": "braintree",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "settled",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_settled",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-confirm-paid",
+      "description": "confirm mark_failed forbids paid",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_chk_mf_paid",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-MF",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-confirm-authorized",
+      "description": "confirm mark_failed forbids authorized",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_chk_mf_auth",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "authorized",
+        "nextDueAt": null,
+        "providerReferenceId": "AUTH-MF",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-refund-refunded",
+      "description": "refund mark_failed forbids refunded",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_ref_mf_ref",
+        "operation": "refund",
+        "provider": "paypal",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-OK",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mark-failed-requires-review",
+      "description": "mark_failed rejects requires_review (not in failure allowlist)",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_mf_rev",
+        "operation": "refund",
+        "provider": "braintree",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "requires_review",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rev_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-resolved-checkout-released-false",
+      "description": "resolved forbids checkoutReleased=false",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rel_false",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-REL",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "checkoutReleased": false
+      }
+    },
+    {
+      "id": "invalid-resolved-next-due-at-non-null",
+      "description": "resolved forbids non-null nextDueAt",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nextdue",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "settled",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-resolved-flag-false",
+      "description": "resolutionStatus=resolved requires resolved=true",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_res_false",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": false,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-resolved-mark-failed-confirmed-state",
+      "description": "mark_failed resolved requires state=refused",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_mf_conf",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_3",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-resolved-refund-or-void-confirmed-state",
+      "description": "refund_or_void resolved requires state=refused",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_rov_conf",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-3",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-provider-pending-terminal-state",
+      "description": "provider_pending forbids terminal state=confirmed",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pp_term",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-provider-pending-null-next-due-at",
+      "description": "provider_pending requires non-null nextDueAt",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pp_nonext",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_3",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-checkout-release-pending-released-true",
+      "description": "checkout_release_pending requires checkoutReleased=false",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_crp_true",
+        "provider": "paypal",
+        "resolution": "refund_or_void",
+        "state": "reconciling",
+        "resolutionStatus": "checkout_release_pending",
+        "resolved": false,
+        "providerStatus": "voided",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "AUTH-2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "checkoutReleased": true
+      }
+    },
+    {
+      "id": "invalid-provider-failed-non-null-next-due-at",
+      "description": "provider_failed requires nextDueAt=null",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pf_next",
+        "provider": "paypal",
+        "resolution": "bind_candidate",
+        "state": "needs_manual_resolution",
+        "resolutionStatus": "provider_failed",
+        "resolved": false,
+        "providerStatus": "failed",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "RF-4",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-disallowed-resolution-for-operation",
+      "description": "capture forbids refund_or_void resolution",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_rov",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_rov",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-unknown-operation",
+      "description": "unknown operation fails closed",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bogus",
+        "operation": "createSession",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-BOGUS",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-unknown-provider-confirm",
+      "description": "unknown provider is rejected on confirm, not just bind_candidate",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_unknown_prov_confirm",
+        "provider": "bogus",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "bogus_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-missing-provider-bind-candidate",
+      "description": "bind_candidate requires a paypal or braintree provider and rejects omitted provider",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_missing_prov_bind",
+        "operation": "refund",
+        "resolution": "bind_candidate",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-NO-PROV",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-refund-poll-confirm",
+      "description": "refund_poll allows mark_failed only and rejects confirm",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_refpoll_confirm",
+        "operation": "refund_poll",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_rf_poll_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-credit-confirm",
+      "description": "credit allows mark_failed only and rejects confirm",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_credit_confirm",
+        "operation": "credit",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-CREDIT-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-payment-refund-or-void",
+      "description": "payment allows confirm and mark_failed only and rejects refund_or_void",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_payment_rov",
+        "operation": "payment",
+        "provider": "nmi",
+        "resolution": "refund_or_void",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "nmi_rov_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-stripe-refund-confirm",
+      "description": "Stripe refund allows mark_failed only and rejects confirm",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_stripe_ref_confirm",
+        "operation": "refund",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "re_stripe_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-stripe-external-refund-confirm",
+      "description": "Stripe external_refund has no allowed resolutions and rejects confirm",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "rf_stripe_ext_confirm",
+        "operation": "external_refund",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "re_stripe_ext_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mixed-case-resolution",
+      "description": "resolution, state, and resolutionStatus must match canonical lowercase enum values",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_mixed_case",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "CONFIRM",
+        "state": "CONFIRMED",
+        "resolutionStatus": "RESOLVED",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_case_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    }
+  ]
+}

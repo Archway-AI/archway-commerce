@@ -111,6 +111,7 @@ export type RefundPayloadInspection =
   | { kind: "pending_provider"; refundId: string | null; providerStatus: string; refundIds?: string[]; legs?: RefundSettlementLeg[] }
   | { kind: "pending_approval"; requestId: string; reason: string; level?: number }
   | { kind: "failed"; refundId: string | null; providerStatus: string; message?: string; refundIds?: string[]; legs?: RefundSettlementLeg[] }
+  | { kind: "uncertain"; refundId: string | null; providerStatus: string; detail: string; refundIds?: string[]; legs?: RefundSettlementLeg[] }
   | { kind: "not_refund" };
 
 const SETTLED_REFUND_STATUSES = new Set(["succeeded", "settled", "completed"]);
@@ -120,11 +121,31 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function parseRefundSettlementLegs(raw: unknown): RefundSettlementLeg[] {
-  if (!Array.isArray(raw)) return [];
+type ParsedLegsDetail = {
+  provided: boolean;
+  legs: RefundSettlementLeg[];
+  hasInvalidEntry: boolean;
+  hasDuplicateId: boolean;
+  nonArray: boolean;
+};
+
+function parseRefundSettlementLegsDetailed(raw: unknown): ParsedLegsDetail {
+  if (raw === undefined || raw === null) {
+    return { provided: false, legs: [], hasInvalidEntry: false, hasDuplicateId: false, nonArray: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { provided: true, legs: [], hasInvalidEntry: true, hasDuplicateId: false, nonArray: true };
+  }
   const legs: RefundSettlementLeg[] = [];
+  const seenIds = new Set<string>();
+  let hasInvalidEntry = false;
+  let hasDuplicateId = false;
+
   for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      hasInvalidEntry = true;
+      continue;
+    }
     const rec = item as Record<string, unknown>;
     const refundId = nonEmptyString(rec.refundId);
     const provider = nonEmptyString(rec.provider);
@@ -135,20 +156,63 @@ function parseRefundSettlementLegs(raw: unknown): RefundSettlementLeg[] {
         : typeof rec.amountMinor === "number" && Number.isFinite(rec.amountMinor)
           ? String(rec.amountMinor)
           : null;
-    if (!refundId || !provider || !status || amountMinor === null) continue;
+    if (!refundId || !provider || !status || amountMinor === null) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (seenIds.has(refundId)) {
+      hasDuplicateId = true;
+      continue;
+    }
+    seenIds.add(refundId);
     legs.push({ refundId, provider, status, amountMinor });
   }
-  return legs;
+  return { provided: true, legs, hasInvalidEntry, hasDuplicateId, nonArray: false };
 }
 
-function parseRefundIdList(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
+type ParsedIdsDetail = {
+  provided: boolean;
+  ids: string[];
+  hasInvalidEntry: boolean;
+  hasDuplicateId: boolean;
+  nonArray: boolean;
+};
+
+function parseRefundIdListDetailed(raw: unknown): ParsedIdsDetail {
+  if (raw === undefined || raw === null) {
+    return { provided: false, ids: [], hasInvalidEntry: false, hasDuplicateId: false, nonArray: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { provided: true, ids: [], hasInvalidEntry: true, hasDuplicateId: false, nonArray: true };
+  }
   const ids: string[] = [];
+  let hasInvalidEntry = false;
+  let hasDuplicateId = false;
   for (const item of raw) {
     const id = nonEmptyString(item);
-    if (id && !ids.includes(id)) ids.push(id);
+    if (!id) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (ids.includes(id)) {
+      hasDuplicateId = true;
+      continue;
+    }
+    ids.push(id);
   }
-  return ids;
+  return { provided: true, ids, hasInvalidEntry, hasDuplicateId, nonArray: false };
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((id) => setA.has(id));
+}
+
+function sameLegs(a: readonly RefundSettlementLeg[], b: readonly RefundSettlementLeg[]): boolean {
+  if (a.length !== b.length) return false;
+  const byId = new Map(a.map((leg) => [leg.refundId, leg.status.trim().toLowerCase()]));
+  return b.every((leg) => byId.get(leg.refundId) === leg.status.trim().toLowerCase());
 }
 
 function collectRefundIds(
@@ -170,41 +234,123 @@ function classifyRefundStatusValue(
   refundRecord: Record<string, unknown> | null,
   refundIds: string[],
   legs: RefundSettlementLeg[],
+  integrity: {
+    declaredIds: readonly string[];
+    legsProvided: boolean;
+    idsProvided: boolean;
+    inconsistentReason: string | null;
+  },
 ): Exclude<RefundPayloadInspection, { kind: "not_refund" }> {
   const extra = {
     ...(refundIds.length > 0 ? { refundIds } : {}),
     ...(legs.length > 0 ? { legs } : {}),
   };
 
-  if (legs.length > 0) {
-    const failedLeg = legs.find((l) => FAILED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
-    if (failedLeg) {
-      const normalized = failedLeg.status.trim().toLowerCase();
-      const message =
-        nonEmptyString(refundRecord?.failureReason) ??
-        nonEmptyString(refundRecord?.error) ??
-        nonEmptyString(record.error) ??
-        nonEmptyString(record.message);
-      return { kind: "failed", refundId, providerStatus: normalized, ...(message ? { message } : {}), ...extra };
-    }
-    const pendingLeg = legs.find((l) => !SETTLED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
-    if (pendingLeg) {
-      const normalized = pendingLeg.status.trim().toLowerCase() || "pending";
-      return { kind: "pending_provider", refundId, providerStatus: normalized, ...extra };
-    }
-  }
-
-  const normalized = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "unknown";
-  if (SETTLED_REFUND_STATUSES.has(normalized)) {
-    return { kind: "settled", refundId, providerStatus: normalized, ...extra };
-  }
+  const normalized = typeof rawStatus === "string" && rawStatus.trim() ? rawStatus.trim().toLowerCase() : null;
   if (normalized === "pending_approval") {
     const requestId = nonEmptyString(record.requestId) ?? nonEmptyString(record.approvalId) ?? refundId ?? "";
     const reason = nonEmptyString(record.reason) ?? "Waiting for approval";
     const level = typeof record.level === "number" ? record.level : undefined;
     return { kind: "pending_approval", requestId, reason, ...(level !== undefined ? { level } : {}) };
   }
-  if (FAILED_REFUND_STATUSES.has(normalized)) {
+
+  if (integrity.inconsistentReason) {
+    return {
+      kind: "uncertain",
+      refundId,
+      providerStatus: "inconsistent",
+      detail: integrity.inconsistentReason,
+      ...extra,
+    };
+  }
+
+  const legById = new Map(legs.map((leg) => [leg.refundId, leg]));
+  const missingDeclaredIds =
+    integrity.declaredIds.length > 0
+      ? integrity.legsProvided
+        ? integrity.declaredIds.filter((id) => !legById.has(id))
+        : integrity.declaredIds.filter((id) => id !== refundId)
+      : [];
+  const extraLegIds =
+    integrity.declaredIds.length > 0
+      ? legs.filter((leg) => !integrity.declaredIds.includes(leg.refundId)).map((leg) => leg.refundId)
+      : [];
+
+  if (extraLegIds.length > 0) {
+    return {
+      kind: "uncertain",
+      refundId,
+      providerStatus: "inconsistent",
+      detail: "Refund payload included settlement legs that do not match the declared refundIds.",
+      ...extra,
+    };
+  }
+
+  if (integrity.legsProvided && legs.length === 0 && (integrity.declaredIds.length > 0 || (normalized !== null && SETTLED_REFUND_STATUSES.has(normalized)))) {
+    return {
+      kind: "uncertain",
+      refundId,
+      providerStatus: "incomplete_legs",
+      detail: "Refund payload returned an empty legs array without settled leg evidence.",
+      ...extra,
+    };
+  }
+
+  if (integrity.idsProvided && integrity.declaredIds.length === 0 && normalized !== null && SETTLED_REFUND_STATUSES.has(normalized)) {
+    return {
+      kind: "uncertain",
+      refundId,
+      providerStatus: "incomplete_legs",
+      detail: "Refund payload declared an empty refundIds array alongside a settled status.",
+      ...extra,
+    };
+  }
+
+  if (missingDeclaredIds.length > 0) {
+    if (normalized === null || SETTLED_REFUND_STATUSES.has(normalized)) {
+      return {
+        kind: "uncertain",
+        refundId,
+        providerStatus: "incomplete_legs",
+        detail: "Refund payload is missing settlement legs for one or more declared refundIds.",
+        ...extra,
+      };
+    }
+    const failedLeg = legs.find((l) => FAILED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
+    if (failedLeg || FAILED_REFUND_STATUSES.has(normalized)) {
+      const failedStatus = failedLeg ? failedLeg.status.trim().toLowerCase() : normalized;
+      const message =
+        nonEmptyString(refundRecord?.failureReason) ??
+        nonEmptyString(refundRecord?.error) ??
+        nonEmptyString(record.error) ??
+        nonEmptyString(record.message);
+      return { kind: "failed", refundId, providerStatus: failedStatus, ...(message ? { message } : {}), ...extra };
+    }
+    return { kind: "pending_provider", refundId, providerStatus: normalized, ...extra };
+  }
+
+  if (legs.length > 0) {
+    const failedLeg = legs.find((l) => FAILED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
+    if (failedLeg) {
+      const failedStatus = failedLeg.status.trim().toLowerCase();
+      const message =
+        nonEmptyString(refundRecord?.failureReason) ??
+        nonEmptyString(refundRecord?.error) ??
+        nonEmptyString(record.error) ??
+        nonEmptyString(record.message);
+      return { kind: "failed", refundId, providerStatus: failedStatus, ...(message ? { message } : {}), ...extra };
+    }
+    const pendingLeg = legs.find((l) => !SETTLED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
+    if (pendingLeg) {
+      const pendingStatus = pendingLeg.status.trim().toLowerCase() || "pending";
+      return { kind: "pending_provider", refundId, providerStatus: pendingStatus, ...extra };
+    }
+  }
+
+  if (normalized !== null && SETTLED_REFUND_STATUSES.has(normalized)) {
+    return { kind: "settled", refundId, providerStatus: normalized, ...extra };
+  }
+  if (normalized !== null && FAILED_REFUND_STATUSES.has(normalized)) {
     const message =
       nonEmptyString(refundRecord?.failureReason) ??
       nonEmptyString(refundRecord?.error) ??
@@ -212,13 +358,14 @@ function classifyRefundStatusValue(
       nonEmptyString(record.message);
     return { kind: "failed", refundId, providerStatus: normalized, ...(message ? { message } : {}), ...extra };
   }
-  return { kind: "pending_provider", refundId, providerStatus: normalized || "unknown", ...extra };
+  return { kind: "pending_provider", refundId, providerStatus: normalized ?? "unknown", ...extra };
 }
 
 /**
  * Inspects a 2xx JSON body for refund settlement state or governance approval envelopes.
  * Real refund responses carry `refund.status` ("succeeded" | "pending" | "failed" | null)
- * and may include multi-leg `refundIds` and `legs`. Any non-settled leg or status fails closed.
+ * and may include multi-leg `refundIds` and `legs`. Any missing, duplicate, contradictory,
+ * or non-settled leg or status fails closed.
  */
 export function inspectRefundPayload(data: unknown): RefundPayloadInspection {
   if (!data || typeof data !== "object" || Array.isArray(data)) return { kind: "not_refund" };
@@ -236,23 +383,83 @@ export function inspectRefundPayload(data: unknown): RefundPayloadInspection {
     return { kind: "pending_approval", requestId, reason, ...(level !== undefined ? { level } : {}) };
   }
 
-  const legs = parseRefundSettlementLegs(refundRecord?.legs ?? record.legs);
-  const rawIds = parseRefundIdList(refundRecord?.refundIds ?? record.refundIds);
+  const refundLegsInfo = parseRefundSettlementLegsDetailed(refundRecord?.legs);
+  const topLegsInfo = parseRefundSettlementLegsDetailed(record.legs);
+  const legsInfo = refundLegsInfo.provided ? refundLegsInfo : topLegsInfo;
 
-  if (!refundRecord && legs.length === 0 && rawIds.length === 0) return { kind: "not_refund" };
+  const refundIdsInfo = parseRefundIdListDetailed(refundRecord?.refundIds);
+  const topIdsInfo = parseRefundIdListDetailed(record.refundIds);
+  const idsInfo = refundIdsInfo.provided ? refundIdsInfo : topIdsInfo;
 
+  if (!refundRecord && !legsInfo.provided && !idsInfo.provided) return { kind: "not_refund" };
+
+  const legs = legsInfo.legs;
+  const rawIds = idsInfo.ids;
   const refundId = nonEmptyString(refundRecord?.id) ?? nonEmptyString(record.id) ?? rawIds[0] ?? legs[0]?.refundId ?? null;
   const refundIds = collectRefundIds(rawIds, legs);
 
+  let inconsistentReason: string | null = null;
+  if (refundLegsInfo.nonArray || topLegsInfo.nonArray) {
+    inconsistentReason = "Refund payload included a non-array legs field.";
+  } else if (refundIdsInfo.nonArray || topIdsInfo.nonArray) {
+    inconsistentReason = "Refund payload included a non-array refundIds field.";
+  } else if (refundLegsInfo.hasDuplicateId || topLegsInfo.hasDuplicateId) {
+    inconsistentReason = "Refund payload contained duplicate refund leg IDs.";
+  } else if (refundLegsInfo.hasInvalidEntry || topLegsInfo.hasInvalidEntry) {
+    inconsistentReason = "Refund payload contained an incomplete or blank refund leg entry.";
+  } else if (refundIdsInfo.hasDuplicateId || topIdsInfo.hasDuplicateId) {
+    inconsistentReason = "Refund payload contained duplicate entries in refundIds.";
+  } else if (refundIdsInfo.hasInvalidEntry || topIdsInfo.hasInvalidEntry) {
+    inconsistentReason = "Refund payload contained a blank or invalid entry in refundIds.";
+  } else if (refundLegsInfo.provided && topLegsInfo.provided && !sameLegs(refundLegsInfo.legs, topLegsInfo.legs)) {
+    inconsistentReason = "Refund payload had conflicting legs lists between refund and envelope.";
+  } else if (refundIdsInfo.provided && topIdsInfo.provided && !sameStringSet(refundIdsInfo.ids, topIdsInfo.ids)) {
+    inconsistentReason = "Refund payload had conflicting refundIds lists between refund and envelope.";
+  } else if (
+    refundRecord &&
+    typeof refundRecord.status === "string" &&
+    refundRecord.status.trim() &&
+    typeof record.status === "string" &&
+    record.status.trim() &&
+    refundRecord.status.trim().toLowerCase() !== record.status.trim().toLowerCase()
+  ) {
+    inconsistentReason = "Refund payload had conflicting top-level and refund status values.";
+  }
+
+  const integrity = {
+    declaredIds: rawIds,
+    legsProvided: legsInfo.provided,
+    idsProvided: idsInfo.provided,
+    inconsistentReason,
+  };
+
   if (refundRecord && "status" in refundRecord && refundRecord.status !== undefined) {
-    return classifyRefundStatusValue(refundRecord.status, refundId, record, refundRecord, refundIds, legs);
+    return classifyRefundStatusValue(refundRecord.status, refundId, record, refundRecord, refundIds, legs, integrity);
   }
   if (typeof record.status === "string" && record.status.trim()) {
-    return classifyRefundStatusValue(record.status, refundId, record, refundRecord, refundIds, legs);
+    return classifyRefundStatusValue(record.status, refundId, record, refundRecord, refundIds, legs, integrity);
+  }
+  if (inconsistentReason) {
+    return {
+      kind: "uncertain",
+      refundId,
+      providerStatus: "inconsistent",
+      detail: inconsistentReason,
+      ...(refundIds.length > 0 ? { refundIds } : {}),
+      ...(legs.length > 0 ? { legs } : {}),
+    };
   }
   if (legs.length > 0) {
     const allSettled = legs.every((l) => SETTLED_REFUND_STATUSES.has(l.status.trim().toLowerCase()));
-    return classifyRefundStatusValue(allSettled ? "succeeded" : "pending", refundId, record, refundRecord, refundIds, legs);
+    return classifyRefundStatusValue(
+      allSettled ? "succeeded" : "pending",
+      refundId,
+      record,
+      refundRecord,
+      refundIds,
+      legs,
+      integrity,
+    );
   }
   return {
     kind: "pending_provider",
@@ -335,6 +542,9 @@ export function classify(answer: Answer | null, open: OpenTry | null = null): Ou
     }
     if (refundState.kind === "pending_provider") {
       return { kind: "unknown", why: "provider_pending", detail: refundState.providerStatus };
+    }
+    if (refundState.kind === "uncertain") {
+      return { kind: "unknown", why: "server", detail: refundState.detail };
     }
     if (refundState.kind === "failed") {
       const msg = refundState.message

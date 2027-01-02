@@ -3,7 +3,7 @@
 import { TriangleAlert } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { createContext, useContext, useRef, useState, useEffect, type MouseEvent, type ComponentProps, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useRef, useState, useEffect, type MouseEvent, type ComponentProps, type ReactNode } from "react";
 import type { Role } from "../lib/session.ts";
 import type { ConsoleFrameStore } from "@archwayai/console-kit/frame";
 import { AppFrame, PageActions, type FrameIconName, type FrameNav, type FrameNavItem } from "@archwayai/ui/frame";
@@ -21,6 +21,7 @@ import { formatInt } from "../lib/format.ts";
 import { titleBarForPath, type AdminNavGroup, type AdminNavIconName, type AdminNavItem } from "../lib/nav.ts";
 import { usePhoneLayout } from "../lib/phone-layout.ts";
 import { markSettingsChoice } from "../lib/settings-focus.ts";
+import { resolveActiveSettingsItem, type SettingsMenuItem } from "../lib/settings-rail.ts";
 
 /** Commerce-specific 16x16 glyphs matching @archwayai/ui/frame stroke geometry for nav items not in @archwayai/ui's built-in GLYPHS set. */
 const CUSTOM_NAV_GLYPHS: Readonly<Record<string, { name: "tag" | "document"; paths: ReactNode }>> = {
@@ -229,10 +230,19 @@ function AdminShellFrame({
   const [page, setPage] = useState<FramePageState | null>(null);
   const [settingsColumn, setSettingsColumn] = useState<HTMLElement | null>(null);
   const [settingsHref, setSettingsHref] = useState("/settings");
+  const [settingsRailItems, setSettingsRailItems] = useState<readonly SettingsMenuItem[]>([]);
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
   const [badges, setBadges] = useState<HTMLDivElement | null>(null);
   const router = useRouter();
   const signOutForm = useRef<HTMLFormElement>(null);
+
+  const syncSettingsItems = useCallback((next: readonly SettingsMenuItem[]) => {
+    setSettingsRailItems((prev) =>
+      prev.length === next.length && prev.every((item, i) => item.id === next[i]?.id && item.href === next[i]?.href)
+        ? prev
+        : next,
+    );
+  }, []);
 
   // Promote only the Console picker here. The account menu retains any local action.
   const picker = consoleSession && storeAction && /^https?:\/\//.test(storeAction.href) && URL.canParse?.(storeAction.href)
@@ -322,12 +332,15 @@ function AdminShellFrame({
   const inventoryList = ["/inventory/levels", "/inventory/purchase-orders", "/inventory/transfers", "/inventory/waitlist"].includes(pathname);
   const groupEditor = pathname === "/segments" && (searchParams.has("id") || searchParams.has("new"));
   const tab = groupEditor || given?.hideTabs ? undefined : pages.find(item => item.href === (inventoryList ? "/inventory" : pathname));
+  const activeSettingsId = !settingsIndex ? resolveActiveSettingsItem(settingsRailItems, pathname, section) : undefined;
+  const resolvedSettingsHref = activeSettingsId ? `/settings?selected=${encodeURIComponent(activeSettingsId)}` : settingsHref;
+
   const frameNav: FrameNav = inSettings
     ? {
         kind: "list",
         label: "Settings",
         // On a phone the settings list is a page of its own, so a settings page goes back to it first.
-        back: phone && !settingsIndex ? { label: "Back to Settings", href: settingsHref } : { label: "Commerce", href: returnHref },
+        back: phone && !settingsIndex ? { label: "Back to Settings", href: resolvedSettingsHref } : { label: "Commerce", href: returnHref },
         children: <div ref={setSettingsColumn} className="h-full" />,
       }
     : {
@@ -345,7 +358,7 @@ function AdminShellFrame({
       };
 
   return (
-    <FrameSlotsProvider setNotice={setNotice} actions={actions} badges={badges} setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore} storeStatusLoading={consoleFrame === "loading"}>
+    <FrameSlotsProvider setNotice={setNotice} actions={actions} badges={badges} setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} setSettingsItems={syncSettingsItems} isShadowStore={isShadowStore} storeStatusLoading={consoleFrame === "loading"}>
       <LargeCounts.Provider value={{
         ...(ordersBadge === "999+" ? { "/orders": `${formatInt(openOrdersCount)} open unfulfilled orders` } : {}),
         ...(approvalsBadge === "999+" ? { [PENDING_APPROVALS]: `${formatInt(pendingApprovalsCount)} pending approvals` } : {}),
