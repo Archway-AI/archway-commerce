@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { testDatabase } from "../checkout/test-support.ts";
-import { govOutcomeOutbox, govReceipts, govRequests, orderPaymentSchedules, orders, orgs, shops } from "../db/schema.ts";
+import { govOutcomeOutbox, govReceipts, govRequests, orderPaymentSchedules, orders, orgs, shippingLabels, shops } from "../db/schema.ts";
 import {
   actionLedgerGovernance,
   actionPayloadDigest,
@@ -476,6 +476,10 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     "cm.order.collect_balance": async () => {
       ran.push("cm.order.collect_balance");
       return { status: 200, body: { collected: true } };
+    },
+    "cm.shipping_label.record_adjustment": async () => {
+      ran.push("cm.shipping_label.record_adjustment");
+      return { status: 201, body: { adjusted: true } };
     },
     "cm.payment.reconciliation_resolve": async () => {
       ran.push("cm.payment.reconciliation_resolve");
@@ -986,6 +990,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     await fresh();
     const orderId = randomUUID();
     const scheduleId = randomUUID();
+    const labelId = randomUUID();
     await t.db.insert(shops).values({ orgId, name: "North Shop", currency: "CAD", storefrontTokenSha256: "a".repeat(64) });
     await t.db.insert(orders).values({
       orgId,
@@ -1007,6 +1012,16 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       amountMinor: 12500n,
       currency: "CAD",
       status: "pending",
+    });
+    await t.db.insert(shippingLabels).values({
+      orgId,
+      id: labelId,
+      orderId,
+      direction: "outbound",
+      reference: `out:${orderId}:1`,
+      provider: "easypost",
+      status: "purchased",
+      currency: "CAD",
     });
 
     const gov = makeGov();
@@ -1039,12 +1054,22 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(collect.kind, "executed");
 
-    assert.equal(mock.proposals.length, 3);
+    // 4. cm.shipping_label.record_adjustment derives amount from body.amount and label currency, ignoring spoofed amountMinor/currency
+    const adjust = await governed(rt, {
+      action: "cm.shipping_label.record_adjustment",
+      params: { id: labelId, body: { amount: "10000.00", amountMinor: 1, currency: "USD" } },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(adjust.kind, "executed");
+
+    assert.equal(mock.proposals.length, 4);
     assert.deepEqual([mock.proposals[0]!.body.amountCents, mock.proposals[0]!.body.currency], [5000, "USD"]);
     assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
     assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
+    assert.deepEqual([mock.proposals[3]!.body.amountCents, mock.proposals[3]!.body.currency], [1000000, "CAD"]);
 
-    // 4. cm.order.collect_balance without an explicit bound scheduleId fails closed (prevents schedule substitution)
+    // 5. cm.order.collect_balance without an explicit bound scheduleId fails closed (prevents schedule substitution)
     const unboundCollect = { idOrNumber: orderId };
     const unboundPreview = await gov.preview("cm.order.collect_balance", unboundCollect, owner);
     assert.deepEqual([unboundPreview.decision, unboundPreview.code], ["deny", "money_amount_unavailable"]);
@@ -1053,7 +1078,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
 
-    // 5. Unresolvable money action fails closed before contacting Action Ledger
+    // 6. Unresolvable money action fails closed before contacting Action Ledger
     const unresolvedParams = { operationId: "op_missing", resolution: "confirm", reason: "verified" };
     const previewRes = await gov.preview("cm.payment.reconciliation_resolve", unresolvedParams, owner);
     assert.deepEqual([previewRes.decision, previewRes.code], ["deny", "money_amount_unavailable"]);
@@ -1061,7 +1086,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
-    assert.equal(mock.proposals.length, 3, "Action Ledger was not called for unbound or unresolvable money actions");
+    assert.equal(mock.proposals.length, 4, "Action Ledger was not called for unbound or unresolvable money actions");
   });
 
   test("(q) preview() honors never-throws contract when money-impact DB lookup fails", async () => {
@@ -1200,6 +1225,35 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     const timedOut = await tightGov.deliverOutcomes!({ orgId });
     assert.deepEqual(timedOut, { claimed: 1, delivered: 0, retrying: 1, refused: 0 });
     assert.equal(mock.completions.length, 0);
+  });
+
+  test("(r) concurrent refresh never overwrites a claimed in-flight execution as expired or rejected", async () => {
+    await fresh();
+    const gov = makeGov();
+
+    // Case 1: remote action expires while a concurrent caller claims the approved request during GET
+    const req1 = await gov.submit({ action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() });
+    assert.equal(req1.status, "approved");
+    mock.actions.get(req1.baseRequestId!)!.status = "expired";
+    mock.routeDelays = [{ match: new RegExp(`^GET /v1/actions/${req1.baseRequestId!}$`), delayMs: 80 }];
+    const getPromise1 = gov.get(orgId, req1.id);
+    await delay(20);
+    await t.db.update(govRequests).set({ claimedAt: clock }).where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, req1.id)));
+    const after1 = await getPromise1;
+    assert.equal(after1.status, "approved", "claimed execution is not overwritten as expired");
+    assert.ok(after1.claimedAt);
+
+    // Case 2: remote action is denied while a concurrent caller claims the approved request during GET
+    const req2 = await gov.submit({ action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() });
+    assert.equal(req2.status, "approved");
+    mock.declineInCockpit(req2.baseRequestId!, "wrong_judgment", "Late decline");
+    mock.routeDelays = [{ match: new RegExp(`^GET /v1/actions/${req2.baseRequestId!}$`), delayMs: 80 }];
+    const getPromise2 = gov.get(orgId, req2.id);
+    await delay(20);
+    await t.db.update(govRequests).set({ claimedAt: clock }).where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, req2.id)));
+    const after2 = await getPromise2;
+    assert.equal(after2.status, "approved", "claimed execution is not overwritten as rejected");
+    assert.ok(after2.claimedAt);
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {

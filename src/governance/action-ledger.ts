@@ -14,7 +14,7 @@
 // Fail closed: any transport error, timeout, 401/429/5xx, malformed JSON, digest mismatch, or
 // invalid/expired war_v1 warrant refuses execution and never falls back to standalone rules.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { govReceipts, govRequests, orderEdits, orderEditSessions, orderPaymentSchedules, orders, returns, shippingLabels, shops } from "../db/schema.ts";
@@ -418,27 +418,13 @@ function normalizeCurrency(raw: unknown): string | undefined {
   return CURRENCY_RE.test(trimmed) ? trimmed.toUpperCase() : undefined;
 }
 
-function extractMoneyFromObject(obj: Json): { amount?: number; currency?: string } {
+function extractTopLevelMoney(params: Params): { amount?: number; currency?: string } {
   let amount: number | undefined;
   for (const key of ["amountMinor", "initialMinor", "totalMinor", "owedMinor", "balanceMinor"] as const) {
-    amount = parseNonNegativeSafeInt(obj[key]);
+    amount = parseNonNegativeSafeInt(params[key]);
     if (amount !== undefined) break;
   }
-  const currency = normalizeCurrency(obj.currency);
-  return { amount, currency };
-}
-
-function extractParamMoney(params: Params): { amount?: number; currency?: string } {
-  const top = extractMoneyFromObject(params);
-  let amount = top.amount;
-  let currency = currencyOfParams(params) ?? top.currency;
-  for (const nestedKey of ["plan", "body"] as const) {
-    const nested = params[nestedKey];
-    if (!isObject(nested)) continue;
-    const found = extractMoneyFromObject(nested);
-    if (amount === undefined && found.amount !== undefined) amount = found.amount;
-    if (currency === undefined && found.currency !== undefined) currency = found.currency;
-  }
+  const currency = currencyOfParams(params) ?? normalizeCurrency(params.currency);
   return { amount, currency };
 }
 
@@ -451,9 +437,9 @@ export function buildActionLedgerProposal(
 ): ActionLedgerProposal {
   const movesMoney = isAction(action) ? ACTIONS[action].movesMoney : false;
   const target = deriveTarget(params, actor.orgId);
-  const extracted = extractParamMoney(params);
-  const amount = moneyOverride?.amountCents ?? extracted.amount;
-  const currency = moneyOverride?.currency ?? extracted.currency;
+  const extracted = moneyOverride !== undefined ? {} : extractTopLevelMoney(params);
+  const amount = moneyOverride !== undefined ? moneyOverride.amountCents : extracted.amount;
+  const currency = moneyOverride !== undefined ? moneyOverride.currency : extracted.currency;
   const hasMoneyAmount = amount !== undefined && currency !== undefined;
   const requireApproval = actor.requireApproval === true || (isOwnerOnly(action) && actor.kind === "agent");
   const risk: ActionLedgerRisk = movesMoney || isOwnerOnly(action) ? "high" : "standard";
@@ -490,6 +476,38 @@ function uuidParam(params: Params, keys: readonly string[]): string | null {
   return null;
 }
 
+async function shopCurrencyOf(db: Db, orgId: string): Promise<string | undefined> {
+  const [shop] = await db.select({ currency: shops.currency }).from(shops).where(eq(shops.orgId, orgId)).limit(1);
+  return normalizeCurrency(shop?.currency);
+}
+
+async function orderMoneyOf(
+  db: Db,
+  orgId: string,
+  orderId: string | null,
+): Promise<{ currency?: string; authAmount?: number; totalAmount?: number }> {
+  if (!orderId) return {};
+  const [order] = await db
+    .select({
+      currency: orders.currency,
+      authText: sql<string>`${orders.authorizedMinor}::text`,
+      totalText: sql<string>`${orders.totalMinor}::text`,
+    })
+    .from(orders)
+    .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)))
+    .limit(1);
+  if (!order) return {};
+  return {
+    currency: normalizeCurrency(order.currency),
+    authAmount: parseNonNegativeSafeInt(order.authText),
+    totalAmount: parseNonNegativeSafeInt(order.totalText),
+  };
+}
+
+/**
+ * Resolves trusted minor-unit amount and ISO-4217 currency per `movesMoney: true` action.
+ * Never trusts unrelated fields inside `params.body`; fails closed (`null`) if either value cannot be established.
+ */
 async function resolveMoneyImpact(
   db: Db,
   orgId: string,
@@ -497,133 +515,172 @@ async function resolveMoneyImpact(
   params: Params,
 ): Promise<MoneyImpactOverride | null> {
   if (!isAction(action) || !ACTIONS[action].movesMoney) return {};
-  const extracted = extractParamMoney(params);
-  let amount = extracted.amount;
-  let currency = extracted.currency;
 
-  if (action === "cm.order.collect_balance" && (amount === undefined || currency === undefined)) {
-    const scheduleId = uuidParam(params, ["scheduleId"]);
-    const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
-    if (!scheduleId) return null;
-    const [row] = await db
-      .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
-      .from(orderPaymentSchedules)
-      .where(
-        and(
-          eq(orderPaymentSchedules.orgId, orgId),
-          eq(orderPaymentSchedules.id, scheduleId),
-          ...(orderId ? [eq(orderPaymentSchedules.orderId, orderId)] : []),
-          inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
-        ),
-      )
-      .limit(1);
-    if (!row) return null;
-    amount ??= parseNonNegativeSafeInt(row.valueText);
-    currency ??= normalizeCurrency(row.currency);
-  }
-
-  if (action === "cm.shipping_label.record_adjustment" && (amount === undefined || currency === undefined)) {
-    const labelId = uuidParam(params, ["id", "labelId"]);
-    if (labelId) {
+  switch (action) {
+    case "cm.shipping_label.record_adjustment": {
+      const labelId = uuidParam(params, ["id", "labelId"]);
+      const rawDecimal = isObject(params.body) && typeof params.body.amount === "string" ? params.body.amount.trim() : null;
+      if (!labelId || !rawDecimal) return null;
       const [label] = await db
-        .select({ currency: shippingLabels.currency })
+        .select({ currency: shippingLabels.currency, status: shippingLabels.status })
         .from(shippingLabels)
         .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, labelId)))
         .limit(1);
-      const labelCurrency = normalizeCurrency(label?.currency);
-      if (labelCurrency) {
-        currency ??= labelCurrency;
-        const rawDecimal = isObject(params.body) && typeof params.body.amount === "string" ? params.body.amount.trim() : null;
-        if (amount === undefined && rawDecimal) {
-          try {
-            const signed = toMinor(rawDecimal, labelCurrency);
-            const magnitude = signed < 0n ? negateMinor(signed) : signed;
-            const num = minorAsNumber(magnitude);
-            if (num >= 0 && num <= MAX_ACTION_LEDGER_AMOUNT) amount = num;
-          } catch (error) {
-            if (!(error instanceof CurrencyError) && !(error instanceof RangeError)) throw error;
-          }
-        }
+      if (!label || (label.status !== "purchased" && label.status !== "purchased_unreadable")) return null;
+      const labelCurrency = normalizeCurrency(label.currency);
+      if (!labelCurrency) return null;
+      try {
+        const signed = toMinor(rawDecimal, labelCurrency);
+        const magnitude = signed < 0n ? negateMinor(signed) : signed;
+        const value = minorAsNumber(magnitude);
+        if (value < 0 || value > MAX_ACTION_LEDGER_AMOUNT) return null;
+        return { amountCents: value, currency: labelCurrency };
+      } catch (error) {
+        if (error instanceof CurrencyError || error instanceof RangeError) return null;
+        throw error;
       }
     }
-  }
 
-  if (currency === undefined) {
-    let orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
-    if (action === "cm.order_edit.commit") {
+    case "cm.gift_card.issue": {
+      if (!isObject(params.plan)) return null;
+      const amount = parseNonNegativeSafeInt(params.plan.initialMinor);
+      const currency = normalizeCurrency(params.plan.currency);
+      return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.order.collect_balance": {
+      const scheduleId = uuidParam(params, ["scheduleId"]);
+      const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
+      if (!scheduleId) return null;
+      const [row] = await db
+        .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
+        .from(orderPaymentSchedules)
+        .where(
+          and(
+            eq(orderPaymentSchedules.orgId, orgId),
+            eq(orderPaymentSchedules.id, scheduleId),
+            ...(orderId ? [eq(orderPaymentSchedules.orderId, orderId)] : []),
+            inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
+          ),
+        )
+        .limit(1);
+      if (!row) return null;
+      const amount = parseNonNegativeSafeInt(row.valueText);
+      const currency = normalizeCurrency(row.currency);
+      return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.order.mark_as_paid": {
+      const amount = parseNonNegativeSafeInt(params.amountMinor);
+      if (amount === undefined) return null;
+      const order = await orderMoneyOf(db, orgId, uuidParam(params, ["id", "orderId", "idOrNumber"]));
+      const currency = order.currency ?? (await shopCurrencyOf(db, orgId));
+      return currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.orders.capture":
+    case "cm.orders.void": {
+      const order = await orderMoneyOf(db, orgId, uuidParam(params, ["orderId", "idOrNumber", "id"]));
+      const explicitAmount = action === "cm.orders.capture" ? parseNonNegativeSafeInt(params.amountMinor) : undefined;
+      const fallbackAmount = order.authAmount !== undefined && order.authAmount > 0 ? order.authAmount : order.totalAmount;
+      const amount = explicitAmount ?? fallbackAmount;
+      const currency = order.currency ?? (await shopCurrencyOf(db, orgId));
+      return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.order_edit.commit": {
+      const amount = parseNonNegativeSafeInt(params.balanceMinor);
+      if (amount === undefined) return null;
       const sessionId = uuidParam(params, ["id", "sessionId"]);
+      let orderId: string | null = null;
       if (sessionId) {
         const [session] = await db
           .select({ orderId: orderEditSessions.orderId })
           .from(orderEditSessions)
           .where(and(eq(orderEditSessions.orgId, orgId), eq(orderEditSessions.id, sessionId)))
           .limit(1);
-        if (session) orderId = session.orderId;
+        orderId = session?.orderId ?? null;
       }
-    } else if (action === "cm.order_edit.send_payment_link" || action === "cm.order_edit.mark_paid") {
+      const order = await orderMoneyOf(db, orgId, orderId);
+      const currency = order.currency ?? (await shopCurrencyOf(db, orgId));
+      return currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.order_edit.send_payment_link":
+    case "cm.order_edit.mark_paid": {
+      const amount = parseNonNegativeSafeInt(params.owedMinor);
+      if (amount === undefined) return null;
       const editId = uuidParam(params, ["id", "editId"]);
+      let orderId: string | null = null;
       if (editId) {
         const [edit] = await db
           .select({ orderId: orderEdits.orderId })
           .from(orderEdits)
           .where(and(eq(orderEdits.orgId, orgId), eq(orderEdits.id, editId)))
           .limit(1);
-        if (edit) orderId = edit.orderId;
+        orderId = edit?.orderId ?? null;
       }
-    } else if (action === "cm.return.settle_exchange" || (action === "cm.payment.refund" && uuidParam(params, ["returnId"]))) {
+      const order = await orderMoneyOf(db, orgId, orderId);
+      const currency = order.currency ?? (await shopCurrencyOf(db, orgId));
+      return currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.draft_order.complete": {
+      const amount = parseNonNegativeSafeInt(params.totalMinor);
+      if (amount === undefined) return null;
+      const currency = currencyOfParams(params) ?? normalizeCurrency(params.currency) ?? (await shopCurrencyOf(db, orgId));
+      return currency !== undefined ? { amountCents: amount, currency } : null;
+    }
+
+    case "cm.return.settle_exchange": {
+      const amount = parseNonNegativeSafeInt(params.amountMinor);
+      if (amount === undefined) return null;
       const returnId = uuidParam(params, ["returnId"]);
+      let orderId: string | null = null;
       if (returnId) {
         const [ret] = await db
           .select({ orderId: returns.orderId })
           .from(returns)
           .where(and(eq(returns.orgId, orgId), eq(returns.id, returnId)))
           .limit(1);
-        if (ret) orderId = ret.orderId;
+        orderId = ret?.orderId ?? null;
       }
+      const order = await orderMoneyOf(db, orgId, orderId);
+      const currency = order.currency ?? (await shopCurrencyOf(db, orgId));
+      return currency !== undefined ? { amountCents: amount, currency } : null;
     }
-    if (orderId) {
-      const [order] = await db
-        .select({
-          currency: orders.currency,
-          authText: sql<string>`${orders.authorizedMinor}::text`,
-          totalText: sql<string>`${orders.totalMinor}::text`,
-        })
-        .from(orders)
-        .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)))
-        .limit(1);
-      if (order) {
-        currency ??= normalizeCurrency(order.currency);
-        if (amount === undefined && (action === "cm.orders.capture" || action === "cm.orders.void")) {
-          const authAmt = parseNonNegativeSafeInt(order.authText);
-          amount = authAmt !== undefined && authAmt > 0 ? authAmt : parseNonNegativeSafeInt(order.totalText);
+
+    case "cm.payment.refund": {
+      const amount = parseNonNegativeSafeInt(params.amountMinor);
+      if (amount === undefined) return null;
+      let currency = currencyOfParams(params) ?? normalizeCurrency(params.currency);
+      if (!currency) {
+        let orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
+        const returnId = uuidParam(params, ["returnId"]);
+        if (!orderId && returnId) {
+          const [ret] = await db
+            .select({ orderId: returns.orderId })
+            .from(returns)
+            .where(and(eq(returns.orgId, orgId), eq(returns.id, returnId)))
+            .limit(1);
+          orderId = ret?.orderId ?? null;
         }
+        const order = await orderMoneyOf(db, orgId, orderId);
+        currency = order.currency ?? (await shopCurrencyOf(db, orgId));
       }
+      return currency !== undefined ? { amountCents: amount, currency } : null;
     }
-  } else if (amount === undefined && (action === "cm.orders.capture" || action === "cm.orders.void")) {
-    const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
-    if (orderId) {
-      const [order] = await db
-        .select({
-          authText: sql<string>`${orders.authorizedMinor}::text`,
-          totalText: sql<string>`${orders.totalMinor}::text`,
-        })
-        .from(orders)
-        .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)))
-        .limit(1);
-      if (order) {
-        const authAmt = parseNonNegativeSafeInt(order.authText);
-        amount = authAmt !== undefined && authAmt > 0 ? authAmt : parseNonNegativeSafeInt(order.totalText);
-      }
+
+    case "cm.customer.store_credit_credit":
+    case "cm.customer.store_credit_debit": {
+      const amount = parseNonNegativeSafeInt(params.amountMinor);
+      const currency = currencyOfParams(params) ?? normalizeCurrency(params.currency);
+      return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
     }
-  }
 
-  if (currency === undefined) {
-    const [shop] = await db.select({ currency: shops.currency }).from(shops).where(eq(shops.orgId, orgId)).limit(1);
-    currency = normalizeCurrency(shop?.currency);
+    default:
+      return null;
   }
-
-  if (amount === undefined || currency === undefined) return null;
-  return { amountCents: amount, currency };
 }
 
 const unavailable = (why: string) =>
@@ -883,13 +940,14 @@ export function actionLedgerGovernance(
   async function markExpiredLocally(orgId: string, requestId: string, actionLedgerId: string): Promise<GovRequest> {
     return withTx(db, async (tx) => {
       const locked = await requireRequest(tx, orgId, requestId, true);
-      if (locked.status !== "pending" && locked.status !== "approved") return locked;
+      if ((locked.status !== "pending" && locked.status !== "approved") || locked.claimedAt !== null) return locked;
       const at = now();
       const [row] = await tx
         .update(govRequests)
         .set({ status: "expired", updatedAt: at })
-        .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, requestId)))
+        .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, requestId), isNull(govRequests.claimedAt)))
         .returning();
+      if (!row) return locked;
       const expired = toRequest(row);
       await appendReceipt(tx, {
         orgId: expired.orgId,
@@ -934,7 +992,7 @@ export function actionLedgerGovernance(
       const { approverId, note } = decisionMetaOf(actionObj);
       return withTx(db, async (tx) => {
         const locked = await requireRequest(tx, current.orgId, current.id, true);
-        if (locked.status !== "approved") return locked;
+        if (locked.status !== "approved" || locked.claimedAt !== null) return locked;
         return recordDecision(tx, "action_ledger", locked, {
           verdict: "reject",
           approver: { id: approverId },
@@ -946,6 +1004,8 @@ export function actionLedgerGovernance(
     }
     if (status !== "approved") {
       warrantCache.delete(current.baseRequestId);
+      const latest = await requireRequest(db, current.orgId, current.id);
+      if (latest.claimedAt !== null || !isRunnable(latest.status)) return latest;
       throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${current.baseRequestId} is ${status || "unknown"}, not approved`);
     }
     try {
