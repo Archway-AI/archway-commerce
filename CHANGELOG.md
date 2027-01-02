@@ -7,6 +7,29 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.16] - 2027-01-02
+
+### Fixed
+
+- Serialized immediate product-media mutations (`add`, `reorder`, `alt` text,
+  `remove`, and file uploads) through a FIFO commit queue with monotonic local
+  edit tracking in `apps/admin/src/lib/media-list.ts` and
+  `apps/admin/src/app/(admin)/products/product-editor.tsx` so an earlier
+  in-flight `PUT /products/:id/media` or refresh response cannot overwrite
+  newer local caption edits or fire premature saved feedback.
+- Scoped `adminparity1.spec.ts` refund-quote freshness assertions to `<main>`
+  so React 19 streaming SSR hidden nodes never collide with live refund
+  recalculation status locators.
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.16`.
+
 ## [0.1.0-beta.15] - 2027-01-02
 
 ### Fixed
@@ -632,7 +655,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...HEAD
+[0.1.0-beta.16]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...v0.1.0-beta.16
 [0.1.0-beta.15]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...v0.1.0-beta.13
