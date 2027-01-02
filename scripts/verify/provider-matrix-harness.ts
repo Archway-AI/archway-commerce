@@ -44,12 +44,29 @@ export type Report = { schema: "archway.provider-matrix/v1"; commit: string; gen
 export type ScenarioFn = () => Promise<Outcome>;
 export type Registry = Record<string, { provider: Provider; run: ScenarioFn; backing?: "in-process" | "postgres" }>;
 
-/** Every scenario the matrix must hold, as `<provider>/<scenario>`. A run without one of them, or with one failing, fails. */
-export const REQUIRED = [
+/** The 19 scenarios that run in-process against the repository's own adapters and HTTP/SDK fakes. */
+export const REQUIRED_IN_PROCESS = [
   "stripe/manual-capture-partial", "stripe/void-authorization", "stripe/refund-partial-idempotent", "stripe/decline-classified", "stripe/lost-response-reconciles", "stripe/webhook-signature",
   "stripe-tax/calculate-record-reverse", "stripe-tax/mixed-taxable-non-taxable-refund",
   "paypal/auto-capture-partial-refund", "paypal/manual-capture-partial", "paypal/void-and-expiry", "paypal/lost-write-converges", "paypal/webhook-verify-normalize", "paypal/address-agreement-and-pending-refund-failure",
-  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize", "braintree/lost-settled-refund-recovers", "braintree/unrelated-external-refund-not-adopted",
+  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize",
+] as const;
+
+/** The 3 release scenarios that must run against real throwaway PostgreSQL databases. */
+export const REQUIRED_POSTGRES = [
+  "stripe-tax/checkout-refund-postgres",
+  "braintree/lost-settled-refund-recovers",
+  "braintree/unrelated-external-refund-not-adopted",
+] as const;
+
+/** Every scenario the release provider matrix must hold (all 22: 19 in-process + 3 PostgreSQL-backed), as `<provider>/<scenario>`. */
+export const REQUIRED = [...REQUIRED_IN_PROCESS, ...REQUIRED_POSTGRES] as const;
+
+/** The 21 scenarios that can run offline without PostgreSQL (19 in-process + 2 in-process Braintree recovery fallbacks). */
+export const REQUIRED_IN_PROCESS_SIMULATION = [
+  ...REQUIRED_IN_PROCESS,
+  "braintree/lost-settled-refund-recovers",
+  "braintree/unrelated-external-refund-not-adopted",
 ] as const;
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
@@ -751,10 +768,16 @@ const adapterVersions: Record<Provider, () => string> = {
   braintree: () => `FakeBraintree + braintree-node ${packageVersion("braintree")}`,
 };
 
+export type ReportProblemsOptions = {
+  /** When true (default), every scenario in REQUIRED_POSTGRES that is also in `required` must have `backing === "postgres"`. */
+  requirePostgres?: boolean;
+};
+
 /** Runs every scenario of `registry` (the repo's own by default) and checks the required ones ran and passed. Fails closed. */
-export async function runProviderMatrix(options: { env: Env; registry?: Registry; required?: readonly string[] }): Promise<Report> {
-  const registry = options.registry ?? defaultRegistry(options.env);
-  const required = options.required ?? REQUIRED;
+export async function runProviderMatrix(options: { env: Env; registry?: Registry; required?: readonly string[]; requirePostgres?: boolean }): Promise<Report> {
+  const requirePostgres = options.requirePostgres ?? Boolean(options.env.DATABASE_URL);
+  const registry = options.registry ?? defaultRegistry(requirePostgres ? options.env : { ...options.env, DATABASE_URL: undefined });
+  const required = options.required ?? (requirePostgres ? REQUIRED : REQUIRED_IN_PROCESS_SIMULATION);
   const sha = commit();
   const entries: Entry[] = [];
   for (const [id, scenario] of Object.entries(registry)) {
@@ -780,24 +803,39 @@ export async function runProviderMatrix(options: { env: Env; registry?: Registry
     backing: entries.some((e) => e.backing === "postgres") ? "postgres+in-process" : "in-process",
     status: "fail", entries,
   };
-  report.status = entries.every((e) => e.status === "pass") && reportProblems(report, required).length === 0 ? "pass" : "fail";
+  report.status = entries.every((e) => e.status === "pass") && reportProblems(report, required, { requirePostgres }).length === 0 ? "pass" : "fail";
   return report;
 }
 
 const UNSAFE = /\b(?:sk|rk|pk)_(?:live|test)_|\bwhsec_|Bearer\s|\bpm_card_|\bpaypal-auth|\b\d{13,19}\b|postgres(?:ql)?:\/\//i;
 const ENTRY_KEYS = ["commit", "adapterVersion", "provider", "scenario", "executedAt", "terminalProviderState", "finalLocalState", "status"] as const;
+const REQUIRED_POSTGRES_SET = new Set<string>(REQUIRED_POSTGRES);
 
-/** What is wrong with the report as evidence, or an empty list: a field missing, a status that is not pass or fail, a required scenario absent, or anything key-shaped. */
-export function reportProblems(report: Report, required: readonly string[] = REQUIRED): string[] {
+/** What is wrong with the report as evidence, or an empty list: a field missing, a status that is not pass or fail, a required scenario absent or downgraded off PostgreSQL, or anything key-shaped. */
+export function reportProblems(report: Report, required: readonly string[] = REQUIRED, options: ReportProblemsOptions = {}): string[] {
   const problems: string[] = [];
   if (report.schema !== "archway.provider-matrix/v1" || !Array.isArray(report.entries) || report.entries.length === 0) return ["not a provider matrix report"];
   for (const [i, e] of report.entries.entries()) {
     for (const key of ENTRY_KEYS) if (typeof e[key] !== "string" || !e[key]) problems.push(`entry ${i} has no ${key}`);
     if (e.status !== "pass" && e.status !== "fail") problems.push(`entry ${i} has status ${String(e.status)}`);
+    if (e.backing !== "in-process" && e.backing !== "postgres") problems.push(`entry ${i} has backing ${String(e.backing)}`);
     if (Number.isNaN(Date.parse(e.executedAt))) problems.push(`entry ${i} has no valid executedAt`);
   }
-  const passed = new Set(report.entries.filter((e) => e.status === "pass").map((e) => `${e.provider}/${e.scenario}`));
-  for (const id of required) if (!passed.has(id)) problems.push(`required scenario ${id} did not pass`);
+  const failedIds = new Set(report.entries.filter((e) => e.status !== "pass").map((e) => `${e.provider}/${e.scenario}`));
+  const passedEntries = new Map<string, Entry>();
+  for (const e of report.entries) {
+    const id = `${e.provider}/${e.scenario}`;
+    if (e.status === "pass" && !failedIds.has(id)) passedEntries.set(id, e);
+  }
+  const requirePostgres = options.requirePostgres ?? true;
+  for (const id of required) {
+    const entry = passedEntries.get(id);
+    if (!entry) {
+      problems.push(`required scenario ${id} did not pass`);
+    } else if (requirePostgres && REQUIRED_POSTGRES_SET.has(id) && entry.backing !== "postgres") {
+      problems.push(`required postgres scenario ${id} did not run with postgres backing (got ${String(entry.backing)})`);
+    }
+  }
   if (UNSAFE.test(JSON.stringify(report))) problems.push("the report holds something shaped like a key, token, card number or connection string");
   return problems;
 }

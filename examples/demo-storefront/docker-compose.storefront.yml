@@ -14,10 +14,16 @@ services:
     environment:
       HOST: "0.0.0.0"
       PORT: "4321"
+      COMMERCE_PORT: "${COMMERCE_PORT:-4318}"
+      ADMIN_PORT: "${ADMIN_PORT:-3713}"
+      STOREFRONT_PORT: "${STOREFRONT_PORT:-4321}"
       ARCHWAY_API_URL: "http://app:4318"
-      ARCHWAY_PUBLIC_API_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
+      ARCHWAY_PUBLIC_API_URL: "${ARCHWAY_PUBLIC_API_URL:-${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}}"
       ADMIN_BASE_URL: "${ADMIN_BASE_URL:-http://127.0.0.1:${ADMIN_PORT:-3713}}"
       ARCHWAY_STOREFRONT_TOKEN: "${ARCHWAY_STOREFRONT_TOKEN:-prototype-not-a-secret}"
+      CODESPACES: "${CODESPACES:-}"
+      CODESPACE_NAME: "${CODESPACE_NAME:-}"
+      GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: "${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}"
     volumes:
       - ./examples/demo-storefront:/app/examples/demo-storefront:ro
     ports:

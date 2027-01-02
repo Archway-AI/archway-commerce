@@ -23,5 +23,5 @@
       "onAutoForward": "silent"
     }
   },
-  "postAttachCommand": "printf '\\nArchway Commerce Codespace ready.\\nRun ./scripts/quickstart.sh --prebuilt --tour to boot the stack and verify Order #1001 end-to-end.\\nAdd --mcp to print Claude Code, Cursor, and Claude Desktop MCP configs.\\n\\n'"
+  "postAttachCommand": "printf '\\nArchway Commerce Codespace ready.\\nRun ./scripts/quickstart.sh --prebuilt --tour to boot the stack and verify Order #1001 end-to-end.\\nAdd --mcp to print Claude Code, Cursor, and Claude Desktop MCP configs.\\nOptional Demo Storefront (port 4321): docker compose -f docker-compose.prebuilt.yml -f examples/demo-storefront/docker-compose.storefront.yml up -d\\n\\n'"
 }

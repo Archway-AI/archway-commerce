@@ -7,6 +7,8 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 
 const DEFAULT_API_URL = "http://127.0.0.1:4318";
 const DEFAULT_ADMIN_URL = "http://127.0.0.1:3713";
+const DEFAULT_COMMERCE_PORT = 4318;
+const DEFAULT_ADMIN_PORT = 3713;
 const DEFAULT_API_VERSION = "2026-10";
 const DEFAULT_STOREFRONT_TOKEN = "prototype-not-a-secret";
 const DEFAULT_HOST = "127.0.0.1";
@@ -22,11 +24,39 @@ const SAFE_DEMO_FOLDER = /^[a-z0-9_-]{1,80}$/;
 const SAFE_DEMO_SLUG = /^[a-z0-9_-]+\.(?:svg|jpg|png|webp)$/;
 const SAFE_MEDIA_ORG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_MEDIA_FILE = /^[a-zA-Z0-9_-]{1,120}\.(?:svg|jpg|jpeg|png|webp|avif|gif)$/;
+const SAFE_CODESPACE_NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SAFE_DNS_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const CODESPACES_FORWARDED_HOST = /^([a-z0-9-]+)-(\d+)\.([a-z0-9.-]+)$/;
+
+export type BrowserOriginOptions = {
+  apiUrl?: string;
+  publicApiUrl?: string;
+  adminUrl?: string;
+  commercePort?: number | string;
+  adminPort?: number | string;
+  storefrontPort?: number | string;
+  codespaces?: string;
+  codespaceName?: string;
+  codespacesDomain?: string;
+  requestHeaders?: Record<string, string | string[] | undefined>;
+};
+
+export type ResolvedBrowserOrigins = {
+  publicApiUrl: string;
+  adminUrl: string;
+  rewriteApiOrigins: string[];
+};
 
 export type DemoStorefrontOptions = {
   apiUrl?: string;
   publicApiUrl?: string;
   adminUrl?: string;
+  commercePort?: number | string;
+  adminPort?: number | string;
+  storefrontPort?: number | string;
+  codespaces?: string;
+  codespaceName?: string;
+  codespacesDomain?: string;
   storefrontToken?: string;
   apiVersion?: string;
   fetchImpl?: typeof fetch;
@@ -37,6 +67,15 @@ export type ResolvedStorefrontConfig = {
   apiUrl: string;
   publicApiUrl: string;
   adminUrl: string;
+  rewriteApiOrigins: string[];
+  commercePort: number;
+  adminPort: number;
+  storefrontPort: number;
+  explicitPublicApiUrl?: string;
+  explicitAdminUrl?: string;
+  codespaces?: string;
+  codespaceName?: string;
+  codespacesDomain?: string;
   storefrontToken: string;
   isDefaultDemoToken: boolean;
   apiVersion: string;
@@ -46,6 +85,7 @@ export type ResolvedStorefrontConfig = {
 type ClientConfig = {
   apiVersion: string;
   apiOrigin: string;
+  rewriteApiOrigins: string[];
   publicApiUrl: string;
   adminUrl: string;
   playgroundUrl: string;
@@ -82,10 +122,153 @@ export function normalizeHttpUrl(raw: string | undefined, fallback: string): str
   return parsed.href.replace(/\/+$/, "");
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "[::1]";
+}
+
+function isLoopbackUrl(urlStr: string): boolean {
+  const parsed = URL.parse(urlStr);
+  return Boolean(parsed && isLoopbackHostname(parsed.hostname));
+}
+
+function parsePortNumber(raw: number | string | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 65_535 ? raw : null;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isInteger(num) && num >= 1 && num <= 65_535 ? num : null;
+}
+
+function portFromLoopbackUrl(urlStr: string): number | null {
+  const parsed = URL.parse(urlStr);
+  if (!parsed || !isLoopbackHostname(parsed.hostname)) return null;
+  if (parsed.port) return parsePortNumber(parsed.port);
+  return parsed.protocol === "https:" ? 443 : 80;
+}
+
+function firstHeaderValue(headers: Record<string, string | string[] | undefined>, name: string): string {
+  const target = name.toLowerCase();
+  let raw = headers[target];
+  if (raw === undefined) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) {
+        raw = v;
+        break;
+      }
+    }
+  }
+  const str = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof str !== "string") return "";
+  return str.split(",", 1)[0]?.trim() ?? "";
+}
+
+function isTrustedCodespacesDomain(domain: string, configuredDomain: string | null): boolean {
+  if (!SAFE_DNS_DOMAIN.test(domain)) return false;
+  if (domain === "app.github.dev" || domain === "preview.app.github.dev") return true;
+  if (domain.endsWith(".app.github.dev") || domain.endsWith(".preview.app.github.dev")) return true;
+  if (configuredDomain && SAFE_DNS_DOMAIN.test(configuredDomain) && domain === configuredDomain) return true;
+  return false;
+}
+
+/**
+ * Resolves browser-facing `publicApiUrl` (checkout/playground links) and `adminUrl`.
+ *
+ * Precedence:
+ * 1. Explicit non-loopback `publicApiUrl` / `adminUrl` always wins.
+ * 2. GitHub Codespaces env (`CODESPACES=true`, `CODESPACE_NAME`, `GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN`).
+ * 3. Per-request Codespaces forwarded host (`x-forwarded-host`/`host` matching `<name>-<storefrontPort>.<trusted-domain>` over HTTPS).
+ * 4. Configured loopback / local default.
+ */
+export function resolveBrowserOrigins(options: BrowserOriginOptions = {}): ResolvedBrowserOrigins {
+  const apiUrl = normalizeHttpUrl(options.apiUrl, DEFAULT_API_URL);
+  const configuredPublicApiUrl = normalizeHttpUrl(options.publicApiUrl, apiUrl);
+  const configuredAdminUrl = normalizeHttpUrl(options.adminUrl, DEFAULT_ADMIN_URL);
+
+  const hasExplicitNonLoopbackPublicApi = Boolean(options.publicApiUrl?.trim()) && !isLoopbackUrl(configuredPublicApiUrl);
+  const hasExplicitNonLoopbackAdmin = Boolean(options.adminUrl?.trim()) && !isLoopbackUrl(configuredAdminUrl);
+
+  const commercePort = parsePortNumber(options.commercePort) ?? portFromLoopbackUrl(configuredPublicApiUrl) ?? DEFAULT_COMMERCE_PORT;
+  const adminPort = parsePortNumber(options.adminPort) ?? portFromLoopbackUrl(configuredAdminUrl) ?? DEFAULT_ADMIN_PORT;
+  const storefrontPort = parsePortNumber(options.storefrontPort) ?? DEFAULT_PORT;
+
+  const configuredDomainRaw = options.codespacesDomain?.trim().toLowerCase() ?? "";
+  const configuredDomain = SAFE_DNS_DOMAIN.test(configuredDomainRaw) ? configuredDomainRaw : null;
+
+  let derived: { name: string; domain: string } | null = null;
+  if (options.codespaces?.trim() === "true") {
+    const name = options.codespaceName?.trim().toLowerCase() ?? "";
+    if (SAFE_CODESPACE_NAME.test(name) && configuredDomain) {
+      derived = { name, domain: configuredDomain };
+    }
+  }
+
+  if (!derived && options.requestHeaders) {
+    const proto = firstHeaderValue(options.requestHeaders, "x-forwarded-proto").toLowerCase();
+    if (proto === "https") {
+      const host = (firstHeaderValue(options.requestHeaders, "x-forwarded-host") || firstHeaderValue(options.requestHeaders, "host")).toLowerCase();
+      const match = CODESPACES_FORWARDED_HOST.exec(host);
+      if (match) {
+        const [, prefix, hostPort, domain] = match;
+        if (
+          prefix
+          && domain
+          && SAFE_CODESPACE_NAME.test(prefix)
+          && hostPort === String(storefrontPort)
+          && isTrustedCodespacesDomain(domain, configuredDomain)
+        ) {
+          derived = { name: prefix, domain };
+        }
+      }
+    }
+  }
+
+  let publicApiUrl = configuredPublicApiUrl;
+  let adminUrl = configuredAdminUrl;
+  if (derived) {
+    if (!hasExplicitNonLoopbackPublicApi) {
+      publicApiUrl = `https://${derived.name}-${commercePort}.${derived.domain}`;
+    }
+    if (!hasExplicitNonLoopbackAdmin) {
+      adminUrl = `https://${derived.name}-${adminPort}.${derived.domain}`;
+    }
+  }
+
+  const rewriteSet = new Set<string>([new URL(apiUrl).origin]);
+  if (publicApiUrl !== configuredPublicApiUrl) {
+    rewriteSet.add(new URL(configuredPublicApiUrl).origin);
+    rewriteSet.add(`http://127.0.0.1:${commercePort}`);
+    rewriteSet.add(`http://localhost:${commercePort}`);
+  }
+
+  return {
+    publicApiUrl,
+    adminUrl,
+    rewriteApiOrigins: [...rewriteSet],
+  };
+}
+
 export function resolveConfig(options: DemoStorefrontOptions = {}): ResolvedStorefrontConfig {
   const apiUrl = normalizeHttpUrl(options.apiUrl, DEFAULT_API_URL);
-  const publicApiUrl = normalizeHttpUrl(options.publicApiUrl, apiUrl);
-  const adminUrl = normalizeHttpUrl(options.adminUrl, DEFAULT_ADMIN_URL);
+  const configuredPublicApiUrl = normalizeHttpUrl(options.publicApiUrl, apiUrl);
+  const configuredAdminUrl = normalizeHttpUrl(options.adminUrl, DEFAULT_ADMIN_URL);
+  const commercePort = parsePortNumber(options.commercePort) ?? portFromLoopbackUrl(configuredPublicApiUrl) ?? DEFAULT_COMMERCE_PORT;
+  const adminPort = parsePortNumber(options.adminPort) ?? portFromLoopbackUrl(configuredAdminUrl) ?? DEFAULT_ADMIN_PORT;
+  const storefrontPort = parsePortNumber(options.storefrontPort) ?? DEFAULT_PORT;
+  const origins = resolveBrowserOrigins({
+    apiUrl,
+    publicApiUrl: options.publicApiUrl,
+    adminUrl: options.adminUrl,
+    commercePort,
+    adminPort,
+    storefrontPort,
+    codespaces: options.codespaces,
+    codespaceName: options.codespaceName,
+    codespacesDomain: options.codespacesDomain,
+  });
   const apiVersion = (options.apiVersion?.trim() || DEFAULT_API_VERSION);
   if (!SAFE_API_VERSION.test(apiVersion)) {
     throw new Error(`Invalid apiVersion: ${JSON.stringify(apiVersion)} (expected YYYY-MM)`);
@@ -97,8 +280,17 @@ export function resolveConfig(options: DemoStorefrontOptions = {}): ResolvedStor
   }
   return {
     apiUrl,
-    publicApiUrl,
-    adminUrl,
+    publicApiUrl: origins.publicApiUrl,
+    adminUrl: origins.adminUrl,
+    rewriteApiOrigins: origins.rewriteApiOrigins,
+    commercePort,
+    adminPort,
+    storefrontPort,
+    explicitPublicApiUrl: options.publicApiUrl,
+    explicitAdminUrl: options.adminUrl,
+    codespaces: options.codespaces,
+    codespaceName: options.codespaceName,
+    codespacesDomain: options.codespacesDomain,
     storefrontToken,
     isDefaultDemoToken: storefrontToken === DEFAULT_STOREFRONT_TOKEN,
     apiVersion,
@@ -254,6 +446,7 @@ function renderStorefrontHtml(config: ResolvedStorefrontConfig, nonce: string): 
   const clientConfig: ClientConfig = {
     apiVersion: config.apiVersion,
     apiOrigin: new URL(config.apiUrl).origin,
+    rewriteApiOrigins: config.rewriteApiOrigins,
     publicApiUrl: config.publicApiUrl,
     adminUrl: config.adminUrl,
     playgroundUrl,
@@ -1741,13 +1934,14 @@ a { color: inherit; }
     try {
       const parsed = new URL(safe);
       const pubOrigin = new URL(CONFIG.publicApiUrl).origin;
-      if (parsed.origin !== CONFIG.apiOrigin && parsed.origin !== pubOrigin) {
-        return null;
+      const rewriteOrigins = Array.isArray(CONFIG.rewriteApiOrigins) ? CONFIG.rewriteApiOrigins : [CONFIG.apiOrigin];
+      if (parsed.origin === pubOrigin) {
+        return parsed.href;
       }
-      if (parsed.origin === CONFIG.apiOrigin) {
+      if (parsed.origin === CONFIG.apiOrigin || rewriteOrigins.includes(parsed.origin)) {
         return pubOrigin + parsed.pathname + parsed.search + parsed.hash;
       }
-      return parsed.href;
+      return null;
     } catch {
       return null;
     }
@@ -1763,7 +1957,8 @@ a { color: inherit; }
     try {
       const parsed = new URL(safe);
       const pubOrigin = new URL(CONFIG.publicApiUrl).origin;
-      if ((parsed.origin === CONFIG.apiOrigin || parsed.origin === pubOrigin) && parsed.pathname.startsWith("/media/")) {
+      const rewriteOrigins = Array.isArray(CONFIG.rewriteApiOrigins) ? CONFIG.rewriteApiOrigins : [CONFIG.apiOrigin];
+      if ((parsed.origin === CONFIG.apiOrigin || parsed.origin === pubOrigin || rewriteOrigins.includes(parsed.origin)) && parsed.pathname.startsWith("/media/")) {
         return parsed.pathname;
       }
       if (parsed.hostname === "media.archway.example" && parsed.pathname.startsWith("/demo/")) {
@@ -3027,7 +3222,27 @@ export function createDemoStorefrontServer(options: DemoStorefrontOptions = {}):
           return;
         }
         const nonce = randomBytes(16).toString("base64");
-        const html = renderStorefrontHtml(config, nonce);
+        const requestOrigins = resolveBrowserOrigins({
+          apiUrl: config.apiUrl,
+          publicApiUrl: config.explicitPublicApiUrl,
+          adminUrl: config.explicitAdminUrl,
+          commercePort: config.commercePort,
+          adminPort: config.adminPort,
+          storefrontPort: config.storefrontPort,
+          codespaces: config.codespaces,
+          codespaceName: config.codespaceName,
+          codespacesDomain: config.codespacesDomain,
+          requestHeaders: req.headers,
+        });
+        const html = renderStorefrontHtml(
+          {
+            ...config,
+            publicApiUrl: requestOrigins.publicApiUrl,
+            adminUrl: requestOrigins.adminUrl,
+            rewriteApiOrigins: requestOrigins.rewriteApiOrigins,
+          },
+          nonce,
+        );
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
@@ -3074,14 +3289,21 @@ if (import.meta.main) {
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new Error(`Invalid PORT: ${JSON.stringify(process.env.PORT)}`);
   }
-  const config = resolveConfig({
+  const serverOptions: DemoStorefrontOptions = {
     apiUrl: process.env.ARCHWAY_API_URL,
     publicApiUrl: process.env.ARCHWAY_PUBLIC_API_URL ?? process.env.ARCHWAY_PUBLIC_URL,
     adminUrl: process.env.ADMIN_BASE_URL,
+    commercePort: process.env.COMMERCE_PORT,
+    adminPort: process.env.ADMIN_PORT,
+    storefrontPort: process.env.STOREFRONT_PORT ?? port,
+    codespaces: process.env.CODESPACES,
+    codespaceName: process.env.CODESPACE_NAME,
+    codespacesDomain: process.env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN,
     storefrontToken: process.env.ARCHWAY_STOREFRONT_TOKEN,
     apiVersion: process.env.ARCHWAY_API_VERSION,
-  });
-  const server = createDemoStorefrontServer(config);
+  };
+  const config = resolveConfig(serverOptions);
+  const server = createDemoStorefrontServer(serverOptions);
   server.listen(port, host, () => {
     const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
     console.log(`Archway Demo Storefront listening on http://${displayHost}:${port}`);

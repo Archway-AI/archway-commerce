@@ -191,19 +191,24 @@ docker compose -f docker-compose.prebuilt.yml exec -T db \
   pg_dump -U postgres -Fc commerce > "$BACKUP_FILE"
 
 # 2. Verify "$BACKUP_FILE" against a separate throwaway database without touching live data.
-# Only drop commerce_restore_check if pg_restore and the verification query both succeed.
+# Only drop commerce_restore_check if pg_restore and the count-equality assertion both succeed.
+COUNT_SQL="SELECT (SELECT count(*) FROM base.cm__schema_migrations), (SELECT count(*) FROM base.cm__shops);"
 docker compose -f docker-compose.prebuilt.yml exec -T db \
   createdb -U postgres commerce_restore_check && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
   pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges --exit-on-error < "$BACKUP_FILE" && \
-docker compose -f docker-compose.prebuilt.yml exec -T db \
-  psql -U postgres -d commerce_restore_check -v ON_ERROR_STOP=1 \
-    -c "SELECT count(*) AS migrations FROM base.cm__schema_migrations; SELECT count(*) AS shops FROM base.cm__shops;" && \
+SRC_COUNTS=$(docker compose -f docker-compose.prebuilt.yml exec -T db \
+  psql -U postgres -d commerce -v ON_ERROR_STOP=1 -Atq -c "$COUNT_SQL") && \
+RESTORED_COUNTS=$(docker compose -f docker-compose.prebuilt.yml exec -T db \
+  psql -U postgres -d commerce_restore_check -v ON_ERROR_STOP=1 -Atq -c "$COUNT_SQL") && \
+test -n "$SRC_COUNTS" && \
+test "$SRC_COUNTS" = "$RESTORED_COUNTS" && \
+printf 'Restore check passed (migrations|shops): %s\n' "$RESTORED_COUNTS" && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
   psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE commerce_restore_check;"
 ```
 
-If `pg_restore` or the verification query fails, `commerce_restore_check` remains available for inspection; drop it manually after diagnosing the failure.
+If `pg_restore` or the count-equality check fails, `commerce_restore_check` remains available for inspection; drop it manually after diagnosing the failure.
 
 For an in-place disaster recovery restore into `commerce`, stop writers first (`docker compose -f docker-compose.prebuilt.yml stop app admin cron`), restore with `pg_restore --clean --if-exists -d commerce`, restart the stack so `db-init` reapplies grants and RLS checks, and verify with `docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
 
