@@ -1,5 +1,9 @@
 # Deploy Archway Commerce on Render
 
+> **Choose a deployment target before starting.**
+> - **Single-VPS Caddy (recommended).** Fastest single-sync path with automatic HTTPS, `db-init` role bootstrap, and the built-in `cron` scheduler. See [deploy/vps/README.md](../vps/README.md).
+> - **Render Blueprint (this guide).** Requires a two-phase database-first sync, manual role verification and `psql` activation, and manual Render Cron or Worker setup.
+
 The [Blueprint](render.yaml) defines two paid web services and a PostgreSQL 18 database. Prepare the database before you start the engine. Keep owner credentials out of both services.
 
 ## Check database access first
@@ -72,25 +76,15 @@ Use the assigned service URLs or your verified custom domains. Render generates 
 
 ## Create the first owner
 
-In a private engine shell, choose a permanent shop handle and run this once. Save the response in a secret manager. A replay omits credentials.
+In a private shell on `archway-commerce-engine` (which already holds `ARCHWAY_PLATFORM_ADMIN_KEY`), choose a permanent shop handle and run `scripts/create-shop.ts` once. Save the response in a secret manager. A replay omits credentials.
 
 ```sh
-node --input-type=module <<'JS'
-const response = await fetch("http://127.0.0.1:4318/admin/v1/platform/shops", {
-  method: "POST",
-  headers: {
-    authorization: "Bearer " + process.env.ARCHWAY_PLATFORM_ADMIN_KEY,
-    "content-type": "application/json",
-    "idempotency-key": "create-first-shop"
-  },
-  body: JSON.stringify({ name: "First shop", handle: "first-shop" })
-})
-if (!response.ok) throw new Error("Shop creation failed with HTTP " + response.status)
-console.log(await response.text())
-JS
+node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "First shop" --handle first-shop
 ```
 
-Use the returned `cmk_` staff key (`staffKey`) to sign in to admin. Keep the platform credential separate. See [shop provisioning](../../docs/multi-shop.md#provision-a-shop).
+On a Docker Compose host, run the same script inside the `app` container with `docker compose exec -T app node scripts/create-shop.ts --api-url http://127.0.0.1:4318 --name "First shop" --handle first-shop`.
+
+Use the returned `cmk_` staff key (`staffKey`) to sign in to admin. Keep the platform credential separate. See [shop provisioning](../../docs/multi-shop.md#provision-a-shop) and [Day-2 operations](../../docs/self-hosting.md#day-2-operations).
 
 ## Run scheduled jobs
 

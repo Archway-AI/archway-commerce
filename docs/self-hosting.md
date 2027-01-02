@@ -130,7 +130,7 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | `ARCHWAY_CUSTOMER_SECRET` | 32-byte hex secret signing Customer Account tokens, order status links, and digital download links. |
 | `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. Required on a live deployment. A non-production stack may leave it empty to turn scheduling off. |
 | `ARCHWAY_ENABLE_PLAYGROUND` | Set to `1` to serve `GET /playground` with `NODE_ENV=production`. Any other value leaves it off in production. Outside production the playground is always on. Both `docker-compose.yml` and `docker-compose.prebuilt.yml` forward this variable from `.env` to `app`. |
-| `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
+| `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example) and [`.env.providers.example`](../.env.providers.example), passed through a Compose override. |
 | `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |
 | `ARCHWAY_MEDIA_STORAGE` | Durable object storage backend (`s3`, `cloudinary`, or `vercel_blob`) required for uploads in production (`NODE_ENV=production` or `ARCHWAY_ENV=production`). Local disk (`local`) is allowed only on local quickstart and workstation runs (`docs/media.md`). |
@@ -159,9 +159,9 @@ To run the stack without building from source, use `./scripts/quickstart.sh --pr
 
 Set `ARCHWAY_IMAGE_TAG` (or `COMMERCE_IMAGE_TAG`) in `.env` to pin a release tag without a leading `v`, such as `0.1.0-beta.13` or `sha-<commit>`. `ARCHWAY_IMAGE_TAG` pins a tag only. Because the engine and admin images have separate multi-arch index digests, pin immutable digests by setting full `@sha256:...` references on `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env`. Both `docker-compose.prebuilt.yml` and `deploy/vps/docker-compose.caddy.yml` support these overrides:
 
-```sh
-ARCHWAY_ENGINE_IMAGE=ghcr.io/archway-ai/archway-commerce@sha256:<engine-index-digest>
-ARCHWAY_ADMIN_IMAGE=ghcr.io/archway-ai/archway-commerce-admin@sha256:<admin-index-digest>
+```dotenv
+ARCHWAY_ENGINE_IMAGE=ghcr.io/archway-ai/archway-commerce@sha256:0000000000000000000000000000000000000000000000000000000000000000
+ARCHWAY_ADMIN_IMAGE=ghcr.io/archway-ai/archway-commerce-admin@sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
 ```sh
@@ -175,6 +175,76 @@ docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/gov-keys.
 ```
 
 The default [`docker-compose.yml`](../docker-compose.yml) builds from your local checkout and does not pull these images.
+
+## Day-2 operations
+
+### Backups and tenant export
+
+Keep an encrypted backup of `.env` (especially `ARCHWAY_SECRETS_KEY`) separate from PostgreSQL backups. Encrypted shop credentials in `cm__shop_secrets` cannot be decrypted without `ARCHWAY_SECRETS_KEY`.
+
+Take logical PostgreSQL backups with `pg_dump` in custom format and verify restores against a clean database with `scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
+
+```sh
+# Logical backup of the commerce database
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  pg_dump -U postgres -Fc commerce > "commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
+
+# Restore into a fresh database and verify forced tenant RLS
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  pg_restore -U postgres -d commerce --clean --if-exists < commerce-backup.dump
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+```
+
+To export a single shop's non-secret business data as deterministic NDJSON plus a SHA-256 `manifest.json` (`archway.commerce.tenant_export.v1`), run `scripts/export-tenant.ts`. It executes inside one read-only `REPEATABLE READ` transaction as `commerce_app`, requires no `BYPASSRLS` privilege, and omits credentials, sessions, and delivery queues. See [export a shop's data](multi-shop.md#export-a-shops-data).
+
+```sh
+docker compose -f docker-compose.prebuilt.yml exec -T app \
+  node scripts/export-tenant.ts --org 00000000-0000-4000-8000-000000000001 --out /tmp/tenant-export
+docker compose -f docker-compose.prebuilt.yml cp app:/tmp/tenant-export ./tenant-export
+```
+
+### Upgrades and rollback
+
+Pin production images in `.env` before upgrading.
+
+- **Pin by release tag.** Set `ARCHWAY_IMAGE_TAG=0.1.0-beta.13` (without a leading `v`) so both engine and admin track that release tag.
+- **Pin by immutable digest.** Engine and admin publish independent multi-arch OCI index digests. Set both `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env` to their full `ghcr.io/archway-ai/...@sha256:...` references from the release `GITHUB_STEP_SUMMARY`.
+
+Run upgrades forward in four steps.
+
+1. Take a `pg_dump` backup first.
+2. Update `ARCHWAY_IMAGE_TAG` (or `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE`) in `.env`.
+3. Pull the new images and start the stack so `db-init` runs append-only migrations and verifies forced tenant RLS before `app`, `admin`, and `cron` start.
+
+```sh
+docker compose -f docker-compose.prebuilt.yml pull
+docker compose -f docker-compose.prebuilt.yml up -d --wait
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+```
+
+4. Check `/health`, `/ready`, and Merchant Admin `/api/health`.
+
+Core migrations in `db/` are append-only and checksummed ([docs/migrations.md](migrations.md)). To roll back application containers after an upgrade without modifying applied migrations, restore the previous `ARCHWAY_IMAGE_TAG` or image digests in `.env` and recreate only `app`, `admin`, and `cron`.
+
+```sh
+docker compose -f docker-compose.prebuilt.yml pull app admin cron
+docker compose -f docker-compose.prebuilt.yml up -d --no-deps app admin cron
+```
+
+Never edit or delete rows in `base.cm__schema_migrations`. If a bad data change requires restoring prior database state, restore your pre-upgrade `pg_dump` backup into a clean database before starting the previous image version.
+
+### Troubleshooting
+
+- **Busy host ports (`4318` or `3713`).** Set `COMMERCE_PORT` and `ADMIN_PORT` in `.env` to free loopback ports, then run `docker compose -f docker-compose.prebuilt.yml up -d --wait`.
+- **`db-init` role or migration errors.** Run `docker compose -f docker-compose.prebuilt.yml logs db-init`. Common causes are blank `POSTGRES_PASSWORD` or `POSTGRES_APP_PASSWORD` values in `.env`, a changed `POSTGRES_PASSWORD` against an existing `postgres-data` volume, or a runtime database role that still holds `SUPERUSER` or `BYPASSRLS` while `ARCHWAY_REQUIRE_TENANT_RLS=1`. For a disposable demo stack, reset volumes with `docker compose -f docker-compose.prebuilt.yml down --volumes`.
+- **`ADMIN_COOKIE_INSECURE` HTTP versus HTTPS sign-in mismatch.** Merchant Admin refuses to start with `ADMIN_COOKIE_INSECURE=1` when `ADMIN_BASE_URL` is not loopback, and browsers drop `Secure` cookies (`ADMIN_COOKIE_INSECURE=0`) over plain HTTP. Set `ADMIN_COOKIE_INSECURE=1` only for `http://127.0.0.1:<port>` loopback runs, and set `ADMIN_COOKIE_INSECURE=0` with an `https://` `ADMIN_BASE_URL` behind TLS.
+- **Production HTTP `503` on media uploads.** When `NODE_ENV=production` or `ARCHWAY_ENV=production`, `checkMediaStorage` (`src/ops/deployment.ts`) refuses local disk uploads and logs `config.media_storage_local`. Configure durable storage with `ARCHWAY_MEDIA_STORAGE=s3`, `cloudinary`, or `vercel_blob` plus its credentials, or set `media.storage` per shop ([docs/media.md](media.md)).
+- **Scheduler health inspection (`--check-health`).** The `cron` service records its last tick and per-route failure counts in `CRON_HEALTH_FILE` (default `/tmp/archway-cron-health.json`) and fails health checks when ticks go stale or consecutive failures reach `CRON_MAX_CONSECUTIVE_FAILURES` (default `3`). Inspect scheduler health directly from the `cron` container.
+
+```sh
+docker compose -f docker-compose.prebuilt.yml exec -T cron node scripts/docker-cron.ts --check-health
+docker compose -f docker-compose.prebuilt.yml exec -T cron cat /tmp/archway-cron-health.json
+```
 
 ## Stop the stack
 

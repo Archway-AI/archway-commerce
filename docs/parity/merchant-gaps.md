@@ -2,7 +2,7 @@
 
 Question: what would a Shopify merchant miss on day one running a store on Archway, in the back of house? Storefront API parity is tracked separately under `conformance/COVERAGE.md`.
 
-Originally audited 6 Dec 2026 at `08c40b0`. This review covers schema `db/0944` (including notifications parity, `db/0871` through `db/0900` parity additions, `archway.app.v1` GitHub-repo apps in `0900`, `db/0901` through `db/0944` Shopify `2026-10` parity & PostgreSQL 18 forced RLS, and the merchant admin UIs). Implementation status and live activation are tracked separately.
+Originally audited 6 Dec 2026 at `08c40b0`. This review covers schema `db/0946` (including notifications parity, `db/0871` through `db/0900` parity additions, `archway.app.v1` GitHub-repo apps in `0900`, `db/0901` through `db/0946` Shopify `2026-10` parity, PostgreSQL 18 forced RLS, `0945_harden_shipping_definer_search_path_and_temp.sql`, `0946_paypal_pending_refund_reconciliation.sql`, and the merchant admin UIs). Implementation status and live activation are tracked separately.
 
 **Status:** done = available through the API and merchant admin where applicable. partial = core capability shipped with documented remaining gaps. missing = not built yet. out = intentionally out of scope (B2B companies, POS, Shopify Flow).
 **Size:** S under a day with no new table, M a few days or a migration, L a sprint or more.
@@ -100,14 +100,14 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Settings | Domains | done | `src/shop/domain.ts`, `src/shop/domains-admin.ts`, `apps/admin/src/app/(admin)/settings/domains/page.tsx` | | |
 | Settings | Metafield and metaobject definitions | done | `src/governance/actions.ts`, `src/content/**` | | |
 | Apps | Webhook subscriptions, delivery log | done | `src/webhooks/**`, `apps/admin/src/app/(admin)/settings/notifications/webhooks/` | | |
-| Apps | Admin GraphQL API (2026-10, 1,638 types, 179 queries, 275 mutations) | done | `src/admin-graphql/schema.graphql`, `src/admin-graphql/schema.ts` | | |
+| Apps | Admin GraphQL API (`2026-10`, 455 root fields with 179 queries and 276 guarded mutations across 1,649 SDL types) | done | `src/admin-graphql/schema.graphql`, `src/admin-graphql/schema.ts`, [docs/compatibility-matrix.md](../compatibility-matrix.md) | | |
 | Apps | Custom app tokens with scopes | done | `src/apps/scopes.ts`, `src/apps/guard.ts`, `src/apps/oauth-routes.ts` | | |
 | Markets | Multi-currency Markets, rounding rules, fixed-price overrides | done | `src/markets/**`, `apps/admin/src/app/(admin)/markets/` | | |
 | Out | B2B, POS, Shopify Flow | out | Intentionally out of scope | | |
 
 **89 baseline rows** · 83 done, 4 partial, 0 missing, 2 out of scope.
 
-## Post-0870 Parity & Extensibility Additions (`db/0871`–`db/0944`)
+## Post-0870 parity and extensibility additions (`db/0871` to `db/0946`)
 
 | Area | Capability | Status | Evidence |
 | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Orders | Pre-orders, deposits, manual payment terms & deferred balance collection | done | `db/0895_preorder_deposits.sql`, `db/0925`–`db/0926`, `src/orders/deferred-balance.ts` |
 | Returns | Reverse deliveries, return dispositions, cancellations & inspection resolution | done | `db/0906`, `db/0927`–`db/0932` |
 | Taxonomy & Metafields | Standard product taxonomy hierarchy, attributes, category constraints & standard metafield templates | done | `db/0940`–`db/0943` |
-| Operations & Security | Scheduled store backups, high-scale indexes, config receipts & PostgreSQL 18 `base.archway_org_id()` forced RLS with table comments | done | `db/0876`–`db/0881`, `db/0897`–`db/0899`, `db/0901`, `db/0944_rls_org_helper_and_table_comments.sql` |
+| Operations & Security | Scheduled store backups, high-scale indexes, config receipts, PostgreSQL 18 `base.archway_org_id()` forced RLS with table comments, hardened shipping definer search paths, and PayPal pending-refund reconciliation | done | `db/0876` to `db/0881`, `db/0897` to `db/0899`, `db/0901`, `db/0944_rls_org_helper_and_table_comments.sql`, `db/0945_harden_shipping_definer_search_path_and_temp.sql`, `db/0946_paypal_pending_refund_reconciliation.sql` |
 | Apps | Zero-marketplace GitHub-repo apps (`archway.app.v1`) with SHA-pinned upgrades & atomic cascade uninstall | done | `db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-install.ts`, `docs/apps.md` |
 
 ## Remaining concrete gaps (31 Dec 2026)

@@ -56,11 +56,11 @@ body:
     id: rls
     attributes:
       label: PostgreSQL 18 row-level security (RLS) posture
-      description: Which database role does the running app use?
+      description: Optional. Which database role does the running app use? Leave blank for Admin UI, CLI, or documentation issues.
       options:
         - Non-superuser with NOBYPASSRLS and forced tenant RLS
         - Superuser or role with BYPASSRLS
         - Other or unknown
         - Not applicable
     validations:
-      required: true
+      required: false
