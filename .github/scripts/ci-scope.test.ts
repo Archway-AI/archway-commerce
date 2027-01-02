@@ -871,12 +871,35 @@ describe("ci.yml workflow structure", () => {
     assert.match(String(postgres.options), /--tmpfs \/var\/lib\/postgresql:/);
     assert.deepEqual(postgres.volumes, ["${{ github.workspace }}:${{ github.workspace }}:ro"]);
     for (const [name, job] of Object.entries(jobs)) {
-      if (name !== "backend-checks" && name !== "rust-wasm" && name !== "pressure" && !name.startsWith("test-shard-")) continue;
+      if (name !== "backend-checks" && name !== "admin-browser-smoke" && name !== "rust-wasm" && name !== "pressure" && !name.startsWith("test-shard-")) continue;
       assert.deepEqual(job.services?.postgres, postgres);
       const step = getStep(job, "Check the disposable Postgres service and install clients");
       assert.match(String(step.run), /docker exec -i/);
       assert.doesNotMatch(String(step.run), /docker run/);
     }
+  });
+
+  test("admin-browser-smoke runs on ubuntu-latest with Postgres 18, installs Chromium, boots engine + Admin, and runs the 2-spec smoke subset", () => {
+    const smoke = jobs["admin-browser-smoke"];
+    assert.ok(smoke, "admin-browser-smoke job must exist");
+    assert.equal(smoke["runs-on"], "ubuntu-latest");
+    assert.deepEqual(normalizeNeeds(smoke.needs), ["dedupe", "scope"]);
+    assert.deepEqual(smoke.services?.postgres, jobs["backend-checks"].services?.postgres);
+    assert.equal(jobs.scope.outputs?.run_admin_browser_smoke, "${{ steps.classify.outputs.run_admin_browser_smoke }}");
+    const installChromium = getStep(smoke, "Install Playwright Chromium");
+    assert.match(String(installChromium.run), /playwright install --with-deps chromium/);
+    const buildAdmin = getStep(smoke, "Build Admin production bundle");
+    assert.equal(buildAdmin.run, "pnpm --filter @archway-ai/commerce-admin run build");
+    const smokeStep = getStep(smoke, "Run Admin browser smoke suite");
+    const smokeRun = String(smokeStep.run);
+    assert.match(smokeRun, /apps\/admin\/scripts\/e2e-database-guard\.mjs/);
+    assert.match(smokeRun, /sh scripts\/db-reset\.sh "\$db_name"/);
+    assert.match(smokeRun, /node apps\/admin\/scripts\/e2e-engine\.mjs/);
+    assert.match(smokeRun, /\.next\/standalone\/apps\/admin\/server\.js/);
+    assert.match(smokeRun, /tests\/e2e\/admin\.spec\.ts/);
+    assert.match(smokeRun, /tests\/e2e\/reconciliation-and-refund-recovery\.spec\.ts/);
+    assert.equal("continue-on-error" in smokeStep, false);
+    assert.ok(normalizeNeeds(jobs.gate.needs).includes("admin-browser-smoke"));
   });
 
   test("each test shard creates commerce_ci before privilege setup", () => {
@@ -1062,11 +1085,12 @@ describe("ci.yml workflow structure", () => {
     assert.deepEqual(ordered, ordered.toSorted((a, b) => a - b));
   });
 
-  test("gate depends on dedupe, scope, backend-checks, rust-wasm, pressure, and test-shard-1..8 and preserves same-tree", () => {
+  test("gate depends on dedupe, scope, admin, admin-browser-smoke, backend-checks, rust-wasm, pressure, and test-shard-1..8 and preserves same-tree", () => {
     assert.deepEqual(normalizeNeeds(jobs.gate.needs), [
       "dedupe",
       "scope",
       "admin",
+      "admin-browser-smoke",
       "backend-checks",
       "rust-wasm",
       "pressure",
@@ -1201,13 +1225,15 @@ describe("path classification and workflow graph scenarios", () => {
       });
 
       assert.equal(sim.decision.backend, scenario.expectedBackend);
+      assert.equal(sim.decision.adminBrowserSmoke, sim.decision.admin || sim.decision.backend);
       assert.equal(sim.results.dedupe, "skipped");
       assert.equal(sim.results.scope, "success");
       assert.equal(sim.results.admin, sim.decision.admin ? "success" : "skipped");
+      assert.equal(sim.results["admin-browser-smoke"], sim.decision.adminBrowserSmoke ? "success" : "skipped");
       assert.equal(sim.results["rust-wasm"], sim.decision.rust ? "success" : "skipped");
       assert.equal(sim.results.gate, "success", sim.gateStderr);
       assert.equal(sim.gateExitStatus, 0, sim.gateStderr);
-      assert.equal(sim.ranSameTree, scenario.expectedBackend && sim.decision.rust && sim.decision.admin);
+      assert.equal(sim.ranSameTree, scenario.expectedBackend && sim.decision.rust && sim.decision.admin && sim.decision.adminBrowserSmoke);
 
       const expectedBackendResult = scenario.expectedBackend ? "success" : "skipped";
       for (const jobName of [
@@ -1237,7 +1263,7 @@ describe("path classification and workflow graph scenarios", () => {
       "docs/../unknown.md", "docs/bad\nfile.md", "", "src/checkout/assets/a\\b.css",
     ]) {
       const flags = scopeOutputs(classifyChangedFiles(["docs/testing.md", path]));
-      assert.deepEqual(flags, { run_admin: "true", run_backend: "true", run_pressure: "true", run_rust: "true" }, path);
+      assert.deepEqual(flags, { run_admin: "true", run_admin_browser_smoke: "true", run_backend: "true", run_pressure: "true", run_rust: "true" }, path);
     }
     for (const path of ["crates/new/Cargo.toml", "crates/x/lib.rs", "src/functions/host-wasm.test.ts", "src/pricing/engine.test.ts", "src/reconcile/session.test.ts"]) {
       assert.equal(classifyChangedFiles([path]).rust, true, path);
@@ -1248,6 +1274,7 @@ describe("path classification and workflow graph scenarios", () => {
     for (const path of ["docs/testing.md", "src/checkout/assets/checkout.css", "src/catalog/query-count.test.ts"]) {
       const sim = simulateWorkflow(workflow, { eventName: "pull_request", changedFiles: [path] });
       assert.equal(sim.results.admin, "skipped");
+      assert.equal(sim.results["admin-browser-smoke"], "success");
       assert.equal(sim.results["rust-wasm"], "skipped");
       assert.equal(sim.results.pressure, "success");
       assert.equal(sim.ranShardCoverage, true);
@@ -1256,6 +1283,7 @@ describe("path classification and workflow graph scenarios", () => {
     }
     const diffError = simulateWorkflow(workflow, { eventName: "pull_request", gitDiffError: "failed" });
     assert.equal(diffError.results.admin, "success");
+    assert.equal(diffError.results["admin-browser-smoke"], "success");
     assert.equal(diffError.results["rust-wasm"], "success");
     assert.equal(diffError.ranSameTree, true);
   });
@@ -1269,6 +1297,7 @@ describe("path classification and workflow graph scenarios", () => {
     assert.equal(sim.decision.backend, true);
     assert.equal(sim.results.scope, "success");
     assert.equal(sim.results.admin, "success");
+    assert.equal(sim.results["admin-browser-smoke"], "success");
     assert.equal(sim.results["backend-checks"], "success");
     assert.equal(sim.results["rust-wasm"], "success");
     assert.equal(sim.results.pressure, "success");
@@ -1278,7 +1307,7 @@ describe("path classification and workflow graph scenarios", () => {
     assert.equal(sim.ranSameTree, false);
   });
 
-  test("deduped push to m1/v1 skips scope, admin, backend jobs, rust-wasm, and gate", () => {
+  test("deduped push to m1/v1 skips scope, admin, admin-browser-smoke, backend jobs, rust-wasm, and gate", () => {
     const sim = simulateWorkflow(workflow, {
       eventName: "push",
       ref: "refs/heads/m1/v1",
@@ -1289,6 +1318,7 @@ describe("path classification and workflow graph scenarios", () => {
     for (const jobName of [
       "scope",
       "admin",
+      "admin-browser-smoke",
       "backend-checks",
       "rust-wasm",
       "pressure",
@@ -1416,8 +1446,12 @@ describe("gate aggregation and shard coverage scripts from ci.yml", () => {
   ): Record<string, { result: string; outputs?: Record<string, string> }> {
     return {
       dedupe: { result: "skipped", outputs: {} },
-      scope: { result: "success", outputs: { run_backend: "true", run_admin: "true", run_rust: "true", run_pressure: "true" } },
+      scope: {
+        result: "success",
+        outputs: { run_backend: "true", run_admin: "true", run_admin_browser_smoke: "true", run_rust: "true", run_pressure: "true" },
+      },
       admin: { result: "success" },
+      "admin-browser-smoke": { result: "success" },
       "backend-checks": { result: "success" },
       "rust-wasm": { result: "success" },
       pressure: { result: "success" },
@@ -1438,8 +1472,12 @@ describe("gate aggregation and shard coverage scripts from ci.yml", () => {
   ): Record<string, { result: string; outputs?: Record<string, string> }> {
     return {
       dedupe: { result: "skipped", outputs: {} },
-      scope: { result: "success", outputs: { run_backend: "false", run_admin: "true", run_rust: "false", run_pressure: "false" } },
+      scope: {
+        result: "success",
+        outputs: { run_backend: "false", run_admin: "true", run_admin_browser_smoke: "true", run_rust: "false", run_pressure: "false" },
+      },
       admin: { result: "success" },
+      "admin-browser-smoke": { result: "success" },
       "backend-checks": { result: "skipped" },
       "rust-wasm": { result: "skipped" },
       pressure: { result: "skipped" },
@@ -1459,14 +1497,15 @@ describe("gate aggregation and shard coverage scripts from ci.yml", () => {
     assert.equal(runGateScript(gateScript, fullBackendNeeds(), "push").status, 0);
     assert.notEqual(runGateScript(gateScript, skippedBackendNeeds(), "push").status, 0);
     assert.notEqual(runGateScript(gateScript, fullBackendNeeds({ admin: { result: "skipped" } })).status, 0);
-    for (const key of ["run_backend", "run_admin", "run_rust", "run_pressure"]) {
+    assert.notEqual(runGateScript(gateScript, fullBackendNeeds({ "admin-browser-smoke": { result: "skipped" } })).status, 0);
+    for (const key of ["run_backend", "run_admin", "run_admin_browser_smoke", "run_rust", "run_pressure"]) {
       for (const bad of ["", "maybe", "false"]) {
         const needs = fullBackendNeeds();
         needs.scope.outputs![key] = bad;
         assert.notEqual(runGateScript(gateScript, needs).status, 0, key);
       }
     }
-    for (const key of ["admin", "backend-checks", "rust-wasm", "test-shard-8", "pressure"]) {
+    for (const key of ["admin", "admin-browser-smoke", "backend-checks", "rust-wasm", "test-shard-8", "pressure"]) {
       const needs = fullBackendNeeds();
       delete needs[key];
       assert.notEqual(runGateScript(gateScript, needs).status, 0, key);
@@ -1485,6 +1524,32 @@ describe("gate aggregation and shard coverage scripts from ci.yml", () => {
     {
       name: "scope produced invalid backend output",
       needs: fullBackendNeeds({ scope: { result: "success", outputs: { run_backend: "maybe" } } }),
+    },
+    {
+      name: "backend=true and admin-browser-smoke failed",
+      needs: fullBackendNeeds({ "admin-browser-smoke": { result: "failure" } }),
+    },
+    {
+      name: "backend=true and admin-browser-smoke skipped",
+      needs: fullBackendNeeds({ "admin-browser-smoke": { result: "skipped" } }),
+    },
+    {
+      name: "admin-only PR and admin-browser-smoke skipped",
+      needs: skippedBackendNeeds({ "admin-browser-smoke": { result: "skipped" } }),
+    },
+    {
+      name: "admin-only PR and admin-browser-smoke failed",
+      needs: skippedBackendNeeds({ "admin-browser-smoke": { result: "failure" } }),
+    },
+    {
+      name: "admin-only PR with run_admin_browser_smoke=false",
+      needs: skippedBackendNeeds({
+        scope: {
+          result: "success",
+          outputs: { run_backend: "false", run_admin: "true", run_admin_browser_smoke: "false", run_rust: "false", run_pressure: "false" },
+        },
+        "admin-browser-smoke": { result: "skipped" },
+      }),
     },
     {
       name: "backend=true and rust-wasm failed",
@@ -1647,7 +1712,7 @@ describe("ci-scope.ts CLI with real temporary git repositories", () => {
       gitIn(root, ["clone", "--no-local", "--depth=2", "--branch", "pr-merge", origin, cloneDir]);
 
       const result = runScopeCli(cloneDir, { GITHUB_EVENT_NAME: "pull_request", BASE_SHA: "" });
-      assert.equal(result.githubOutput, "run_backend=false\nrun_pressure=false\nrun_admin=true\nrun_rust=false\n");
+      assert.equal(result.githubOutput, "run_backend=false\nrun_pressure=false\nrun_admin=true\nrun_admin_browser_smoke=true\nrun_rust=false\n");
       assert.match(result.stepSummary, /backend=false/);
       assert.match(result.stdout, /backend=false/);
     } finally {
@@ -1675,7 +1740,7 @@ describe("ci-scope.ts CLI with real temporary git repositories", () => {
       gitIn(root, ["clone", "--no-local", "--depth=2", "--branch", "pr-merge", origin, cloneDir]);
 
       const result = runScopeCli(cloneDir, { GITHUB_EVENT_NAME: "pull_request", BASE_SHA: "" });
-      assert.equal(result.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_rust=true\n");
+      assert.equal(result.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_admin_browser_smoke=true\nrun_rust=true\n");
       assert.match(result.stepSummary, /src\/foo\.ts/);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -1699,7 +1764,7 @@ describe("ci-scope.ts CLI with real temporary git repositories", () => {
       assert.match(withoutBase.error ?? "", /BASE_SHA is unset/);
 
       const cliFallback = runScopeCli(origin, { GITHUB_EVENT_NAME: "pull_request", BASE_SHA: "" });
-      assert.equal(cliFallback.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_rust=true\n");
+      assert.equal(cliFallback.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_admin_browser_smoke=true\nrun_rust=true\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1710,7 +1775,7 @@ describe("ci-scope.ts CLI with real temporary git repositories", () => {
     try {
       const origin = initTempGitRepo(root);
       const result = runScopeCli(origin, { GITHUB_EVENT_NAME: "push", BASE_SHA: "" });
-      assert.equal(result.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_rust=true\n");
+      assert.equal(result.githubOutput, "run_backend=true\nrun_pressure=true\nrun_admin=true\nrun_admin_browser_smoke=true\nrun_rust=true\n");
       assert.match(result.stepSummary, /Event push always runs all checks/);
     } finally {
       rmSync(root, { recursive: true, force: true });

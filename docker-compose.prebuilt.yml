@@ -1,6 +1,7 @@
 # Prebuilt GHCR Compose stack for Archway Commerce (see docs/self-hosting.md).
 # Set ARCHWAY_IMAGE_TAG (or COMMERCE_IMAGE_TAG) in .env to pin a release tag without a leading `v`
-# (for example 0.1.0-beta.13) or digest.
+# (for example 0.1.0-beta.13). To pin immutable image digests instead, set ARCHWAY_ENGINE_IMAGE
+# and ARCHWAY_ADMIN_IMAGE to full `@sha256:...` references (engine and admin have distinct digests).
 services:
   db:
     image: postgres:18
@@ -20,7 +21,7 @@ services:
   # One-shot migrator & least-privilege bootstrapper. Runs as the database owner to apply migrations,
   # force tenant RLS, provision the NOSUPERUSER NOBYPASSRLS runtime login, and revoke PUBLIC access.
   db-init:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}}"
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
@@ -34,7 +35,7 @@ services:
       disable: true
 
   app:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}}"
     restart: unless-stopped
     depends_on:
       db:
@@ -48,10 +49,13 @@ services:
       DATABASE_URL: "postgresql://${POSTGRES_APP_USER:-commerce_app}:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}@db:5432/commerce"
       ARCHWAY_REQUIRE_TENANT_RLS: "${ARCHWAY_REQUIRE_TENANT_RLS:-1}"
       ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
+      ADMIN_PORT: "${ADMIN_PORT:-3713}"
+      ARCHWAY_ADMIN_ORIGIN: "${ARCHWAY_ADMIN_ORIGIN:-}"
       ARCHWAY_STOREFRONT_URL: "${ARCHWAY_STOREFRONT_URL:-}"
       STOREFRONT_ORIGIN: "${STOREFRONT_ORIGIN:-}"
       TRUST_PROXY: "${TRUST_PROXY:-}"
       TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-}"
+      ARCHWAY_PLATFORM_ADMIN_KEY: "${ARCHWAY_PLATFORM_ADMIN_KEY:-}"
       ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
       ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
       ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:-}"
@@ -92,7 +96,7 @@ services:
       - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
 
   admin:
-    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    image: "${ARCHWAY_ADMIN_IMAGE:-ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}}"
     restart: unless-stopped
     depends_on:
       app:
@@ -113,7 +117,7 @@ services:
       - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
 
   cron:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.13}}}"
     command: ["node", "scripts/docker-cron.ts"]
     restart: on-failure
     depends_on:
@@ -124,10 +128,14 @@ services:
       COMMERCE_API_URL: "http://app:4318"
       CRON_SECRET: "${CRON_SECRET:-}"
       CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
+      CRON_HEALTH_FILE: "${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}"
+      CRON_MAX_CONSECUTIVE_FAILURES: "${CRON_MAX_CONSECUTIVE_FAILURES:-3}"
     healthcheck:
-      test: ["CMD-SHELL", 'tr "\0" " " < /proc/1/cmdline | grep -Fq scripts/docker-cron.ts']
-      interval: 5s
-      timeout: 3s
+      test: ["CMD", "node", "scripts/docker-cron.ts", "--check-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      start_interval: 2s
       retries: 3
 
 volumes:

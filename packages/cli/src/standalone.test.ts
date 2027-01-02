@@ -101,6 +101,7 @@ function installTarballInNodeModules(tgzPath: string, projectDir: string, deps: 
   const manifest = JSON.parse(readFileSync(join(installedRoot, "package.json"), "utf8")) as {
     name: string;
     private?: boolean;
+    engines?: Record<string, string>;
     bin?: Record<string, string>;
     exports?: Record<string, string>;
     dependencies?: Record<string, string>;
@@ -165,7 +166,7 @@ test("help, version and mcp config run in a fresh directory where graphql cannot
   const mcp = run("mcp", "config", "--client", "claude-code");
   assert.equal(mcp.status, 0, mcp.stderr);
   assert.match(mcp.stdout, /claude mcp add/);
-  assert.match(mcp.stdout, /\$ARCHWAY_MCP_KEY/);
+  assert.match(mcp.stdout, /\$ARCHWAY_AGENT_KEY/);
 });
 
 test("shopify adapt without graphql says which package to install, and names no stack trace", (t) => {
@@ -199,6 +200,7 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
   const { installedRoot, binLink, binTarget, manifest } = installTarballInNodeModules(tgzPath, zeroDepProject);
   assert.equal(manifest.name, "@archway/commerce-cli");
   assert.equal(manifest.private, undefined);
+  assert.equal(manifest.engines?.node, ">=22.18.0");
   assert.equal(manifest.bin?.archway, "./dist/cli.js");
   assert.equal(manifest.exports?.["."], "./dist/cli.js");
   assert.equal(manifest.exports?.["./doctor"], "./dist/doctor.js");
@@ -260,7 +262,13 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
   const mcpJson = JSON.parse(mcpOut.stdout) as { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> };
   assert.equal(mcpJson.mcpServers["archway-commerce"].command, "archway-commerce-mcp");
   assert.deepEqual(mcpJson.mcpServers["archway-commerce"].args, ["--toolsets", "core"]);
-  assert.equal(mcpJson.mcpServers["archway-commerce"].env.ARCHWAY_AGENT_KEY, "$ARCHWAY_MCP_KEY");
+  assert.equal(mcpJson.mcpServers["archway-commerce"].env.ARCHWAY_AGENT_KEY, "$ARCHWAY_AGENT_KEY");
+
+  const mcpHttpOut = await runBinAsync(binLink, ["mcp", "config", "--transport", "http", "--client", "cursor"], zeroDepProject);
+  assert.equal(mcpHttpOut.status, 0, mcpHttpOut.stderr);
+  assert.deepEqual(JSON.parse(mcpHttpOut.stdout), {
+    mcpServers: { "archway-commerce": { type: "http", url: "http://127.0.0.1:4715/mcp" } },
+  });
 
   const seen: { method?: string; url?: string; auth?: string; key?: string; body: string }[] = [];
   const stubUrl = await serveStub(t, (req, body, res) => {
@@ -348,9 +356,9 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
     zeroDepProject,
   );
   assert.equal(listOut.status, 0, listOut.stderr);
-  assert.match(listOut.stdout, /op_pp_42 \[paypal\/confirm\] state=reconciling amount=4999 USD/);
+  assert.match(listOut.stdout, /op_pp_42 \[paypal\/confirm\] state=reconciling amount=49\.99 USD \(4999 minor\)/);
   assert.match(listOut.stdout, /order=#1099 orderId=00000000-0000-4000-8000-000000000099 checkout=00000000-0000-4000-8000-000000000088 ref=CAP-99/);
-  assert.match(listOut.stdout, /REF-99 status=COMPLETED amount=4999 USD/);
+  assert.match(listOut.stdout, /REF-99 status=COMPLETED amount=49\.99 USD \(4999 minor\)/);
   assert.doesNotMatch(listOut.stdout, /\[paypal\/operation\]|at=null|tag=null/);
   assert.ok(!listOut.stdout.includes(OWNER_KEY));
 
@@ -432,12 +440,15 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
   const adaptConfig = JSON.parse(readFileSync(adaptConfigOut, "utf8")) as {
     apiBaseUrl: string;
     orgId: string;
-    adminGraphql: { url: string; tokenHeader: string } | null;
+    adminApi: { tokenEnv: string };
+    adminGraphql: { url: string; tokenHeader: string; tokenEnv: string } | null;
     writeTokenGuidance?: string;
   };
   assert.equal(adaptConfig.apiBaseUrl, "http://127.0.0.1:4318");
   assert.equal(adaptConfig.orgId, ORG);
+  assert.equal(adaptConfig.adminApi.tokenEnv, "ARCHWAY_OWNER_KEY");
   assert.equal(adaptConfig.adminGraphql?.url, `http://127.0.0.1:4318/admin/api/${CLI_API_VERSION}/graphql.json`);
+  assert.equal(adaptConfig.adminGraphql?.tokenEnv, "ARCHWAY_OWNER_KEY");
   assert.ok(adaptConfig.writeTokenGuidance, "writeTokenGuidance must be written for write scopes / mutations");
 
   const fixtureTheme = join(fullProject, "fixture-theme");
@@ -675,13 +686,21 @@ test("genuine empty-project npm install of packed @archway/commerce-cli tarball 
   const adaptConfigPath = join(emptyProject, "archway.shopify.json");
   const adaptOut = await runBinAsync(
     binLink,
-    ["shopify", "adapt", appDir, "--api-url", "http://127.0.0.1:4318", "--org-id", ORG, "--output", adaptConfigPath],
+    ["shopify", "adapt", appDir, "--output", adaptConfigPath],
     emptyProject,
   );
   assert.equal(adaptOut.status, 0, adaptOut.stderr);
   assert.match(adaptOut.stdout, /Admin GraphQL coverage source: bundled Admin GraphQL schema \(dist\/schemas\/admin\.graphql\)/);
   assert.match(adaptOut.stdout, /\| Admin GraphQL \| Products \| Schema compatible \|/);
   assert.ok(existsSync(adaptConfigPath));
+  const cleanAdaptCfg = JSON.parse(readFileSync(adaptConfigPath, "utf8")) as {
+    apiBaseUrl: string;
+    orgId: string;
+    adminApi: { tokenEnv: string };
+  };
+  assert.equal(cleanAdaptCfg.apiBaseUrl, "http://127.0.0.1:4318");
+  assert.equal(cleanAdaptCfg.orgId, ORG);
+  assert.equal(cleanAdaptCfg.adminApi.tokenEnv, "ARCHWAY_ADMIN_TOKEN");
 
   const themeDir = join(emptyProject, "sample-theme");
   mkdirSync(join(themeDir, "templates"), { recursive: true });

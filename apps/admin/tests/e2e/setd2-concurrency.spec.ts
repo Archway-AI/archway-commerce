@@ -36,7 +36,10 @@ test.describe("a stale tab cannot overwrite another tab's change", () => {
     const { staffNotificationAddresses: list, staffNotificationDigest: expectedDigest } = ((await read.json()) as { shop: { staffNotificationAddresses: string[]; staffNotificationDigest: string } }).shop;
     const keep = list.filter((a) => !addresses.includes(a));
     if (keep.length !== list.length) {
-      const res = await page.request.patch("/api/admin/shop/details", { data: { staffNotificationAddresses: keep, expectedDigest } });
+      const res = await page.request.patch("/api/admin/shop/details", {
+        headers: { origin: new URL(page.url()).origin },
+        data: { staffNotificationAddresses: keep, expectedDigest },
+      });
       expect(res.ok()).toBe(true);
     }
   }

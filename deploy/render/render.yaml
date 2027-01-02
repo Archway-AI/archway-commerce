@@ -48,6 +48,57 @@ services:
         generateValue: true
       - key: ARCHWAY_CUSTOMER_SECRET
         generateValue: true
+      # Optional storefront origin and URLs for CORS and customer email links.
+      - key: ARCHWAY_STOREFRONT_URL
+        sync: false
+      - key: STOREFRONT_ORIGIN
+        sync: false
+      # Optional durable media storage (recommended on Render's ephemeral disk).
+      - key: ARCHWAY_MEDIA_STORAGE
+        sync: false
+      - key: ARCHWAY_MEDIA_ORIGINS
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_ENDPOINT
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_REGION
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_BUCKET
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_PRIVATE_BUCKET
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_PUBLIC_URL
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_PROXY
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_ACCESS_KEY_ID
+        sync: false
+      - key: ARCHWAY_MEDIA_S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: ARCHWAY_MEDIA_CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: ARCHWAY_MEDIA_CLOUDINARY_API_KEY
+        sync: false
+      - key: ARCHWAY_MEDIA_CLOUDINARY_API_SECRET
+        sync: false
+      - key: BLOB_READ_WRITE_TOKEN
+        sync: false
+      # Optional transactional email delivery (EMAIL_PROVIDER=resend or smtp; defaults to log).
+      - key: EMAIL_PROVIDER
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_SECURITY
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
 
   - type: web
     name: archway-commerce-admin
@@ -75,3 +126,15 @@ services:
         sync: false
       - key: ADMIN_SESSION_SECRET
         generateValue: true
+      - key: ARCHWAY_MEDIA_ORIGINS
+        sync: false
+
+# Background cron scheduling on Render:
+# Render Blueprints here provision the engine and admin web services. To run the scheduled
+# maintenance and delivery routes listed in vercel.json (email delivery, outbox delivery,
+# checkout/tax sweeps, Stripe reconciliation, store backups), add either:
+#   1. A Render Background Worker using the same engine image (`ghcr.io/archway-ai/archway-commerce:0.1.0-beta.13`)
+#      with dockerCommand `node scripts/docker-cron.ts`, setting `COMMERCE_API_URL` to the engine's
+#      internal or public URL and `CRON_SECRET` to the engine's generated `CRON_SECRET`, or
+#   2. Render Cron Jobs sending authenticated POST requests (`Authorization: Bearer $CRON_SECRET`)
+#      to each route on its UTC schedule in `vercel.json`.

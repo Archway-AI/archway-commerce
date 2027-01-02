@@ -48,13 +48,14 @@ test.describe("refund: the answer is lost", () => {
   // Refunds are made on the Refund page (/orders/:id/refund); the refund dialog went in ce85d68b. A refund of an amount alone needs a reason.
   async function openRefund(page: Page, orderId: string, amount: string) {
     await page.goto(`/orders/${orderId}/refund`);
-    await page.getByLabel("Reason for refund").fill("Return");
-    await page.getByRole("textbox", { name: /^Refund amount/ }).fill(amount);
-    return { amount: page.getByRole("textbox", { name: /^Refund amount/ }), button: page.locator('button[data-archway-action="cm.payment.refund"]') };
+    const main = page.getByRole("main");
+    await main.getByLabel("Reason for refund").fill("Return");
+    await main.getByRole("textbox", { name: /^Refund amount/ }).fill(amount);
+    return { amount: main.getByRole("textbox", { name: /^Refund amount/ }), button: main.locator('button[data-archway-action="cm.payment.refund"]') };
   }
   /** Presses "Refund $<amount>" and confirms it in the dialog. */
   async function sendRefund(page: Page) {
-    await page.locator('button[data-archway-action="cm.payment.refund"]').click();
+    await page.getByRole("main").locator('button[data-archway-action="cm.payment.refund"]').click();
     await page.getByRole("dialog").getByRole("button", { name: /^Refund \$/ }).click();
   }
   /** A refund the engine confirmed takes the page back to the order. */
@@ -133,14 +134,15 @@ test.describe("comments: the answer is lost", () => {
     await signIn(page, fx.keys.owner);
     const keys = await loseFirstAnswer(page, `**/api/admin/orders/${order.id}/comments`, "drop");
     await page.goto(`/orders/${order.id}`);
+    const main = page.getByRole("main");
     const note = `lost answer ${Math.random().toString(36).slice(2, 8)}`;
-    await page.getByLabel("Leave a comment").fill(note);
-    await page.getByRole("button", { name: "Post" }).click();
-    await expect(page.getByText(/could not confirm whether the comment went through/)).toBeVisible();
-    await page.getByRole("button", { name: "Post" }).click();
-    await expect(page.getByText(/Comment added to order #\d+\./)).toBeVisible();
+    await main.getByLabel("Leave a comment").fill(note);
+    await main.getByRole("button", { name: "Post" }).click();
+    await expect(main.getByText(/could not confirm whether the comment went through/)).toBeVisible();
+    await main.getByRole("button", { name: "Post" }).click();
+    await expect(main.getByText(/Comment added to order #\d+\./)).toBeVisible();
     expect(keys[1]).toBe(keys[0]);
-    await expect(page.getByTestId("timeline-comment").filter({ hasText: note })).toHaveCount(1);
+    await expect(main.getByTestId("timeline-comment").filter({ hasText: note })).toHaveCount(1);
   });
 });
 
@@ -158,36 +160,38 @@ test.describe("draft Mark as paid: the answer is lost", () => {
     test(`${name}: the page says what the order says, not "waiting for payment"`, async ({ page, request }) => {
       const fx = loadFixture();
       const { draft } = await markPaidOnDraft(page, fx, "**/api/admin/orders/*/mark-as-paid", loss);
+      const main = page.getByRole("main");
       // The engine recorded the payment. The page re-reads the order and says so; a red "waiting for payment" would be untrue.
-      await expect(page.getByTestId("draft-completed")).toContainText(/Order #\d+ is paid\./);
-      await expect(page.getByTestId("draft-order-waiting")).toHaveCount(0);
-      await expect(page.getByTestId("draft-payment-unconfirmed")).toContainText(/could not confirm whether Mark as paid went through/);
-      await expect(page.getByTestId("draft-payment-unconfirmed")).toContainText(/Order #\d+ is paid\./);
+      await expect(main.getByTestId("draft-completed")).toContainText(/Order #\d+ is paid\./);
+      await expect(main.getByTestId("draft-order-waiting")).toHaveCount(0);
+      await expect(main.getByTestId("draft-payment-unconfirmed")).toContainText(/could not confirm whether Mark as paid went through/);
+      await expect(main.getByTestId("draft-payment-unconfirmed")).toContainText(/Order #\d+ is paid\./);
       const state = await draftOf(request, fx, draft.id);
       expect(state.status).toBe("completed");
       const paid = await money(request, fx, state.orderId!);
       expect(paid.financialStatus).toBe("paid");
       expect(paid.txs.length, `payments: ${paid.txs.join(", ")}`).toBe(1);
       await page.reload();
-      await expect(page.getByTestId("draft-completed")).toContainText(/Order #\d+ is paid\./);
-      await expect(page.getByTestId("draft-order-waiting")).toHaveCount(0);
+      await expect(main.getByTestId("draft-completed")).toContainText(/Order #\d+ is paid\./);
+      await expect(main.getByTestId("draft-order-waiting")).toHaveCount(0);
     });
   }
 
   test("M4c the answer to completing the draft is dropped: the page says it could not confirm, re-reads, and offers the order", async ({ page, request }) => {
     const fx = loadFixture();
     const { draft } = await markPaidOnDraft(page, fx, "**/api/admin/draft-orders/*/complete", "drop");
+    const main = page.getByRole("main");
     // The engine made the order (waiting for a manual payment). "Could not be created" and "look in the Drafts list" would be untrue.
-    await expect(page.getByTestId("draft-completed")).toContainText(/Order #\d+ was created and is waiting for payment\./);
-    const region = page.getByRole("region", { name: "Payment" });
+    await expect(main.getByTestId("draft-completed")).toContainText(/Order #\d+ was created and is waiting for payment\./);
+    const region = main.getByRole("region", { name: "Payment" });
     await expect(region).toContainText(/could not confirm whether making the order went through/);
     await expect(region).not.toContainText(/could not be created|Drafts list/);
-    await expect(page.getByRole("button", { name: "Mark as paid" })).toHaveCount(0);
+    await expect(main.getByRole("button", { name: "Mark as paid" })).toHaveCount(0);
     const state = await draftOf(request, fx, draft.id);
     expect(state.status).toBe("completed");
     expect((await money(request, fx, state.orderId!)).financialStatus).toBe("pending");
     // The order page takes the payment, once.
-    await page.getByTestId("draft-completed").getByRole("link", { name: /View order/ }).click();
+    await main.getByTestId("draft-completed").getByRole("link", { name: /View order/ }).click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
     await page.getByRole("button", { name: "Mark as paid" }).click();
     await expect(page.getByRole("heading", { name: "Paid", exact: true })).toBeVisible();
@@ -295,15 +299,16 @@ test.describe("draft stale tabs", () => {
     await expect.poll(async () => (await money(request, fx, orderId)).financialStatus).toBe("paid");
     expect(await paymentCount(request, fx, orderId), "payments on the order").toBe(1);
     for (const tab of [page, other]) {
+      const main = tab.getByRole("main");
       // Each tab settles on the order's page, or on the draft's page reading what the order says; a tab may have to be reloaded to read the final state.
-      await expect.poll(() => tab.url().includes("/orders/") || tab.getByTestId("draft-completed").isVisible()).toBe(true);
+      await expect.poll(() => tab.url().includes("/orders/") || main.getByTestId("draft-completed").isVisible()).toBe(true);
       if (!tab.url().includes("/orders/")) await tab.reload();
       // The page streams in: wait for what it says before reading it (lesson 23).
       await expect.poll(() => tab.locator("body").innerText()).toMatch(/Paid|is paid/);
       const text = await tab.locator("body").innerText();
       expect(text).not.toMatch(RAW);
       expect(text).not.toMatch(/\.\./);
-      await expect(tab.getByTestId("draft-order-waiting")).toHaveCount(0);
+      await expect(main.getByTestId("draft-order-waiting")).toHaveCount(0);
     }
   });
 });

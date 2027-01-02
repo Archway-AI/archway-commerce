@@ -85,7 +85,7 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
     await page.getByRole("button", { name: "Add definition" }).click();
     await expect(page.getByText(/cannot be repeated/).first()).toBeVisible();
     await page.getByLabel("Regular expression").fill("^[A-Z]{2}$");
-    await page.getByLabel("Pin: show this field first").check();
+    await page.getByLabel("Add this field to the end of the pinned list").check();
     await page.getByRole("button", { name: "Add definition" }).click();
     await expect(page).toHaveURL(/\/settings\/custom-data\/metafields\/products$/);
     const row = page.getByRole("row", { name: /Origin country/ });
@@ -161,36 +161,43 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
     const fx = fixture();
     await signIn(page, fx.keys.owner);
     await page.goto("/settings/payments");
-    await expect(page.getByRole("heading", { name: "Payments" })).toBeVisible();
-    await expect(page.getByText("Accepting payments", { exact: true })).toBeVisible();
-    await expect(page.getByText("Test mode", { exact: true })).toBeVisible();
-    await expect(page.getByText(/Automatically at checkout/)).toBeVisible();
+    const main = page.getByRole("main");
+    const stripe = main.getByRole("region", { name: "Stripe", exact: true });
+    await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeVisible();
+    await expect(stripe.getByText("Accepting payments", { exact: true })).toBeVisible();
+    await expect(stripe.getByText("Test mode", { exact: true })).toBeVisible();
+    const capture = main.getByLabel("Payment capture method");
+    await expect(capture).toHaveValue("automatic");
+    await expect(capture.locator("option:checked")).toHaveText("Automatically at checkout");
     const html = await page.content();
     expect(html).not.toMatch(/sk_test_[0-9a-f]{8}/);
     expect(html).not.toMatch(/whsec_[0-9a-f]{8}/);
     // Payments links to Payment provider credentials, where staff enter keys.
-    await expect(page.getByRole("link", { name: "Manage payment provider credentials" })).toHaveAttribute("href", "/settings/archway/payment-provider");
+    await expect(stripe.getByRole("link", { name: "Manage payment provider credentials" })).toHaveAttribute("href", "/settings/archway/payment-provider");
     await shoot(page, "payments");
   });
 
   test("Domains: primary domain, status and the DNS records still to add", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/domains");
-    await expect(page.getByRole("row", { name: /shop\.archwaygoods\.example/ }).first()).toContainText("Primary");
-    await expect(page.getByRole("row", { name: /www\.archwaygoods\.example/ }).first()).toContainText("Connected");
-    await expect(page.getByRole("row", { name: /old\.archwaygoods\.example/ }).first()).toContainText("Needs DNS setup");
-    await expect(page.getByRole("cell", { name: "commerce.archwaygoods.example" }).first()).toBeVisible();
-    await expect(page.getByText("CNAME").first()).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("row", { name: /shop\.archwaygoods\.example/ }).first()).toContainText("Primary");
+    await expect(main.getByRole("row", { name: /www\.archwaygoods\.example/ }).first()).toContainText("Connected");
+    await expect(main.getByRole("row", { name: /old\.archwaygoods\.example/ }).first()).toContainText("Needs DNS setup");
+    await expect(main.getByRole("cell", { name: "commerce.archwaygoods.example" }).first()).toBeVisible();
+    await expect(main.getByText("CNAME").first()).toBeVisible();
     await shoot(page, "domains");
   });
 
   test("Customer events: the pixel and the consent it needs; server destinations are Archway Commerce's", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/customer-events");
-    await expect(page.getByText("Archway pixel").first()).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Needs analytics consent" })).toBeVisible();
-    await expect(page.getByText("G-ARCHWAY01")).toHaveCount(0);
-    await expect(page.getByText("6 events in the last 7 days")).toBeVisible();
+    const main = page.getByRole("main");
+    const pixels = main.getByRole("region", { name: "Pixels", exact: true });
+    await expect(pixels.getByText("Archway pixel")).toBeVisible();
+    await expect(pixels.getByRole("cell", { name: "Needs analytics consent" })).toBeVisible();
+    await expect(main.getByText("G-ARCHWAY01")).toHaveCount(0);
+    await expect(pixels.getByText("6 events in the last 7 days")).toBeVisible();
     await shoot(page, "customer-events");
   });
 

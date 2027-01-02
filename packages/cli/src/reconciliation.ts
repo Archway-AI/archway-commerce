@@ -26,45 +26,223 @@ const RESOLVED_STATE_BY_RESOLUTION: Record<Resolution, "confirmed" | "refused"> 
   refund_or_void: "refused",
   mark_failed: "refused",
 };
-const NON_TERMINAL_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
-  "pending",
-  "processing",
-  "submitted",
-  "submitted_for_settlement",
-  "settling",
-  "settlement_pending",
-  "pendingsettlement",
-  "capturedpendingsettlement",
-  "pending_settlement",
-  "pending_provider",
-  "created",
-  "saved",
-  "approved",
-  "payer_action_required",
-  "authorizing",
-  "open",
-  "action",
-  "requires_action",
-  "requires_capture",
-  "requires_confirmation",
-  "requires_payment_method",
-  "reconciling",
-  "queued",
-  "in_progress",
-  "unknown",
+const RESOLVED_CONFIRM_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "voided",
+  "succeeded",
+  "completed",
+  "settled",
+  "captured",
+  "refunded",
 ]);
-const CONFIRMED_FAILED_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
+const RESOLVED_BIND_CANDIDATE_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "completed",
+  "refunded",
+  "settled",
+]);
+const RESOLVED_REFUND_OR_VOID_STATUSES: ReadonlySet<string> = new Set([
+  "refunded",
+  "voided",
+  "succeeded",
+  "completed",
+  "settled",
+]);
+const RESOLVED_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set([
   "failed",
   "declined",
   "denied",
-  "error",
+  "voided",
+  "expired",
+  "canceled",
+  "cancelled",
   "refused",
   "rejected",
-  "expired",
   "settlement_declined",
   "processor_declined",
   "gateway_rejected",
+  "authorization_expired",
+  "payment_failed",
+  "not_found",
+  "absent",
+  "authorized",
+  "paid",
 ]);
+const CAPTURE_CONFIRM_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "settled",
+  "captured",
+  "completed",
+  "succeeded",
+]);
+const CHECKOUT_CONFIRM_WITH_AUTH_STATUSES: ReadonlySet<string> = new Set([
+  ...CAPTURE_CONFIRM_STATUSES,
+  "authorized",
+]);
+const VOID_CONFIRM_STATUSES: ReadonlySet<string> = new Set(["voided"]);
+const VOID_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "voided",
+  "canceled",
+  "cancelled",
+]);
+const REFUND_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "succeeded",
+  "completed",
+  "refunded",
+  "settled",
+]);
+const CHECKOUT_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "succeeded",
+  "completed",
+  "settled",
+  "captured",
+  "refunded",
+]);
+
+const KNOWN_RECONCILIATION_PROVIDERS: ReadonlySet<string> = new Set(RECONCILIATION_PROVIDERS);
+
+const BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
+  "paypal",
+  "braintree",
+]);
+
+const EMPTY_RESOLUTIONS: readonly Resolution[] = Object.freeze([]);
+const CONFIRM_AND_FAIL_RESOLUTIONS: readonly Resolution[] = Object.freeze(["confirm", "mark_failed"]);
+const CHECKOUT_CONFIRM_RESOLUTIONS: readonly Resolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
+const BINDABLE_REFUND_RESOLUTIONS: readonly Resolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const MARK_FAILED_ONLY_RESOLUTIONS: readonly Resolution[] = Object.freeze(["mark_failed"]);
+
+function allowedResolutionsForReconciliation(provider: string, operation: string): readonly Resolution[] {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const normalizedOperation = operation.trim();
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider) || !normalizedOperation) {
+    return EMPTY_RESOLUTIONS;
+  }
+  if (normalizedOperation === "external_refund") {
+    return BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+      ? CONFIRM_AND_FAIL_RESOLUTIONS
+      : EMPTY_RESOLUTIONS;
+  }
+  switch (normalizedOperation) {
+    case "confirm":
+      return CHECKOUT_CONFIRM_RESOLUTIONS;
+    case "refund":
+      return BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+        ? BINDABLE_REFUND_RESOLUTIONS
+        : MARK_FAILED_ONLY_RESOLUTIONS;
+    case "refund_poll":
+    case "credit":
+      return MARK_FAILED_ONLY_RESOLUTIONS;
+    case "capture":
+    case "order_capture":
+    case "void":
+    case "order_void":
+    case "authorize":
+    case "chargeMit":
+    case "payment":
+      return CONFIRM_AND_FAIL_RESOLUTIONS;
+    default:
+      return EMPTY_RESOLUTIONS;
+  }
+}
+const CAPTURE_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !CAPTURE_CONFIRM_STATUSES.has(status)),
+);
+const VOID_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !VOID_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const REFUND_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !REFUND_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const CHECKOUT_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !CHECKOUT_MARK_FAILED_FORBIDDEN.has(status)),
+);
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION: Readonly<
+  Record<Resolution, ReadonlySet<string>>
+> = Object.freeze({
+  confirm: RESOLVED_CONFIRM_STATUSES,
+  bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+  refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+  mark_failed: RESOLVED_MARK_FAILED_STATUSES,
+});
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
+  Record<string, Readonly<Partial<Record<Resolution, ReadonlySet<string>>>>>
+> = Object.freeze({
+  capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  order_capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  order_void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  refund_poll: Object.freeze({
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  credit: Object.freeze({
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  external_refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  confirm: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  payment: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  authorize: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  chargeMit: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+});
+
+function isAllowedResolvedProviderStatus(
+  resolution: Resolution,
+  normalizedProviderStatus: string,
+  operation?: string | null,
+): boolean {
+  if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION[resolution].has(normalizedProviderStatus)) {
+    return false;
+  }
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      return false;
+    }
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
+  }
+  return true;
+}
 
 export type ReconciliationCandidate = {
   id?: string;
@@ -154,6 +332,7 @@ export type ReconciliationWireResolveResponse = {
   resolved: boolean;
   providerStatus: string | null;
   nextDueAt: string | null;
+  operation?: string | null;
   operationKey?: string;
   provider?: string;
   checkoutReleased?: boolean;
@@ -347,6 +526,12 @@ export function parseReconciliationResolveResponse(
   if ("checkoutReleased" in body && body.checkoutReleased !== undefined && typeof body.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased (boolean)");
   }
+  if ("operation" in body && body.operation !== undefined && !nonEmptyString(body.operation)) {
+    missingOrInvalid.push("operation (non-empty string)");
+  }
+  if ("provider" in body && body.provider !== undefined && !nonEmptyString(body.provider)) {
+    missingOrInvalid.push("provider (non-empty string)");
+  }
   if (missingOrInvalid.length > 0) {
     throw new Error(
       `the engine answered HTTP ${httpStatus} with an invalid reconciliation response (expected ${missingOrInvalid.join(", ")}).${suffix}`,
@@ -360,10 +545,32 @@ export function parseReconciliationResolveResponse(
   const providerStatus = body.providerStatus as string | null;
   const nextDueAt = body.nextDueAt as string | null;
   const checkoutReleased = body.checkoutReleased as boolean | undefined;
+  const operation = nonEmptyString(body.operation);
+  const provider = nonEmptyString(body.provider);
 
   const normalizedProviderStatus = providerStatus === null ? null : providerStatus.trim().toLowerCase();
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
+  const normalizedProvider = provider === null ? null : provider.toLowerCase();
   const contradictions: string[] = [];
+  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+    contradictions.push(`unknown provider=${provider}`);
+  }
+  if (resolution === "bind_candidate" && (normalizedProvider === null || !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))) {
+    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider ?? "missing"})`);
+  }
+  if (operation !== null) {
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
+      contradictions.push(`unknown operation=${operation}`);
+    } else if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution]) {
+      contradictions.push(`resolution=${resolution} is not allowed for operation=${operation}`);
+    } else if (
+      normalizedProvider !== null
+      && KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)
+      && !allowedResolutionsForReconciliation(normalizedProvider, operation).includes(resolution)
+    ) {
+      contradictions.push(`resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${operation}`);
+    }
+  }
   if (resolved) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus}`);
     if (nextDueAt !== null) contradictions.push(`resolved=true with nextDueAt=${nextDueAt}`);
@@ -374,10 +581,10 @@ export function parseReconciliationResolveResponse(
     }
     if (normalizedProviderStatus === null || normalizedProviderStatus.length === 0) {
       contradictions.push("resolved=true with missing providerStatus");
-    } else if (NON_TERMINAL_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
-      contradictions.push(`resolved=true with non-terminal providerStatus=${providerStatus}`);
-    } else if (state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
-      contradictions.push(`resolved=true with state=confirmed and failed providerStatus=${providerStatus}`);
+    } else if (!isAllowedResolvedProviderStatus(resolution, normalizedProviderStatus, operation)) {
+      contradictions.push(
+        `resolved=true with disallowed providerStatus=${providerStatus} for resolution=${resolution}${operation ? ` (operation=${operation})` : ""}`,
+      );
     }
   } else {
     if (resolutionStatus === "resolved") {
@@ -490,12 +697,42 @@ export async function resolveReconciliation(
   }
 }
 
-function formatAmount(amountMinor: number | string | null | undefined, currency: string | null | undefined): string | null {
+const ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND",
+]);
+const FOUR_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set(["CLF", "UYW"]);
+
+function currencyDecimals(code: string): number {
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+  if (FOUR_DECIMAL_CURRENCIES.has(code)) return 4;
+  return 2;
+}
+
+function formatMinorUnits(rawMinor: string, decimals: number): string {
+  const negative = rawMinor.startsWith("-");
+  const digits = (negative ? rawMinor.slice(1) : rawMinor).replace(/^0+(?=\d)/, "");
+  const sign = negative && digits !== "0" ? "-" : "";
+  if (decimals === 0) return `${sign}${digits}`;
+  const padded = digits.padStart(decimals + 1, "0");
+  return `${sign}${padded.slice(0, -decimals)}.${padded.slice(-decimals)}`;
+}
+
+export function formatReconciliationAmount(
+  amountMinor: number | string | null | undefined,
+  currency: string | null | undefined,
+): string | null {
   if (amountMinor === undefined || amountMinor === null) return null;
   const minor = typeof amountMinor === "string" ? amountMinor.trim() : String(amountMinor);
   if (!minor) return null;
-  const code = currency?.trim();
-  return code ? `${minor} ${code}` : minor;
+  const code = currency?.trim().toUpperCase();
+  if (!/^-?\d+$/.test(minor)) return code ? `${minor} ${code}` : minor;
+  if (!code) return `${minor} minor`;
+  const major = formatMinorUnits(minor, currencyDecimals(code));
+  return `${major} ${code} (${minor} minor)`;
 }
 
 export function formatReconciliationList(payload: ReconciliationListResponse): string {
@@ -526,7 +763,7 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
     const kind = op.kind ?? op.operation ?? "operation";
     const state = op.state ?? op.status ?? "unresolved";
     const head = [`- ${id}`, `[${provider}/${kind}]`, `state=${state}`];
-    const amount = formatAmount(op.amountMinor, op.currency);
+    const amount = formatReconciliationAmount(op.amountMinor, op.currency);
     if (amount) head.push(`amount=${amount}`);
     lines.push(head.join(" "));
     const providerRef = op.providerOperationId ?? op.providerReferenceId ?? op.remoteId;
@@ -546,7 +783,7 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
       lines.push(`  candidates (${candidates.length}):`);
       for (const c of candidates) {
         const ref = c.id ?? c.providerReferenceId ?? c.remoteId ?? "(unknown)";
-        const candidateAmount = formatAmount(c.amountMinor, c.currency);
+        const candidateAmount = formatReconciliationAmount(c.amountMinor, c.currency);
         const parts = [
           `    * ${ref}`,
           c.status ? `status=${c.status}` : null,

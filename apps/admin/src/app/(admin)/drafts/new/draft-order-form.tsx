@@ -237,7 +237,7 @@ export function DraftOrderForm({
               const c = customers.find((x) => x.id === v);
               setEmail(c?.email ?? "");
             }}
-            options={customers.map((c) => ({ value: c.id, label: c.name ? `${c.name} (${c.email})` : c.email }))}
+            options={customers.map((c) => ({ value: c.id, label: c.name ? (c.email ? `${c.name} (${c.email})` : c.name) : (c.email || c.id) }))}
             placeholder={customers.length === 0 ? "No customers yet" : "Search or select a customer"}
             searchPlaceholder="Search customers..."
             allowClear

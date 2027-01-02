@@ -28,34 +28,35 @@ test.beforeEach(async ({ page }) => {
 test("a merchant can format a policy and publish its HTML to the Storefront", async ({ page, request }) => {
   await page.goto("/settings/policies");
   const title = "Purchase options cancellation policy";
-  const row = page.getByRole("button", { name: new RegExp(title, "i") });
-  const dialog = page.getByRole("dialog", { name: title });
-  const editor = dialog.getByRole("textbox", { name: `${title} text`, exact: true });
+  const row = page.getByRole("list", { name: "Written policies" }).getByRole("link", { name: new RegExp(title, "i") });
+  const main = page.getByRole("main");
+  const editor = main.getByRole("textbox", { name: `${title} text`, exact: true });
+  const saveBarBtn = page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save", exact: true });
   const message = "Managing your subscription";
   await row.click();
+  await expect(page.getByRole("heading", { name: title, level: 1 })).toBeVisible();
   await editor.fill(message);
   await editor.press("ControlOrMeta+a");
-  await dialog.getByRole("button", { name: "Bold", exact: true }).click();
+  await main.getByRole("button", { name: "Bold", exact: true }).click();
   const html = `<p><strong>${message}</strong></p>`;
-  await dialog.getByRole("button", { name: "Show HTML" }).click();
-  await expect(dialog.getByRole("textbox", { name: `${title} text HTML` })).toHaveValue(html);
-  await dialog.getByRole("button", { name: "Done" }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await main.getByRole("button", { name: "Show HTML" }).click();
+  await expect(main.getByRole("textbox", { name: `${title} text HTML` })).toHaveValue(html);
+  await saveBarBtn.click();
+  await expect(main.getByText("Saved", { exact: true })).toBeVisible();
   const shop = await storefrontShop(request, "subscriptionPolicy { id body }");
   expect(shop.subscriptionPolicy.body).toBe(html);
   expect(shop.subscriptionPolicy.id).toBeNull();
   await page.reload();
-  await row.click();
   await expect(editor.locator("strong")).toHaveText(message);
   await screenshot(page, "policy-editor");
 
   await editor.press("ControlOrMeta+a");
   await editor.press("Backspace");
-  await dialog.getByRole("button", { name: "Done" }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await saveBarBtn.click();
+  await expect(main.getByText("Saved", { exact: true })).toBeVisible();
   expect((await storefrontShop(request, "subscriptionPolicy { id }")).subscriptionPolicy).toBeNull();
+  await main.getByRole("link", { name: "Cancel", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/policies$/);
   await expect(row).toContainText("No policy set");
   await screenshot(page, "policies");
 });
@@ -63,14 +64,15 @@ test("a merchant can format a policy and publish its HTML to the Storefront", as
 test("Online Store preferences persist and the home description is public", async ({ page, request }) => {
   await page.goto("/settings/sales-channels");
   await page.getByRole("row").filter({ hasText: "Online Store" }).getByRole("link", { name: "Preferences" }).click();
-  const title = page.getByLabel("Home page title");
-  const description = page.getByLabel("Meta description");
-  const image = page.getByRole("img", { name: "Social sharing image preview" });
+  const main = page.getByRole("main");
+  const title = main.getByLabel("Home page title");
+  const description = main.getByLabel("Meta description");
+  const image = main.getByRole("img", { name: "Social sharing image preview" });
   const homeTitle = "Archway Goods | Everyday essentials";
   const homeDescription = "Explore everyday essentials from Archway Goods.";
   await title.fill(homeTitle);
   await description.fill(homeDescription);
-  await page.getByLabel("Social sharing image file").setInputFiles({
+  await main.getByLabel("Social sharing image file").setInputFiles({
     name: "share.png", mimeType: "image/png",
     buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
   });

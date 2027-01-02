@@ -79,7 +79,10 @@ export function MenuTree({ items, onChange, disabled, onEditingChange }: {
       setError(null);
       setStatus(`Moved ${source.title} ${position === "inside" ? "under" : position} ${target.title}.`);
       if (control) requestAnimationFrame(() => {
+        const active = document.activeElement;
         const button = document.getElementById(control) as HTMLButtonElement | null;
+        // Restore focus only when React's reorder dropped it to body or left it on this control; never steal focus the user already moved elsewhere.
+        if (active && active !== document.body && active !== button) return;
         if (button && !button.disabled) button.focus();
         else document.getElementById(`menu-item-${source.id}`)?.focus();
       });

@@ -59,6 +59,9 @@ export type CronJobState = {
 };
 export type CronStatusSnapshot = {
   ok: boolean;
+  status?: "starting" | "ok" | "error";
+  bootedAt?: string;
+  bootOnly?: boolean;
   updatedAt: string;
   lastTickAt: string | null;
   lastSuccessAt: string | null;
@@ -73,7 +76,9 @@ export type CronHealthCheckResult =
   | {
       ok: true;
       filePath: string;
-      lastTickAt: string;
+      bootOnly?: boolean;
+      bootedAt?: string;
+      lastTickAt: string | null;
       lastSuccessAt: string | null;
       consecutiveFailures: number;
       maxConsecutiveFailures: number;
@@ -357,19 +362,49 @@ export function evaluateCronHealth(
   const lastError = typeof data.lastError === "string" && data.lastError.trim().length > 0 ? data.lastError : null;
   const statsTail = `consecutiveFailures=${consecutiveFailures}/${maxConsecutiveFailures} lastSuccessAt=${lastSuccessAt ?? "never"} failedJobs=${failedJobsText}`;
 
-  if (typeof data.lastTickAt !== "string" || !data.lastTickAt.trim()) {
-    return fail(`health file has no recorded tick (${filePath}); ${statsTail}`);
-  }
-  const lastTickMs = Date.parse(data.lastTickAt);
-  if (!Number.isFinite(lastTickMs)) {
-    return fail(`health file has invalid lastTickAt (${filePath}); ${statsTail}`);
-  }
-
   const maxStaleSeconds = options.maxStaleSeconds ?? Math.max(intervalSeconds * 3, MIN_MAX_STALE_SECONDS);
-  const rawAgeSeconds = (nowMs - lastTickMs) / 1000;
-  const ageSeconds = Math.max(0, Math.round(rawAgeSeconds));
-  if (rawAgeSeconds > maxStaleSeconds) {
-    return fail(`cron health is stale (lastTickAt=${data.lastTickAt}, age=${ageSeconds}s > max=${maxStaleSeconds}s); ${statsTail}`);
+  let resolvedLastTickAt: string | null = null;
+  let bootOnly = false;
+  let bootedAt: string | undefined;
+  let ageSeconds: number;
+
+  if (data.lastTickAt !== undefined && data.lastTickAt !== null) {
+    if (typeof data.lastTickAt !== "string" || !data.lastTickAt.trim()) {
+      return fail(`health file has invalid lastTickAt (${filePath}); ${statsTail}`);
+    }
+    const lastTickMs = Date.parse(data.lastTickAt);
+    if (!Number.isFinite(lastTickMs)) {
+      return fail(`health file has invalid lastTickAt (${filePath}); ${statsTail}`);
+    }
+    const rawAgeSeconds = (nowMs - lastTickMs) / 1000;
+    ageSeconds = Math.max(0, Math.round(rawAgeSeconds));
+    if (rawAgeSeconds > maxStaleSeconds) {
+      return fail(`cron health is stale (lastTickAt=${data.lastTickAt}, age=${ageSeconds}s > max=${maxStaleSeconds}s); ${statsTail}`);
+    }
+    resolvedLastTickAt = data.lastTickAt;
+  } else if (data.bootOnly === true) {
+    const rawBootAt =
+      data.bootedAt !== undefined
+        ? data.bootedAt
+        : data.startedAt !== undefined
+          ? data.startedAt
+          : data.updatedAt;
+    if (typeof rawBootAt !== "string" || !rawBootAt.trim()) {
+      return fail(`health file has no boot timestamp (${filePath}); ${statsTail}`);
+    }
+    const bootMs = Date.parse(rawBootAt);
+    if (!Number.isFinite(bootMs)) {
+      return fail(`health file has invalid boot timestamp (${filePath}); ${statsTail}`);
+    }
+    const rawAgeSeconds = (nowMs - bootMs) / 1000;
+    ageSeconds = Math.max(0, Math.round(rawAgeSeconds));
+    if (rawAgeSeconds > maxStaleSeconds) {
+      return fail(`cron boot health is stale without a completed tick (bootedAt=${rawBootAt}, age=${ageSeconds}s > max=${maxStaleSeconds}s); ${statsTail}`);
+    }
+    bootOnly = true;
+    bootedAt = rawBootAt;
+  } else {
+    return fail(`health file has no recorded tick (${filePath}); ${statsTail}`);
   }
 
   if (consecutiveFailures >= maxConsecutiveFailures || exceededJobs.length > 0) {
@@ -383,7 +418,8 @@ export function evaluateCronHealth(
   return {
     ok: true,
     filePath,
-    lastTickAt: data.lastTickAt,
+    ...(bootOnly ? { bootOnly: true, bootedAt } : {}),
+    lastTickAt: resolvedLastTickAt,
     lastSuccessAt,
     consecutiveFailures,
     maxConsecutiveFailures,
@@ -434,6 +470,7 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
   const maxConsecutiveFailures = config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   const intervalSeconds = config.intervalSeconds ?? DEFAULT_INTERVAL_SECONDS;
   const snapshotPaths = [...new Set([config.healthFile, config.statusFile].filter((path): path is string => Boolean(path)))];
+  let bootedAt: string | null = null;
   let lastTickAt: string | null = null;
   let lastSuccessAt: string | null = null;
   let consecutiveFailures = 0;
@@ -462,8 +499,13 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     }
     const failing = failingStates();
     const activeFailedJobs = failing.map((state) => state.route);
+    const isOk = consecutiveFailures === 0 && activeFailedJobs.length === 0;
+    const isBootOnly = bootedAt !== null && lastTickAt === null;
     return {
-      ok: consecutiveFailures === 0 && activeFailedJobs.length === 0,
+      ok: isOk,
+      status: isBootOnly ? "starting" : isOk ? "ok" : "error",
+      ...(bootedAt ? { bootedAt } : {}),
+      ...(isBootOnly ? { bootOnly: true } : {}),
       updatedAt: new Date().toISOString(),
       lastTickAt,
       lastSuccessAt,
@@ -615,9 +657,17 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     }, minute + MINUTE_MS - now);
   }
 
+  function startScheduler(): void {
+    if (bootedAt === null && lastTickAt === null) {
+      bootedAt = new Date().toISOString();
+      writeStatusSnapshot();
+    }
+    scheduleNextMinute();
+  }
+
   return {
     runDue,
-    start: scheduleNextMinute,
+    start: startScheduler,
     status: snapshot,
     /** Calls every route once, whatever its schedule. */
     runAll: (): Promise<CronResult[]> => runTick(routes),

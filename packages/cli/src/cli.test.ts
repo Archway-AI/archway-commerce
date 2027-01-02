@@ -68,14 +68,21 @@ describe("help, version and unknown commands", () => {
     for (const flag of ["--version", "-v"]) assert.equal(run(flag).stdout, `${version}\n`);
   });
 
-  test("shopify --help lists only the shopify commands", () => {
+  test("shopify --help lists only the shopify commands with descriptions", () => {
     for (const args of [["shopify", "--help"], ["shopify", "-h"], ["shopify"]]) {
       const out = run(...args);
       assert.equal(out.status, 0, args.join(" "));
-      assert.equal(out.stdout.trim().split("\n").length, 2);
       assert.match(out.stdout, /^Usage: archway shopify adapt/);
       assert.match(out.stdout, /Usage: archway shopify migrate-theme/);
+      assert.doesNotMatch(out.stdout, /Usage: archway doctor/);
     }
+    const adaptHelp = run("shopify", "adapt", "--help");
+    assert.equal(adaptHelp.status, 0, adaptHelp.stderr);
+    assert.match(adaptHelp.stdout, /^Usage: archway shopify adapt/);
+    assert.match(adaptHelp.stdout, /Options:/);
+    assert.match(adaptHelp.stdout, /Examples:\n  archway shopify adapt \.\/my-shopify-app/);
+    const examplesSection = adaptHelp.stdout.split("Examples:\n")[1]?.split("\n\n")[0] ?? "";
+    assert.doesNotMatch(examplesSection, /<[^>]+>/, "runnable examples must not contain unquoted shell redirections");
   });
 
   test("an unknown command or subcommand names itself with the right prefix and exits 1", () => {
@@ -87,7 +94,7 @@ describe("help, version and unknown commands", () => {
     assert.match(sub.stderr, /^archway shopify: unknown command "nope"\nUsage: archway shopify adapt/);
     const app = run("app", "nope");
     assert.match(app.stderr, /^archway app: unknown command "nope"\nUsage: archway app inspect/);
-    assert.match(run("doctor", "--bogus").stderr, /^archway doctor: Usage: archway doctor/);
+    assert.match(run("doctor", "--bogus").stderr, /^archway doctor: Unknown option '--bogus'\nUsage: archway doctor/);
     assert.match(run("app", "inspect").stderr, /^archway app inspect: Usage: archway app inspect/);
     assert.match(run("app", "inspect", "--help").stdout, /^Usage: archway app inspect/);
   });
@@ -337,17 +344,50 @@ describe("archway app inspect", () => {
 });
 
 describe("--api-url is an alias for --api-base-url on the Shopify commands", () => {
-  test("shopify adapt writes the alias's URL; both flags at once is an error", (t) => {
+  test("shopify adapt works with zero flags (offline defaults), emits ARCHWAY_OWNER_KEY for writes, and validates --api-url alias", (t) => {
     const dir = tempDir(t);
     const app = fileURLToPath(new URL("shopify-adapt/catalog-sync/", fixtures));
     const out = run("shopify", "adapt", app, "--api-url", "http://127.0.0.1:4776/", "--org-id", ORG, "--output", join(dir, "a.json"));
     assert.equal(out.status, 0, out.stderr);
-    assert.equal((JSON.parse(readFileSync(join(dir, "a.json"), "utf8")) as { apiBaseUrl: string }).apiBaseUrl, "http://127.0.0.1:4776");
+    const parsedA = JSON.parse(readFileSync(join(dir, "a.json"), "utf8")) as {
+      apiBaseUrl: string;
+      adminApi: { tokenEnv: string };
+      adminGraphql: { tokenEnv: string } | null;
+      writeTokenGuidance?: string;
+    };
+    assert.equal(parsedA.apiBaseUrl, "http://127.0.0.1:4776");
+    assert.equal(parsedA.adminApi.tokenEnv, "ARCHWAY_OWNER_KEY");
+    assert.equal(parsedA.adminGraphql?.tokenEnv, "ARCHWAY_OWNER_KEY");
+    assert.match(parsedA.writeTokenGuidance ?? "", /ARCHWAY_OWNER_KEY/);
+
+    // Zero mandatory flags: defaults to http://127.0.0.1:4318 and demo org UUID.
+    const defaultOutPath = join(dir, "default.json");
+    const zeroFlags = run("shopify", "adapt", app, "--output", defaultOutPath);
+    assert.equal(zeroFlags.status, 0, zeroFlags.stderr);
+    const parsedDefault = JSON.parse(readFileSync(defaultOutPath, "utf8")) as { apiBaseUrl: string; orgId: string };
+    assert.equal(parsedDefault.apiBaseUrl, "http://127.0.0.1:4318");
+    assert.equal(parsedDefault.orgId, ORG);
+
+    // Read-only app keeps ARCHWAY_ADMIN_TOKEN.
+    const roApp = join(dir, "ro-app");
+    mkdirSync(roApp, { recursive: true });
+    writeFileSync(join(roApp, "shopify.app.toml"), 'name = "RO"\n[access_scopes]\nscopes = "read_products"\n');
+    const roOutPath = join(dir, "ro.json");
+    const ro = run("shopify", "adapt", roApp, "--output", roOutPath);
+    assert.equal(ro.status, 0, ro.stderr);
+    const parsedRo = JSON.parse(readFileSync(roOutPath, "utf8")) as {
+      adminApi: { tokenEnv: string };
+      adminGraphql: { tokenEnv: string } | null;
+      writeTokenGuidance?: string;
+    };
+    assert.equal(parsedRo.adminApi.tokenEnv, "ARCHWAY_ADMIN_TOKEN");
+    assert.equal(parsedRo.adminGraphql?.tokenEnv, "ARCHWAY_ADMIN_TOKEN");
+    assert.equal(parsedRo.writeTokenGuidance, undefined);
+
     const both = run("shopify", "adapt", app, "--api-url", "http://a.test", "--api-base-url", "http://b.test", "--org-id", ORG, "--output", join(dir, "b.json"));
     assert.equal(both.status, 1);
     assert.match(both.stderr, /Pass --api-base-url or --api-url, not both/);
     assert.match(run("shopify", "adapt", app, "--api-url", "ftp://x", "--org-id", ORG).stderr, /--api-url must be an HTTP or HTTPS URL/);
-    assert.match(run("shopify", "adapt", app, "--org-id", ORG).stderr, /--api-base-url must be an absolute HTTP or HTTPS URL/);
   });
 
   test("shopify migrate-theme puts the alias's URL in the plan", (t) => {
@@ -430,11 +470,11 @@ describe("archway payments reconciliation", () => {
     assert.equal(out.status, 0, out.stderr);
     assert.deepEqual(seen[0], { method: "GET", url: `/admin/v1/orgs/${ORG}/payments/reconciliation`, auth: `Bearer ${OWNER_KEY}` });
     assert.match(out.stdout, /Unresolved payment operations \(2\):/);
-    assert.match(out.stdout, /- op_bt_1 \[braintree\/refund\] state=needs_manual_resolution amount=2500 USD/);
+    assert.match(out.stdout, /- op_bt_1 \[braintree\/refund\] state=needs_manual_resolution amount=25\.00 USD \(2500 minor\)/);
     assert.match(out.stdout, /order=#1042 orderId=00000000-0000-4000-8000-000000001042 checkout=00000000-0000-4000-8000-000000002042 ref=bt_parent_9/);
     assert.match(out.stdout, /candidates \(2\):/);
-    assert.match(out.stdout, /\* bt_ref_1 status=settled amount=2500 USD at=2026-04-01T10:00:00Z tag=rf_abc123/);
-    assert.match(out.stdout, /\* bt_ref_2 status=submitted_for_settlement amount=2500 USD\n/);
+    assert.match(out.stdout, /\* bt_ref_1 status=settled amount=25\.00 USD \(2500 minor\) at=2026-04-01T10:00:00Z tag=rf_abc123/);
+    assert.match(out.stdout, /\* bt_ref_2 status=submitted_for_settlement amount=25\.00 USD \(2500 minor\)\n/);
     assert.match(out.stdout, /- op_pp_2 \[paypal\/confirm\] state=reconciling\n/);
     assert.match(out.stdout, /checkout=00000000-0000-4000-8000-000000003042 ref=CAP-55/);
     assert.doesNotMatch(out.stdout, /\[paypal\/operation\]|at=null|tag=null|amount=null/);
@@ -520,6 +560,55 @@ describe("archway payments reconciliation", () => {
     assert.match(retryable.stderr, /503: engine overloaded/);
     assert.match(retryable.stderr, /Retry with --idempotency-key retry-key-7/);
     assert.ok(!retryable.stderr.includes(OWNER_KEY));
+  });
+
+  test("resolve requires --token or ARCHWAY_OWNER_KEY and refuses to fall back to read-only ARCHWAY_ADMIN_TOKEN while list still accepts it", async (t) => {
+    const seenAuth: (string | undefined)[] = [];
+    const url = await serve(t, (req, _body, res) => {
+      seenAuth.push(req.headers.authorization);
+      if (req.method === "GET") return json(res, 200, { items: [], counts: { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 } });
+      json(res, 200, {
+        ok: true,
+        operationId: "op_1",
+        provider: "stripe",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "paid",
+        nextDueAt: null,
+      });
+    });
+
+    const listWithReadToken = await runAsync(
+      ["payments", "reconciliation", "list", "--api-url", url, "--org-id", ORG],
+      { ARCHWAY_ADMIN_TOKEN: "read-only-token" },
+    );
+    assert.equal(listWithReadToken.status, 0, listWithReadToken.stderr);
+    assert.equal(seenAuth.at(-1), "Bearer read-only-token");
+
+    const resolveWithReadToken = await runAsync(
+      ["payments", "reconciliation", "resolve", "--api-url", url, "--org-id", ORG, "--operation-id", "op_1", "--resolution", "confirm", "--reason", "check"],
+      { ARCHWAY_ADMIN_TOKEN: "read-only-token" },
+    );
+    assert.equal(resolveWithReadToken.status, 1);
+    assert.match(resolveWithReadToken.stderr, /ARCHWAY_OWNER_KEY/);
+    assert.match(resolveWithReadToken.stderr, /ARCHWAY_ADMIN_TOKEN/);
+    assert.equal(seenAuth.length, 1, "resolve must not send a request when only ARCHWAY_ADMIN_TOKEN is set");
+
+    const resolveMissing = await runAsync(
+      ["payments", "reconciliation", "resolve", "--api-url", url, "--org-id", ORG, "--operation-id", "op_1", "--resolution", "confirm", "--reason", "check"],
+      {},
+    );
+    assert.equal(resolveMissing.status, 1);
+    assert.match(resolveMissing.stderr, /ARCHWAY_OWNER_KEY/);
+
+    const resolveWithOwnerKey = await runAsync(
+      ["payments", "reconciliation", "resolve", "--api-url", url, "--org-id", ORG, "--operation-id", "op_1", "--resolution", "confirm", "--reason", "check"],
+      { ARCHWAY_OWNER_KEY: OWNER_KEY },
+    );
+    assert.equal(resolveWithOwnerKey.status, 0, resolveWithOwnerKey.stderr);
+    assert.equal(seenAuth.at(-1), `Bearer ${OWNER_KEY}`);
   });
 
   test("list forwards --provider, --state, --limit, --cursor and renders unsettledConfirmed, workerHealth, and nextCursor", async (t) => {
@@ -1137,7 +1226,7 @@ describe("mcpConfig repo-checkout vs standalone binary modes", () => {
     const binaryAll = mcpConfig({ ...baseOpts, client: "all", mode: "binary", repoRoot });
     assert.match(binaryAll, /@archway-ai\/mcp is currently private and installed from a repo checkout until published to npm/);
     assert.match(binaryAll, /scripts\/quickstart\.sh --mcp/);
-    assert.match(binaryAll, /node <repo>\/packages\/mcp\/src\/cli\.ts --toolsets core/);
+    assert.match(binaryAll, /node \/path\/to\/archway-commerce\/packages\/mcp\/src\/cli\.ts --toolsets core/);
     assert.match(binaryAll, /"command": "archway-commerce-mcp"/);
 
     const repoFromCwd = mcpConfig({ ...baseOpts, client: "cursor", mode: "auto", cwd: join(repoRoot, "packages", "cli") });

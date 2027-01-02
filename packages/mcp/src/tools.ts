@@ -152,48 +152,10 @@ const PENDING_STATUSES = new Set([
   "settling", "settlement_pending", "authorizing", "pendingsettlement", "capturedpendingsettlement",
   "pending_settlement",
 ]);
-const NON_TERMINAL_PROVIDER_STATUSES = new Set([
-  "pending",
-  "processing",
-  "submitted",
-  "submitted_for_settlement",
-  "settling",
-  "settlement_pending",
-  "pendingsettlement",
-  "capturedpendingsettlement",
-  "pending_settlement",
-  "pending_provider",
-  "created",
-  "saved",
-  "approved",
-  "payer_action_required",
-  "authorizing",
-  "open",
-  "action",
-  "requires_action",
-  "requires_capture",
-  "requires_confirmation",
-  "requires_payment_method",
-  "reconciling",
-  "queued",
-  "in_progress",
-  "unknown",
-]);
-const CONFIRMED_FAILED_PROVIDER_STATUSES = new Set([
-  "failed",
-  "declined",
-  "denied",
-  "error",
-  "refused",
-  "rejected",
-  "expired",
-  "settlement_declined",
-  "processor_declined",
-  "gateway_rejected",
-]);
 const CAPTURE_POSITIVE_STATUSES = new Set(["paid", "partially_paid", "captured"]);
 const VOID_POSITIVE_STATUSES = new Set(["voided"]);
 const REFUND_POSITIVE_STATUSES = new Set(["succeeded"]);
+const COLLECT_BALANCE_ORDER_STATUSES = new Set(["paid", "partially_paid"]);
 const GENERIC_FINANCIAL_SETTLED_STATUSES = new Set([
   "succeeded", "success", "completed", "confirmed", "paid", "partially_paid", "settled", "captured", "voided", "refunded", "ok",
 ]);
@@ -216,6 +178,230 @@ const RESOLVED_STATE_BY_RESOLUTION: Record<ReconciliationResolution, "confirmed"
   refund_or_void: "refused",
   mark_failed: "refused",
 };
+const RESOLVED_CONFIRM_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "voided",
+  "succeeded",
+  "completed",
+  "settled",
+  "captured",
+  "refunded",
+]);
+const RESOLVED_BIND_CANDIDATE_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "completed",
+  "refunded",
+  "settled",
+]);
+const RESOLVED_REFUND_OR_VOID_STATUSES: ReadonlySet<string> = new Set([
+  "refunded",
+  "voided",
+  "succeeded",
+  "completed",
+  "settled",
+]);
+const RESOLVED_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "declined",
+  "denied",
+  "voided",
+  "expired",
+  "canceled",
+  "cancelled",
+  "refused",
+  "rejected",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "authorization_expired",
+  "payment_failed",
+  "not_found",
+  "absent",
+  "authorized",
+  "paid",
+]);
+const RECON_CAPTURE_CONFIRM_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "settled",
+  "captured",
+  "completed",
+  "succeeded",
+]);
+const RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES: ReadonlySet<string> = new Set([
+  ...RECON_CAPTURE_CONFIRM_STATUSES,
+  "authorized",
+]);
+const RECON_VOID_CONFIRM_STATUSES: ReadonlySet<string> = new Set(["voided"]);
+const RECON_VOID_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "voided",
+  "canceled",
+  "cancelled",
+]);
+const RECON_REFUND_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "succeeded",
+  "completed",
+  "refunded",
+  "settled",
+]);
+const RECON_CHECKOUT_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
+  "paid",
+  "authorized",
+  "succeeded",
+  "completed",
+  "settled",
+  "captured",
+  "refunded",
+]);
+
+const KNOWN_RECONCILIATION_PROVIDERS: ReadonlySet<string> = new Set([
+  "stripe",
+  "braintree",
+  "adyen",
+  "nmi",
+  "authorizenet",
+  "paypal",
+]);
+
+const RECON_BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
+  "paypal",
+  "braintree",
+]);
+
+const EMPTY_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([]);
+const CONFIRM_AND_FAIL_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "mark_failed"]);
+const CHECKOUT_CONFIRM_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
+const BINDABLE_REFUND_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const MARK_FAILED_ONLY_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
+
+function allowedResolutionsForReconciliation(provider: string, operation: string): readonly ReconciliationResolution[] {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const normalizedOperation = operation.trim();
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider) || !normalizedOperation) {
+    return EMPTY_RECON_RESOLUTIONS;
+  }
+  if (normalizedOperation === "external_refund") {
+    return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+      ? CONFIRM_AND_FAIL_RECON_RESOLUTIONS
+      : EMPTY_RECON_RESOLUTIONS;
+  }
+  switch (normalizedOperation) {
+    case "confirm":
+      return CHECKOUT_CONFIRM_RECON_RESOLUTIONS;
+    case "refund":
+      return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+        ? BINDABLE_REFUND_RECON_RESOLUTIONS
+        : MARK_FAILED_ONLY_RECON_RESOLUTIONS;
+    case "refund_poll":
+    case "credit":
+      return MARK_FAILED_ONLY_RECON_RESOLUTIONS;
+    case "capture":
+    case "order_capture":
+    case "void":
+    case "order_void":
+    case "authorize":
+    case "chargeMit":
+    case "payment":
+      return CONFIRM_AND_FAIL_RECON_RESOLUTIONS;
+    default:
+      return EMPTY_RECON_RESOLUTIONS;
+  }
+}
+const RECON_CAPTURE_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_CAPTURE_CONFIRM_STATUSES.has(status)),
+);
+const RECON_VOID_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_VOID_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const RECON_REFUND_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_REFUND_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const RECON_CHECKOUT_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_CHECKOUT_MARK_FAILED_FORBIDDEN.has(status)),
+);
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION: Readonly<
+  Record<ReconciliationResolution, ReadonlySet<string>>
+> = Object.freeze({
+  confirm: RESOLVED_CONFIRM_STATUSES,
+  bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+  refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+  mark_failed: RESOLVED_MARK_FAILED_STATUSES,
+});
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
+  Record<string, Readonly<Partial<Record<ReconciliationResolution, ReadonlySet<string>>>>>
+> = Object.freeze({
+  capture: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    mark_failed: RECON_CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  order_capture: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    mark_failed: RECON_CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  void: Object.freeze({
+    confirm: RECON_VOID_CONFIRM_STATUSES,
+    mark_failed: RECON_VOID_MARK_FAILED_STATUSES,
+  }),
+  order_void: Object.freeze({
+    confirm: RECON_VOID_CONFIRM_STATUSES,
+    mark_failed: RECON_VOID_MARK_FAILED_STATUSES,
+  }),
+  refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  refund_poll: Object.freeze({
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  credit: Object.freeze({
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  external_refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  confirm: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  payment: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  authorize: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  chargeMit: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+});
+
+function isAllowedResolvedProviderStatus(
+  resolution: ReconciliationResolution,
+  normalizedProviderStatus: string,
+  operation?: string | null,
+): boolean {
+  if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION[resolution].has(normalizedProviderStatus)) {
+    return false;
+  }
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      return false;
+    }
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
+  }
+  return true;
+}
 const SETTLED_STATUSES = new Set([
   ...GENERIC_FINANCIAL_SETTLED_STATUSES, "executed", "applied", "active", "draft", "archived", "open", "closed",
   "cancelled", "canceled", "partially_refunded", "fulfilled", "unfulfilled", "approved", "declined",
@@ -243,7 +429,7 @@ const SUCCESS_PAYLOAD_KEYS = new Set([
   "policy", "policies", "market", "markets", "channel", "zone", "rate", "rates", "profile", "package",
   "label", "shipment", "transfer", "purchaseOrder", "segment", "savedSearch", "pixel", "function",
   "validation", "transform", "customization", "bundle", "asset", "grant", "run", "job", "approval",
-  "comment", "tag", "tags", "translations", "entries", "entry", "balance", "credit", "debit",
+  "comment", "tag", "tags", "translations", "entries", "entry", "balance", "credit", "debit", "schedule", "paymentSchedule",
   "checkout", "checkoutLink", "link", "session", "url", "domain", "key", "keys", "app", "installation",
   "preference", "report", "plan", "rules", "items", "rows", "nodes", "edges", "changes",
   "code", "codes", "line", "lines", "address", "addresses", "handle", "title",
@@ -261,12 +447,19 @@ function isReconciliationResolution(value: string): value is ReconciliationResol
   return (RECONCILIATION_RESOLUTIONS as readonly string[]).includes(value);
 }
 
-type FinancialActionKind = "capture" | "void" | "refund" | "reconciliation" | "order_cancel";
+type FinancialActionKind = "capture" | "void" | "refund" | "collect_balance" | "reconciliation" | "order_cancel";
 
 function financialActionKindOf(action: string): FinancialActionKind | null {
   if (action === "cm.orders.capture" || action === "cm.payment.capture" || action === "commerce_order_capture") return "capture";
   if (action === "cm.orders.void" || action === "cm.payment.void" || action === "commerce_order_void") return "void";
   if (action === "cm.payment.refund" || action === "commerce_order_refund" || /\.refund$/.test(action)) return "refund";
+  if (
+    action === "cm.order.collect_balance"
+    || action === "cm.orders.collect_balance"
+    || action === "cm_order_collect_balance"
+    || action === "commerce_order_collect_balance"
+    || /(?:^|[._])collect_balance$/.test(action)
+  ) return "collect_balance";
   if (action === "cm.payment.reconciliation_resolve" || action === "commerce_reconciliation_resolve") return "reconciliation";
   if (action === "cm.order.cancel") return "order_cancel";
   return null;
@@ -288,7 +481,7 @@ const isCaptureAction = (action: string): boolean => financialActionKindOf(actio
 const isVoidAction = (action: string): boolean => financialActionKindOf(action) === "void";
 const isMoneyMovingApprovalAction = (action: string): boolean => {
   const kind = financialActionKindOf(action);
-  return kind === "capture" || kind === "void" || kind === "refund" || kind === "reconciliation";
+  return kind === "capture" || kind === "void" || kind === "refund" || kind === "collect_balance" || kind === "reconciliation";
 };
 
 type ScanContext = "root" | "wrapper" | "financial" | "async" | "order" | "other";
@@ -493,14 +686,43 @@ function reconciliationContradictions(fields: {
   resolved: boolean | null;
   resolutionStatus: string | null;
   resolution: string | null;
+  operation?: string | null;
+  provider?: string | null;
   state: string | null;
   providerStatus: string | null;
   nextDueAt: unknown;
   checkoutReleased: boolean | undefined;
 }): string[] {
-  const { resolved, resolutionStatus, resolution, state, providerStatus, nextDueAt, checkoutReleased } = fields;
+  const { resolved, resolutionStatus, resolution, operation, provider, state, providerStatus, nextDueAt, checkoutReleased } = fields;
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
+  const normalizedProvider =
+    provider === undefined || provider === null ? null : provider.trim().toLowerCase();
+  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+    contradictions.push(`unknown provider=${provider}`);
+  }
+  if (
+    resolution === "bind_candidate"
+    && (normalizedProvider === null || !RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))
+  ) {
+    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider ?? "missing"})`);
+  }
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      contradictions.push(`unknown operation=${op}`);
+    } else if (resolution !== null && isReconciliationResolution(resolution)) {
+      if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution]) {
+        contradictions.push(`resolution=${resolution} is not allowed for operation=${op}`);
+      } else if (
+        normalizedProvider !== null
+        && KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)
+        && !allowedResolutionsForReconciliation(normalizedProvider, op).includes(resolution)
+      ) {
+        contradictions.push(`resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${op}`);
+      }
+    }
+  }
   if (resolved === true) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus ?? "missing"}`);
     if (nextDueAt !== null) contradictions.push(`resolved=true with nextDueAt=${String(nextDueAt)}`);
@@ -515,10 +737,14 @@ function reconciliationContradictions(fields: {
     }
     if (providerStatus === null) {
       contradictions.push("resolved=true with missing providerStatus");
-    } else if (NON_TERMINAL_PROVIDER_STATUSES.has(providerStatus)) {
-      contradictions.push(`resolved=true with non-terminal providerStatus=${providerStatus}`);
-    } else if (state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(providerStatus)) {
-      contradictions.push(`resolved=true with state=confirmed and failed providerStatus=${providerStatus}`);
+    } else if (
+      resolution !== null
+      && isReconciliationResolution(resolution)
+      && !isAllowedResolvedProviderStatus(resolution, providerStatus, operation)
+    ) {
+      contradictions.push(
+        `resolved=true with disallowed providerStatus=${providerStatus} for resolution=${resolution}${operation ? ` (operation=${operation})` : ""}`,
+      );
     }
   } else if (resolved === false) {
     if (resolutionStatus === "resolved") {
@@ -592,16 +818,16 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   const missingOrInvalid: string[] = [];
   if (target.ok !== true) missingOrInvalid.push("ok=true");
   if (!nonEmptyString(target.operationId)) missingOrInvalid.push("operationId");
-  const resolution = lowerString(target.resolution);
+  const resolution = nonEmptyString(target.resolution);
   if (!resolution || !isReconciliationResolution(resolution)) {
     missingOrInvalid.push(`resolution=${resolution ?? "missing"}`);
   }
-  const state = lowerString(target.state);
+  const state = nonEmptyString(target.state);
   const nonTerminalResolvedState = target.resolved === true && state !== null && RECONCILIATION_NON_TERMINAL_STATES.has(state);
   if (!nonTerminalResolvedState && (!state || !RECONCILIATION_RESULT_STATES.has(state))) {
     missingOrInvalid.push(`state=${state ?? "missing"}`);
   }
-  const resolutionStatus = lowerString(target.resolutionStatus);
+  const resolutionStatus = nonEmptyString(target.resolutionStatus);
   if (!resolutionStatus || !RECONCILIATION_RESOLUTION_STATUSES.has(resolutionStatus)) {
     missingOrInvalid.push(`resolutionStatus=${resolutionStatus ?? "missing"}`);
   }
@@ -615,6 +841,12 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   if ("checkoutReleased" in target && target.checkoutReleased !== undefined && typeof target.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased");
   }
+  if ("operation" in target && target.operation !== undefined && !nonEmptyString(target.operation)) {
+    missingOrInvalid.push("operation");
+  }
+  if ("provider" in target && target.provider !== undefined && !nonEmptyString(target.provider)) {
+    missingOrInvalid.push("provider");
+  }
   if (missingOrInvalid.length > 0) {
     return { kind: "invalid", contradictory: false, reason: `invalid reconciliation response (${missingOrInvalid.join(", ")})` };
   }
@@ -623,11 +855,15 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   const providerStatus = lowerString(target.providerStatus);
   const nextDueAt = target.nextDueAt as string | null;
   const checkoutReleased = target.checkoutReleased as boolean | undefined;
+  const operation = nonEmptyString(target.operation);
+  const provider = lowerString(target.provider);
 
   const contradictions = reconciliationContradictions({
     resolved,
     resolutionStatus,
     resolution,
+    operation,
+    provider,
     state,
     providerStatus,
     nextDueAt,
@@ -646,31 +882,139 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   return { kind: "resolved" };
 }
 
+function refundLegIdOf(entity: Record<string, unknown>): string | null {
+  if ("refundId" in entity) return nonEmptyString(entity.refundId);
+  return entityIdOf(entity, ["refundId", "providerRefundId"]);
+}
+
+function refundLegIntegrityProblem(body: Record<string, unknown>): string | null {
+  const containers = wrapperObjectsOf(body);
+  const observedStatusById = new Map<string, string | null>();
+  const legLists: { path: string; ids: Set<string> }[] = [];
+
+  const inspectList = (path: string, rawList: unknown): string | null => {
+    if (!Array.isArray(rawList) || rawList.length === 0) return null;
+    const seen = new Set<string>();
+    for (let i = 0; i < rawList.length; i++) {
+      const item = rawList[i];
+      if (!isPlainObject(item)) continue;
+      const id = refundLegIdOf(item);
+      if (!id) continue;
+      if (seen.has(id)) return `duplicate refundId "${id}" in ${path}`;
+      seen.add(id);
+      const status = lowerString(item.status);
+      if (observedStatusById.has(id) && observedStatusById.get(id) !== status) {
+        return `contradictory status for refundId "${id}"`;
+      }
+      observedStatusById.set(id, status);
+    }
+    legLists.push({ path, ids: seen });
+    return null;
+  };
+
+  for (const c of containers) {
+    if (isPlainObject(c.refund)) {
+      const topStatus = lowerString(c.status);
+      const refundStatus = lowerString(c.refund.status);
+      if (topStatus && refundStatus && topStatus !== refundStatus) {
+        const isTerminalFailure = (st: string) =>
+          FAILED_STATUSES.has(st) || CANCELLED_STATUSES.has(st) || DECLINED_STATUSES.has(st);
+        if (!isTerminalFailure(topStatus) && !isTerminalFailure(refundStatus)) {
+          return `contradictory status "${topStatus}" vs refund.status "${refundStatus}"`;
+        }
+      }
+    }
+    for (const key of ["legs", "refunds"] as const) {
+      if (!(key in c)) continue;
+      const err = inspectList(key, c[key]);
+      if (err) return err;
+    }
+    if (isPlainObject(c.refund) && "legs" in c.refund) {
+      const err = inspectList("refund.legs", c.refund.legs);
+      if (err) return err;
+    }
+  }
+
+  if (legLists.length > 1) {
+    const first = legLists[0];
+    for (let i = 1; i < legLists.length; i++) {
+      const cur = legLists[i];
+      if (cur.ids.size !== first.ids.size || [...first.ids].some((id) => !cur.ids.has(id))) {
+        return `inconsistent refund leg ids between ${first.path} and ${cur.path}`;
+      }
+    }
+  }
+
+  return null;
+}
+
 function checkRefundPositiveProof(body: Record<string, unknown>): string | null {
   const containers = wrapperObjectsOf(body);
   const refundEntities: { path: string; entity: Record<string, unknown> }[] = [];
+  const declaredIds = new Set<string>();
+  const declaredSets: Set<string>[] = [];
+  const legLists: { path: string; ids: Set<string> }[] = [];
+  const observedStatusById = new Map<string, string | null>();
+  const singleRefundIds = new Set<string>();
+
+  const collectDeclared = (path: string, rawIds: unknown): string | null => {
+    if (!Array.isArray(rawIds) || rawIds.length === 0) return `${path} is empty or invalid`;
+    const perSource = new Set<string>();
+    for (let i = 0; i < rawIds.length; i++) {
+      const id = nonEmptyString(rawIds[i]);
+      if (!id) return `${path}[${i}] is empty or invalid`;
+      if (perSource.has(id)) return `duplicate refundId "${id}" in ${path}`;
+      perSource.add(id);
+      declaredIds.add(id);
+    }
+    declaredSets.push(perSource);
+    return null;
+  };
+
+  const collectLegList = (path: string, rawList: unknown): string | null => {
+    if (!Array.isArray(rawList) || rawList.length === 0) return `${path} is empty or invalid`;
+    const seen = new Set<string>();
+    for (let i = 0; i < rawList.length; i++) {
+      const item = rawList[i];
+      if (!isPlainObject(item)) return `${path}[${i}] is not an object`;
+      const id = refundLegIdOf(item);
+      if (!id) return `${path}[${i}].refundId is missing`;
+      if (seen.has(id)) return `duplicate refundId "${id}" in ${path}`;
+      seen.add(id);
+      const status = lowerString(item.status);
+      if (observedStatusById.has(id) && observedStatusById.get(id) !== status) {
+        return `contradictory status for refundId "${id}"`;
+      }
+      observedStatusById.set(id, status);
+      refundEntities.push({ path: `${path}[${i}]`, entity: item });
+    }
+    legLists.push({ path, ids: seen });
+    return null;
+  };
 
   for (const c of containers) {
+    if ("refundIds" in c) {
+      const err = collectDeclared("refundIds", c.refundIds);
+      if (err) return err;
+    }
     for (const key of REFUND_ENTITY_KEYS) {
       if (!(key in c)) continue;
       const val = c[key];
       if (val === null || val === undefined) return `${key} is null`;
-      if (Array.isArray(val)) {
-        if (val.length === 0) return `${key} is empty`;
-        for (let i = 0; i < val.length; i++) {
-          const item = val[i];
-          if (!isPlainObject(item)) return `${key}[${i}] is not an object`;
-          refundEntities.push({ path: `${key}[${i}]`, entity: item });
-        }
+      if (key === "legs" || key === "refunds") {
+        const err = collectLegList(key, val);
+        if (err) return err;
       } else if (isPlainObject(val)) {
         refundEntities.push({ path: key, entity: val });
+        const refundId = refundLegIdOf(val);
+        if (refundId) singleRefundIds.add(refundId);
+        if ("refundIds" in val) {
+          const err = collectDeclared(`${key}.refundIds`, val.refundIds);
+          if (err) return err;
+        }
         if ("legs" in val) {
-          if (!Array.isArray(val.legs) || val.legs.length === 0) return `${key}.legs is empty or invalid`;
-          for (let i = 0; i < val.legs.length; i++) {
-            const leg = val.legs[i];
-            if (!isPlainObject(leg)) return `${key}.legs[${i}] is not an object`;
-            refundEntities.push({ path: `${key}.legs[${i}]`, entity: leg });
-          }
+          const err = collectLegList(`${key}.legs`, val.legs);
+          if (err) return err;
         }
       } else {
         return `${key} is not an object`;
@@ -678,9 +1022,51 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
     }
   }
 
+  if (declaredSets.length > 1) {
+    const first = declaredSets[0];
+    for (let i = 1; i < declaredSets.length; i++) {
+      if (declaredSets[i].size !== first.size || [...first].some((id) => !declaredSets[i].has(id))) {
+        return "inconsistent declared refundIds";
+      }
+    }
+  }
+
+  if (legLists.length > 1) {
+    const first = legLists[0];
+    for (let i = 1; i < legLists.length; i++) {
+      const cur = legLists[i];
+      if (cur.ids.size !== first.ids.size || [...first.ids].some((id) => !cur.ids.has(id))) {
+        return `inconsistent refund leg ids between ${first.path} and ${cur.path}`;
+      }
+    }
+  }
+
+  if (declaredIds.size > 0) {
+    if (legLists.length > 0) {
+      for (const { path, ids } of legLists) {
+        for (const declaredId of declaredIds) {
+          if (!ids.has(declaredId)) {
+            return `missing declared refundId "${declaredId}" in ${path}`;
+          }
+        }
+        for (const id of ids) {
+          if (!declaredIds.has(id)) {
+            return `unexpected refundId "${id}" in ${path} not declared in refundIds`;
+          }
+        }
+      }
+    } else {
+      for (const declaredId of declaredIds) {
+        if (!singleRefundIds.has(declaredId)) {
+          return `missing declared refundId "${declaredId}"`;
+        }
+      }
+    }
+  }
+
   if (refundEntities.length > 0) {
     for (const { path, entity } of refundEntities) {
-      const id = entityIdOf(entity, ["refundId", "providerRefundId"]);
+      const id = refundLegIdOf(entity);
       if (!id) return `${path}.id is missing`;
       const status = lowerString(entity.status);
       if (!status || !REFUND_POSITIVE_STATUSES.has(status)) {
@@ -694,6 +1080,59 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
   const topStatus = lowerString(body.status);
   if (topId && topStatus && REFUND_POSITIVE_STATUSES.has(topStatus)) return null;
   return "missing succeeded refund entity";
+}
+
+function checkCollectBalancePositiveProof(body: Record<string, unknown>): string | null {
+  const containers = wrapperObjectsOf(body);
+  let outcome: string | null = null;
+  for (const c of containers) {
+    const candidate = lowerString(c.outcome);
+    if (candidate) {
+      outcome = candidate;
+      break;
+    }
+  }
+  if (outcome !== "paid") {
+    return `outcome=${outcome ?? "missing"} (expected paid)`;
+  }
+
+  let schedule: Record<string, unknown> | null = null;
+  for (const c of containers) {
+    if ("schedule" in c) {
+      if (!isPlainObject(c.schedule)) return "schedule is null or invalid";
+      schedule = c.schedule;
+      break;
+    }
+    if ("paymentSchedule" in c) {
+      if (!isPlainObject(c.paymentSchedule)) return "paymentSchedule is null or invalid";
+      schedule = c.paymentSchedule;
+      break;
+    }
+  }
+  if (!schedule) {
+    return "missing payment schedule proof";
+  }
+  if (!entityIdOf(schedule, ["scheduleId"])) {
+    return "schedule.id is missing";
+  }
+  const scheduleStatus = lowerString(schedule.status);
+  if (scheduleStatus !== "paid") {
+    return `schedule.status=${scheduleStatus ?? "missing"} (expected paid)`;
+  }
+
+  for (const c of containers) {
+    if ("order" in c) {
+      if (!isPlainObject(c.order)) return "order is null or invalid";
+      if (c.order.financialStatus !== undefined) {
+        const fin = lowerString(c.order.financialStatus);
+        if (!fin || !COLLECT_BALANCE_ORDER_STATUSES.has(fin)) {
+          return `order.financialStatus=${fin ?? "missing"} (expected paid|partially_paid)`;
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 function checkCaptureOrVoidPositiveProof(body: Record<string, unknown>, kind: "capture" | "void"): string | null {
@@ -783,6 +1222,7 @@ function checkActionPositiveProof(action: string, body: Record<string, unknown>)
     case "refund": return checkRefundPositiveProof(body);
     case "capture": return checkCaptureOrVoidPositiveProof(body, "capture");
     case "void": return checkCaptureOrVoidPositiveProof(body, "void");
+    case "collect_balance": return checkCollectBalancePositiveProof(body);
     case "order_cancel": return checkOrderCancelPositiveProof(body);
     case "reconciliation": {
       const recon = classifyReconciliationWire(body);
@@ -921,6 +1361,17 @@ export function classifyWriteAnswer(
 
   const scan = scanPayload(body, action);
 
+  if (financialActionKindOf(action) === "refund") {
+    const legIntegrityError = refundLegIntegrityProblem(body);
+    if (legIntegrityError) {
+      return uncertainWrite(engine, action, idempotencyKey, {
+        status: a.status,
+        governanceRequest: a.governanceRequest,
+        message: `the engine answered HTTP ${a.status} with inconsistent refund legs (${legIntegrityError}); the refund outcome could not be confirmed.`,
+      });
+    }
+  }
+
   if (scan.refused) {
     return failure({ outcome: "refused", action, status: a.status, receipt, idempotencyKey, error: body });
   }
@@ -1050,6 +1501,9 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
 
   const resourceKind = lowerString(summary.resourceKind);
   const hasResourceId = summary.hasResourceId;
+  const rawOperation = nonEmptyString(summary.operation);
+  const operation = rawOperation === "chargemit" ? "chargeMit" : rawOperation;
+  const provider = lowerString(summary.provider);
   const resolution = lowerString(summary.resolution);
   const summaryStatus = lowerString(summary.status);
   const state = lowerString(summary.state) ?? summaryStatus;
@@ -1068,6 +1522,8 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
     resolved,
     resolutionStatus,
     resolution,
+    operation,
+    provider,
     state,
     providerStatus,
     nextDueAt,
@@ -1115,8 +1571,7 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
     && isReconciliationResolution(resolution)
     && state === RESOLVED_STATE_BY_RESOLUTION[resolution]
     && providerStatus !== null
-    && !NON_TERMINAL_PROVIDER_STATUSES.has(providerStatus)
-    && !(state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(providerStatus))
+    && isAllowedResolvedProviderStatus(resolution, providerStatus, operation)
   ) {
     return { outcome: "applied" };
   }
@@ -1231,6 +1686,28 @@ function classifyOutcomeSummary(
     };
   }
 
+  if (kind === "collect_balance") {
+    const scheduleStatus = lowerString(summary.scheduleStatus);
+    const hasScheduleId = summary.hasScheduleId === true
+      || (resourceKind === "payment_schedule" && hasResourceId);
+
+    if (
+      scheduleStatus !== null
+      && (FAILED_STATUSES.has(scheduleStatus) || DECLINED_STATUSES.has(scheduleStatus) || CANCELLED_STATUSES.has(scheduleStatus))
+    ) {
+      return { outcome: "refused" };
+    }
+
+    const orderFinancialOk = financialStatus === null || COLLECT_BALANCE_ORDER_STATUSES.has(financialStatus);
+    if (status === "paid" && hasScheduleId && scheduleStatus === "paid" && orderFinancialOk) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a paid payment schedule. Inspect the underlying order and payment schedule.`,
+    };
+  }
+
   if (effectiveStatus && !SETTLED_STATUSES.has(effectiveStatus)) {
     return {
       outcome: "uncertain",
@@ -1316,6 +1793,17 @@ function classifyExecutedApprovalOutcome(
   // When the approval only carries `{ ok: true, summary }`, classify directly through the summary contract.
   if (!hasDetailedTopResult && !hasDetailedOutcome && summaryObj) {
     return classifyOutcomeSummary(action, summaryObj);
+  }
+
+  if (financialActionKindOf(action) === "refund" && (hasDetailedTopResult || hasDetailedOutcome)) {
+    const detailBody = unwrapBody((hasDetailedTopResult ? topResult : outcomeObj) as Record<string, unknown>);
+    const legIntegrityError = refundLegIntegrityProblem(detailBody);
+    if (legIntegrityError) {
+      return {
+        outcome: "uncertain",
+        next: `The approval is marked executed, but refund legs are inconsistent (${legIntegrityError}).`,
+      };
+    }
   }
 
   let pendingReason: string | null = null;

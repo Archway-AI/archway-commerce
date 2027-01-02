@@ -36,15 +36,16 @@ test.describe("INV collection edit page", () => {
   test("builds a smart collection with two conditions and shows the products that match", async ({ page }) => {
     const c = await newCollection(`U2 Smart ${run}`);
     await page.goto(`/collections/${c.id}`);
+    const main = page.getByRole("main");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(`U2 Smart ${run}`);
-    await expect(page.getByText("There are no products in this collection")).toBeVisible();
+    await expect(main.getByText("There are no products in this collection")).toBeVisible();
 
-    await page.getByRole("radio", { name: /^Smart/ }).check();
-    await page.getByLabel("Condition 1 column").selectOption({ label: "Product vendor" });
-    await page.getByLabel("Condition 1 value").fill("Archway Studio");
-    await page.getByRole("button", { name: "Add another condition" }).click();
-    await page.getByLabel("Condition 2 column").selectOption({ label: "Product type" });
-    await page.getByLabel("Condition 2 value").fill("Bags");
+    await main.getByRole("radio", { name: /^Smart/ }).check();
+    await main.getByLabel("Condition 1 column").selectOption({ label: "Product vendor" });
+    await main.getByLabel("Condition 1 value").fill("Archway Studio");
+    await main.getByRole("button", { name: "Add another condition" }).click();
+    await main.getByLabel("Condition 2 column").selectOption({ label: "Product type" });
+    await main.getByLabel("Condition 2 value").fill("Bags");
     await shoot(page, "collections-edit-smart");
 
     await save(page).click();
@@ -54,7 +55,7 @@ test.describe("INV collection edit page", () => {
     expect(await members(c.id)).toContain("Canvas Tote Bag");
 
     // Any condition: the tee (same vendor) joins the tote.
-    await page.getByLabel("any condition").check();
+    await main.getByLabel("any condition").check();
     await save(page).click();
     await expect(list(page)).toContainText("Heavyweight Cotton Tee");
     await expect(list(page)).toContainText("Canvas Tote Bag");
@@ -62,14 +63,14 @@ test.describe("INV collection edit page", () => {
 
     // The conditions are still there after a reload.
     await page.reload();
-    await expect(page.getByLabel("Condition 1 value")).toHaveValue("Archway Studio");
-    await expect(page.getByLabel("Condition 2 value")).toHaveValue("Bags");
-    await expect(page.getByLabel("any condition")).toBeChecked();
+    await expect(main.getByLabel("Condition 1 value")).toHaveValue("Archway Studio");
+    await expect(main.getByLabel("Condition 2 value")).toHaveValue("Bags");
+    await expect(main.getByLabel("any condition")).toBeChecked();
 
     // An incomplete condition is named, not sent.
-    await page.getByLabel("Condition 2 value").fill("");
+    await main.getByLabel("Condition 2 value").fill("");
     await save(page).click();
-    await expect(page.getByText("Enter a value.")).toBeVisible();
+    await expect(main.getByText("Enter a value.")).toBeVisible();
   });
 
   test("switches to manual, adds a product, reorders and removes", async ({ page }) => {
@@ -127,26 +128,32 @@ test.describe("INV collection edit page", () => {
   test("edits the search listing and sort order and they persist", async ({ page }) => {
     const c = await newCollection(`U2 Listing ${run}`);
     await page.goto(`/collections/${c.id}`);
-    await page.getByLabel("Page title").fill("Spring picks");
-    await page.getByLabel("Meta description").fill("Things we like this spring.");
-    await page.getByLabel("URL handle").fill(`spring-picks-${run}`);
-    await page.getByLabel("Sort").selectOption({ label: "Price: Low to high" });
-    await page.getByLabel("Description", { exact: true }).fill("<p>Fresh for spring</p>");
-    await page.getByLabel("Image address").fill("https://cdn.example.test/spring.jpg");
-    await page.getByLabel("Alt text").fill("A spring shelf");
+    const main = page.getByRole("main");
+    await main.getByLabel("Page title").fill("Spring picks");
+    await main.getByLabel("Meta description").fill("Things we like this spring.");
+    await main.getByLabel("URL handle").fill(`spring-picks-${run}`);
+    await main.getByLabel("Sort").selectOption({ label: "Price: Low to high" });
+    // Description uses the rich-text editor; switch to HTML mode to enter and assert exact markup.
+    const detailsCard = main.getByRole("region", { name: "Collection details" });
+    await detailsCard.getByRole("button", { name: "Show HTML" }).click();
+    await detailsCard.getByRole("textbox", { name: "Description HTML", exact: true }).fill("<p>Fresh for spring</p>");
+    await main.getByLabel("Image address").fill("https://cdn.example.test/spring.jpg");
+    await main.getByLabel("Alt text").fill("A spring shelf");
     await save(page).click();
     await expect(page.getByRole("region", { name: "Unsaved changes" })).toBeHidden();
 
     await page.reload();
-    await expect(page.getByLabel("Page title")).toHaveValue("Spring picks");
-    await expect(page.getByLabel("Meta description")).toHaveValue("Things we like this spring.");
-    await expect(page.getByLabel("URL handle")).toHaveValue(`spring-picks-${run}`);
-    await expect(page.getByLabel("Sort")).toHaveValue("price");
-    await expect(page.getByLabel("Image address")).toHaveValue("https://cdn.example.test/spring.jpg");
-    await expect(page.getByLabel("Alt text")).toHaveValue("A spring shelf");
-    await expect(page.getByLabel("Description", { exact: true })).toHaveValue("<p>Fresh for spring</p>");
+    await expect(main.getByLabel("Page title")).toHaveValue("Spring picks");
+    await expect(main.getByLabel("Meta description")).toHaveValue("Things we like this spring.");
+    await expect(main.getByLabel("URL handle")).toHaveValue(`spring-picks-${run}`);
+    await expect(main.getByLabel("Sort")).toHaveValue("price");
+    await expect(main.getByLabel("Image address")).toHaveValue("https://cdn.example.test/spring.jpg");
+    await expect(main.getByLabel("Alt text")).toHaveValue("A spring shelf");
+    await expect(detailsCard.getByRole("textbox", { name: "Description", exact: true })).toContainText("Fresh for spring");
+    await detailsCard.getByRole("button", { name: "Show HTML" }).click();
+    await expect(detailsCard.getByRole("textbox", { name: "Description HTML", exact: true })).toHaveValue("<p>Fresh for spring</p>");
     const read = await engine<Json>("GET", `/collections/${c.id}`);
-    expect(read.body).toMatchObject({ sortOrder: "price", handle: `spring-picks-${run}`, seo: { title: "Spring picks", description: "Things we like this spring." }, image: { url: "https://cdn.example.test/spring.jpg", altText: "A spring shelf" } });
+    expect(read.body).toMatchObject({ descriptionHtml: "<p>Fresh for spring</p>", sortOrder: "price", handle: `spring-picks-${run}`, seo: { title: "Spring picks", description: "Things we like this spring." }, image: { url: "https://cdn.example.test/spring.jpg", altText: "A spring shelf" } });
     // Sorted by price, so products cannot be moved by hand.
     await expect(page.getByRole("button", { name: /^Move .* up$/ })).toHaveCount(0);
     await shoot(page, "collections-edit-listing");

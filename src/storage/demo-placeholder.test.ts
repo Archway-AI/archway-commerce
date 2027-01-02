@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import { DEMO_PLACEHOLDER_HEADERS, demoPlaceholderRoutes, isValidDemoPlaceholderParams, renderDemoPlaceholderSvg } from "./demo-placeholder.ts";
+import {
+  classifyDemoArtwork,
+  DEMO_ARTWORK_KINDS,
+  DEMO_PLACEHOLDER_HEADERS,
+  demoPlaceholderRoutes,
+  escapeXml,
+  isValidDemoPlaceholderParams,
+  renderDemoPlaceholderSvg,
+} from "./demo-placeholder.ts";
 
 describe("demoPlaceholderRoutes", () => {
   const app = demoPlaceholderRoutes();
@@ -35,6 +43,52 @@ describe("demoPlaceholderRoutes", () => {
     assert.equal(svg1, svg2, "same folder and slug must render identically");
     assert.equal(svg1, svgJpg, "same stem with different allowed extension renders identically");
     assert.notEqual(svg1, svgOther, "distinct slugs produce distinct SVGs");
+    assert.ok(svgOther.includes('data-artwork="tee"'));
+    assert.ok(svgOther.includes("Classic Tee"));
+  });
+
+  test("renders distinct clean-room retail artwork per product category", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["soft-cotton-hoodie-in-clay.svg", "hoodie"],
+      ["classic-tee-1.svg", "tee"],
+      ["ribbed-beanie-olive.svg", "beanie"],
+      ["studio-baseball-cap.svg", "cap"],
+      ["minimal-slides-black.svg", "slides"],
+      ["acetate-sunglasses.svg", "sunglasses"],
+      ["fleece-sweatpants.svg", "sweatpants"],
+      ["athletic-shorts-navy.svg", "shorts"],
+      ["quilted-jacket-sage.svg", "jacket"],
+      ["canvas-tote-natural.svg", "tote"],
+      ["ceramic-mug-stone.svg", "vessel"],
+    ];
+
+    assert.equal(cases.length, DEMO_ARTWORK_KINDS.length);
+    const artworkBodies = new Set<string>();
+    for (const [slug, expectedKind] of cases) {
+      assert.equal(classifyDemoArtwork(slug.replace(/\.svg$/, "")), expectedKind, slug);
+      const svg = renderDemoPlaceholderSvg("products", slug);
+      assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 800 800"/);
+      assert.ok(svg.endsWith("</svg>"));
+      assert.ok(svg.includes(`data-artwork="${expectedKind}"`), `${slug}: expected data-artwork="${expectedKind}"`);
+      assert.equal(svg.match(/https?:\/\//gi)?.length, 1, `${slug}: zero external URLs`);
+      assert.doesNotMatch(svg, /<script|javascript:|onload=|onerror=|xlink:href/i);
+      // Extract the silhouette portion after the ground shadow ellipse and before the caption text.
+      const shadowIdx = svg.indexOf('<ellipse cx="400" cy="566"');
+      const captionIdx = svg.indexOf('<text x="400" y="640"');
+      assert.ok(shadowIdx > 0 && captionIdx > shadowIdx, `${slug}: expected artwork + caption`);
+      artworkBodies.add(svg.slice(shadowIdx, captionIdx));
+    }
+    assert.equal(artworkBodies.size, DEMO_ARTWORK_KINDS.length, "every retail category must render a distinct vector illustration");
+  });
+
+  test("escapes titles safely against XML/XSS injection and uses titles for artwork classification", () => {
+    const hostile = `<script>alert("xss")</script> & 'Hoodie' > "\x00\x07"`;
+    const svg = renderDemoPlaceholderSvg("catalog", "4c8f1a2b3d4e5f60.svg", { title: hostile });
+    assert.ok(svg.includes('data-artwork="hoodie"'), "title should classify opaque hash slug into hoodie artwork");
+    assert.doesNotMatch(svg, /<script/i, "raw <script tag must never appear in SVG");
+    assert.doesNotMatch(svg, /[\u0000-\u001f\u007f]/, "control characters must be stripped");
+    assert.ok(svg.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp;"), "angle brackets, quotes, and ampersands must be XML-escaped");
+    assert.equal(escapeXml(`A & B <C> "D" 'E'`), "A &amp; B &lt;C&gt; &quot;D&quot; &#39;E&#39;");
   });
 
   test("supports HEAD requests without a body", async () => {
@@ -88,14 +142,19 @@ describe("demoPlaceholderRoutes", () => {
 
   test("generates distinct, valid SVGs across many catalog slugs", () => {
     const rendered = new Set<string>();
+    const kinds = new Set<string>();
     for (let i = 0; i < 40; i++) {
       const svg = renderDemoPlaceholderSvg("catalog", `item-${i}.svg`);
       assert.ok(svg.startsWith("<svg ") && svg.endsWith("</svg>"));
       assert.equal(svg.includes("undefined"), false);
       assert.equal(svg.includes("NaN"), false);
+      const kindMatch = /data-artwork="([a-z]+)"/.exec(svg);
+      assert.ok(kindMatch?.[1]);
+      kinds.add(kindMatch[1]);
       rendered.add(svg);
     }
     assert.ok(rendered.size >= 30, `expected high visual diversity across 40 slugs, got ${rendered.size} unique SVGs`);
+    assert.ok(kinds.size >= 8, `expected broad retail category spread across opaque slugs, got ${kinds.size}`);
   });
 
   test("returns deterministic strong ETag, 304 on If-None-Match, and br/gzip negotiation", async () => {

@@ -69,56 +69,58 @@ test.describe("Settings pages", () => {
 
     // Markets holds currency formats and Notifications holds sender details.
     await page.goto("/markets");
-    await page.getByLabel("HTML without currency").fill("no placeholder here");
+    await page.getByRole("main").getByLabel("HTML without currency").fill("no placeholder here");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.locator("#shop-moneyFormat-error")).toContainText(/amount placeholder/i);
     await expect(page.locator("#shop-moneyWithCurrencyFormat-error")).toHaveCount(0);
     await page.getByRole("button", { name: "Discard" }).click();
 
+    const main = page.getByRole("main");
     await page.goto("/settings/notifications");
-    await page.getByRole("textbox", { name: "Sender email" }).fill("not an address");
+    await main.getByRole("textbox", { name: "Sender email" }).fill("not an address");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("textbox", { name: "Sender email" })).toHaveAccessibleDescription("Expected a sender email address");
+    await expect(main.getByRole("textbox", { name: "Sender email" })).toHaveAccessibleDescription("Expected a sender email address");
     // Restore the shared sender so Email delivery can send its test message.
-    await page.getByLabel("Sender name").fill("Archway Goods");
-    await page.getByRole("textbox", { name: "Sender email" }).fill("orders@archwaygoods.example");
+    await main.getByLabel("Sender name").fill("Archway Goods");
+    await main.getByRole("textbox", { name: "Sender email" }).fill("orders@archwaygoods.example");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
-    await expect(page.getByRole("textbox", { name: "Sender email" })).toHaveValue("orders@archwaygoods.example");
-    await expect(page.getByLabel("Sender name")).toHaveValue("Archway Goods");
+    await expect(main.getByRole("textbox", { name: "Sender email" })).toHaveValue("orders@archwaygoods.example");
+    await expect(main.getByLabel("Sender name")).toHaveValue("Archway Goods");
 
     await page.goto("/settings/general");
-    await page.getByLabel("Prefix").fill("AW-");
-    await expect(page.getByText(/AW-1001, AW-1002, AW-1003/)).toBeVisible();
-    await page.getByRole("region", { name: "Store contact details" }).getByRole("button").first().click();
+    await main.getByLabel("Prefix").fill("AW-");
+    await expect(main.getByText(/AW-1001, AW-1002, AW-1003/)).toBeVisible();
+    await main.getByRole("region", { name: "Store contact details" }).getByRole("button").first().click();
     await page.getByRole("dialog", { name: "Edit profile" }).getByLabel("Store email").fill("hello@example.com");
     await page.getByRole("dialog", { name: "Edit profile" }).getByRole("button", { name: "Done" }).click();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
     await expect(bar).toHaveCount(0);
     await page.reload();
-    await expect(page.getByLabel("Prefix")).toHaveValue("AW-");
-    await expect(page.getByRole("region", { name: "Store contact details" })).toContainText("hello@example.com");
+    await expect(main.getByLabel("Prefix")).toHaveValue("AW-");
+    await expect(main.getByRole("region", { name: "Store contact details" })).toContainText("hello@example.com");
   });
 
   test("Policies: every policy has a text box, and a save is answered", async ({ page }) => {
     await shoot(page, "settings-policies", "/settings/policies");
-    // Each written policy is a summary row that opens an editor with its text box; Done keeps the edit for the page's save bar.
-    const row = (title: string) => page.getByRole("list", { name: "Written policies" }).getByRole("button", { name: title });
+    // Each written policy links to its dedicated routed editor where Save commits and publishes directly.
+    const row = (title: string) => page.getByRole("list", { name: "Written policies" }).getByRole("link", { name: new RegExp(`^${title}`) });
+    const main = page.getByRole("main");
     for (const title of ["Return and refund policy", "Privacy policy", "Terms of service", "Shipping policy", "Contact information", "Legal notice", "Purchase options cancellation policy", "Terms of sale"]) {
       await expect(row(title)).toBeVisible();
       await row(title).click();
-      const editor = page.getByRole("dialog", { name: title });
-      await expect(editor.getByLabel(`${title} text`)).toBeVisible();
-      await editor.getByRole("button", { name: "Cancel" }).click();
-      await expect(editor).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: title, level: 1 })).toBeVisible();
+      await expect(main.getByLabel(`${title} text`)).toBeVisible();
+      await main.getByRole("link", { name: "Cancel", exact: true }).click();
+      await expect(page).toHaveURL(/\/settings\/policies$/);
     }
     const edit = async (text: string) => {
       await row("Return and refund policy").click();
-      const editor = page.getByRole("dialog", { name: "Return and refund policy" });
-      await editor.getByRole("button", { name: "Show HTML" }).click();
-      const refund = editor.getByRole("textbox", { name: "Return and refund policy text HTML" });
+      await expect(page.getByRole("heading", { name: "Return and refund policy", level: 1 })).toBeVisible();
+      await main.getByRole("button", { name: "Show HTML" }).click();
+      const refund = main.getByRole("textbox", { name: "Return and refund policy text HTML" });
       if (text === "") {
         await refund.click();
         await refund.press("ControlOrMeta+a");
@@ -127,14 +129,13 @@ test.describe("Settings pages", () => {
         await refund.fill(text);
       }
       await expect(refund).toHaveValue(text);
-      await editor.getByRole("button", { name: "Done" }).click();
-      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save", exact: true }).click();
       await expect(saved(page)).toBeVisible();
       await page.reload();
-      await row("Return and refund policy").click();
-      await editor.getByRole("button", { name: "Show HTML" }).click();
+      await main.getByRole("button", { name: "Show HTML" }).click();
       await expect(refund).toHaveValue(text);
-      await page.getByRole("dialog", { name: "Return and refund policy" }).getByRole("button", { name: "Cancel" }).click();
+      await main.getByRole("link", { name: "Cancel", exact: true }).click();
+      await expect(page).toHaveURL(/\/settings\/policies$/);
     };
     await edit("<p>Returns within 30 days.</p>");
     await expect(row("Return and refund policy")).toContainText("Published");
@@ -144,42 +145,44 @@ test.describe("Settings pages", () => {
 
   test("Checkout: phone number is a choice, order processing lives on General, and each save is answered", async ({ page }) => {
     await shoot(page, "settings-checkout", "/settings/checkout");
-    await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
-    const phone = page.getByLabel("Shipping address phone number");
+    await expect(page.getByRole("heading", { name: "Checkout", exact: true })).toBeVisible();
+    const main = page.getByRole("main");
+    const phone = main.getByLabel("Shipping address phone number");
     await expect(phone).toHaveValue("DONT_INCLUDE");
     await phone.selectOption("REQUIRED");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
-    await expect(page.getByLabel("Shipping address phone number")).toHaveValue("REQUIRED");
+    await expect(main.getByLabel("Shipping address phone number")).toHaveValue("REQUIRED");
 
     await page.goto("/settings/general");
-    await page.getByLabel("Automatically fulfill the order's line items").check();
-    await page.getByLabel(/Automatically archive the order/).check();
+    await main.getByLabel("Automatically fulfill the order's line items").check();
+    await main.getByLabel(/Automatically archive the order/).check();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
-    await expect(page.getByLabel("Automatically fulfill the order's line items")).toBeChecked();
-    await expect(page.getByLabel(/Automatically archive the order/)).toBeChecked();
+    await expect(main.getByLabel("Automatically fulfill the order's line items")).toBeChecked();
+    await expect(main.getByLabel(/Automatically archive the order/)).toBeChecked();
   });
 
   test("Customer accounts: sign-in links, requiring sign-in at checkout, the sign-in method and the connected storefronts", async ({ page }) => {
     await shoot(page, "settings-customer-accounts", "/settings/customer-accounts");
     await expect(page.getByRole("heading", { name: "Customer accounts" }).first()).toBeVisible();
-    await expect(page.getByRole("switch", { name: "Show sign-in links" })).toBeChecked();
-    await expect(page.getByText(/one-time code sent to their email/)).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("switch", { name: "Show sign-in links" })).toBeChecked();
+    await expect(main.getByText(/one-time code sent to their email/)).toBeVisible();
     // "Require customers to sign in" is a Checkout checkbox; the engine keeps it as the REQUIRED account mode, which this page then explains.
     await page.goto("/settings/checkout");
-    const require = page.getByLabel("Require customers to sign in to their account before checkout");
+    const require = main.getByLabel("Require customers to sign in to their account before checkout");
     await expect(require).not.toBeChecked();
     await require.check();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
-    await expect(page.getByLabel("Require customers to sign in to their account before checkout")).toBeChecked();
+    await expect(main.getByLabel("Require customers to sign in to their account before checkout")).toBeChecked();
     await page.goto("/settings/customer-accounts");
-    await expect(page.getByRole("switch", { name: "Show sign-in links" })).toBeChecked();
-    await expect(page.getByText(/Customers must sign in to check out/)).toBeVisible();
+    await expect(main.getByRole("switch", { name: "Show sign-in links" })).toBeChecked();
+    await expect(main.getByText(/Customers must sign in to check out/)).toBeVisible();
   });
 
   test("a staff key's save needs an owner: the page says so in plain words and the setting is not changed", async ({ page }) => {
