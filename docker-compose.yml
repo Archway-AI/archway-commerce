@@ -129,12 +129,14 @@ services:
       COMMERCE_API_URL: "http://app:4318"
       CRON_SECRET: "${CRON_SECRET:-}"
       CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
-    # The image's health check asks for the engine's HTTP port, which the scheduler does not open.
-    # Probe PID 1 instead of disabling the healthcheck so `docker compose up -d --wait` works across Compose versions.
+      CRON_HEALTH_FILE: "${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}"
+      CRON_MAX_CONSECUTIVE_FAILURES: "${CRON_MAX_CONSECUTIVE_FAILURES:-3}"
     healthcheck:
-      test: ["CMD-SHELL", 'tr "\0" " " < /proc/1/cmdline | grep -Fq scripts/docker-cron.ts']
-      interval: 5s
-      timeout: 3s
+      test: ["CMD", "node", "scripts/docker-cron.ts", "--check-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      start_interval: 2s
       retries: 3
 
 volumes:

@@ -1,6 +1,7 @@
 // What a governed route does with the port's answer, the same for every route: who is asking, the idempotency key, and the response.
 import { randomUUIDv7 } from "node:crypto";
 import type { Context, Handler } from "hono";
+import type { PaymentProviderId } from "../payments/port.ts";
 import { isStripePublishableKey } from "../shop/settings.ts";
 import type { ActionName } from "./actions.ts";
 import { credentialOf } from "./auth.ts";
@@ -133,6 +134,15 @@ const SUMMARY_STATUSES: ReadonlySet<string> = new Set([
   "submitted_for_settlement",
   "settling",
   "unknown",
+]);
+
+const SUMMARY_PROVIDERS: ReadonlySet<string> = new Set<PaymentProviderId>([
+  "stripe",
+  "braintree",
+  "adyen",
+  "nmi",
+  "authorizenet",
+  "paypal",
 ]);
 
 const SUMMARY_RECONCILIATION_RESOLUTIONS: ReadonlySet<string> = new Set([
@@ -286,6 +296,7 @@ export type OutcomeSummary = {
   pendingLegCount?: number;
   failedLegCount?: number;
   operation?: string;
+  provider?: PaymentProviderId;
   resolution?: string;
   state?: string;
   resolutionStatus?: string;
@@ -368,6 +379,10 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   const operation = normalizedAllowlisted(value.operation, SUMMARY_RECONCILIATION_OPERATIONS);
   if (operation !== undefined) {
     summary.operation = operation;
+  }
+  const provider = normalizedAllowlisted(value.provider, SUMMARY_PROVIDERS);
+  if (provider !== undefined) {
+    summary.provider = provider as PaymentProviderId;
   }
   const resolution = normalizedAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
   if (resolution !== undefined) {
@@ -722,6 +737,8 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
     if (isReconciliation) {
       const operation = normalizedAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS);
       if (operation !== undefined) summary.operation = operation;
+      const provider = normalizedAllowlisted(body.provider, SUMMARY_PROVIDERS);
+      if (provider !== undefined) summary.provider = provider as PaymentProviderId;
       const resolution = normalizedAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
       if (resolution !== undefined) summary.resolution = resolution;
       const state = normalizedAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);

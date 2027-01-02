@@ -132,6 +132,7 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 120s
+      start_interval: 2s
       retries: 3
 
 volumes:

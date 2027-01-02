@@ -1059,6 +1059,7 @@ describe("governed admin API", () => {
           resourceKind: "reconciliation",
           hasResourceId: true,
           status: "refused",
+          provider: "paypal",
           resolution: "refund_or_void",
           state: "refused",
           resolutionStatus: "resolved",
@@ -1071,11 +1072,42 @@ describe("governed admin API", () => {
       assert.equal(JSON.stringify(resolvedView.outcome).includes("olive@example.com"), false);
       assert.equal(JSON.stringify(resolvedView.outcome).includes("op_1"), false);
 
+      // P1-10: allowlisted PaymentProviderId values survive viewOf + sanitizeOutcomeSummary + redactOutcome,
+      // while arbitrary provider strings are dropped with zero leakage.
+      for (const [rawProvider, expectedProvider] of [
+        ["stripe", "stripe"],
+        ["PayPal", "paypal"],
+        ["braintree", "braintree"],
+        ["adyen", "adyen"],
+        ["nmi", "nmi"],
+        ["authorizenet", "authorizenet"],
+      ] as const) {
+        const bindView = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
+          status: 200,
+          body: {
+            ok: true,
+            operationId: "op_bind",
+            operation: "refund",
+            provider: rawProvider,
+            resolution: "bind_candidate",
+            state: "confirmed",
+            resolutionStatus: "resolved",
+            resolved: true,
+            providerStatus: "COMPLETED",
+            nextDueAt: null,
+          },
+        }));
+        const redacted = redactOutcome(bindView.outcome) as { ok: true; summary: Record<string, unknown> };
+        assert.equal(redacted.summary.provider, expectedProvider, rawProvider);
+        assert.equal(redacted.summary.resolution, "bind_candidate", rawProvider);
+      }
+
       const arbitraryProvider = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
         status: 200,
         body: {
           ok: true,
           operationId: "op_2",
+          provider: "CNRY88x_arbitrary_provider_pii~",
           resolution: "confirm",
           state: "confirmed",
           resolutionStatus: "resolved",
@@ -1084,7 +1116,9 @@ describe("governed admin API", () => {
           nextDueAt: null,
         },
       }));
+      assert.equal("provider" in (arbitraryProvider.outcome as { summary: Record<string, unknown> }).summary, false);
       assert.equal((arbitraryProvider.outcome as { summary: { providerStatus: string } }).summary.providerStatus, "unknown");
+      assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY88x"), false);
       assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY99x"), false);
     });
 
@@ -1190,6 +1224,7 @@ describe("governed admin API", () => {
         pendingLegCount: 1,
         failedLegCount: 0,
         operation: "chargeMit",
+        provider: "Braintree",
         resolution: "confirm",
         state: "confirmed",
         resolutionStatus: "resolved",
@@ -1214,6 +1249,7 @@ describe("governed admin API", () => {
         pendingLegCount: 1,
         failedLegCount: 0,
         operation: "chargemit",
+        provider: "braintree",
         resolution: "confirm",
         state: "confirmed",
         resolutionStatus: "resolved",
@@ -1231,6 +1267,7 @@ describe("governed admin API", () => {
         hasScheduleId: "true",
         scheduleStatus: "CNRY3x_raw~",
         operation: "CNRY4x_raw~",
+        provider: "CNRY5x_provider_raw~",
         status: "CNRY1x_raw~",
         financialStatus: "arbitrary",
         refundLegCount: -1,
