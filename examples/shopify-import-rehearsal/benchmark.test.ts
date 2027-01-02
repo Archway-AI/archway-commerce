@@ -17,9 +17,11 @@ import {
   computeLatencySummary,
   formatJsonReport,
   formatMarkdownReport,
+  formatMinorDecimal,
   generateShopifyDataset,
   parseAndAuditDataset,
   parseCliArgs,
+  parseExactMinor,
   runMigrationBenchmark,
 } from "./benchmark.ts";
 
@@ -42,42 +44,53 @@ test("generateShopifyDataset is 100% deterministic for the same seed and varies 
   assert.notEqual(first.historyChecksum, different.historyChecksum);
 });
 
-test("generated Shopify CSV and canonical NDJSON validate cleanly against Archway's real importer parsers", () => {
-  const dataset = generateShopifyDataset({ skus: 60, orders: 24, seed: 20261001, currency: "CAD" });
+test("generated Shopify CSV and canonical NDJSON validate cleanly against Archway's real importer parsers for 2-decimal and 0-decimal currencies", () => {
+  for (const currency of ["CAD", "JPY"] as const) {
+    const dataset = generateShopifyDataset({ skus: 60, orders: 24, seed: 20261001, currency });
 
-  // 1. Validate Products CSV against real src/importer/shopify-csv.ts readProductsCsv.
-  const drafts = emptyDrafts();
-  readProductsCsv(dataset.catalogCsv, "CAD", drafts);
-  assert.deepEqual(drafts.errors, []);
-  assert.equal(drafts.products.length, dataset.expectedProducts);
-  const realSkuCount = drafts.products.reduce((sum, p) => sum + p.variants.length, 0);
-  assert.equal(realSkuCount, 60);
+    const drafts = emptyDrafts();
+    readProductsCsv(dataset.catalogCsv, currency, drafts);
+    assert.deepEqual(drafts.errors, [], `${currency}: readProductsCsv errors`);
+    assert.equal(drafts.products.length, dataset.expectedProducts);
+    const realSkuCount = drafts.products.reduce((sum, p) => sum + p.variants.length, 0);
+    assert.equal(realSkuCount, 60);
 
-  const importedCollections = drafts.extra.filter((entry) => entry.kind === "collection");
-  assert.equal(importedCollections.length, dataset.expectedCollections);
+    const importedCollections = drafts.extra.filter((entry) => entry.kind === "collection");
+    assert.equal(importedCollections.length, dataset.expectedCollections);
 
-  // 2. Validate Canonical NDJSON against real src/importer/canonical-ndjson.ts parsers.
-  const lines = dataset.canonicalNdjson.trim().split("\n");
-  assert.equal(lines.length, dataset.expectedCustomers + dataset.expectedOrders);
+    const audit = parseAndAuditDataset(dataset);
+    assert.deepEqual(audit.errors, [], `${currency}: parseAndAuditDataset errors`);
+    assert.equal(audit.parsedCatalogChecksum, dataset.catalogChecksum);
+    assert.equal(audit.parsedHistoryChecksum, dataset.historyChecksum);
 
-  let customers = 0;
-  let orders = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const parsed = parseCanonicalNdjsonLine(lines[i]!, i + 1);
-    assert.equal(parsed.ok, true, parsed.ok ? undefined : parsed.error.message);
-    if (!parsed.ok) continue;
-    if (parsed.record.entity_type === "customer") {
-      customers++;
-      const draft = canonicalCustomerToDraft(parsed.record);
-      assert.ok(draft.email.endsWith("@bench.example"));
-    } else {
-      orders++;
-      const draft = canonicalOrderToDraft(parsed.record, "CAD");
-      assert.deepEqual(draft.warnings, []);
+    const lines = dataset.canonicalNdjson.trim().split("\n");
+    assert.equal(lines.length, dataset.expectedCustomers + dataset.expectedOrders);
+
+    let customers = 0;
+    let orders = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const parsed = parseCanonicalNdjsonLine(lines[i]!, i + 1);
+      assert.equal(parsed.ok, true, parsed.ok ? undefined : parsed.error.message);
+      if (!parsed.ok) continue;
+      if (parsed.record.entity_type === "customer") {
+        customers++;
+        const draft = canonicalCustomerToDraft(parsed.record);
+        assert.ok(draft.email.endsWith("@bench.example"));
+      } else {
+        orders++;
+        const draft = canonicalOrderToDraft(parsed.record, currency);
+        assert.deepEqual(draft.warnings, []);
+      }
     }
+    assert.equal(customers, dataset.expectedCustomers);
+    assert.equal(orders, dataset.expectedOrders);
   }
-  assert.equal(customers, dataset.expectedCustomers);
-  assert.equal(orders, dataset.expectedOrders);
+
+  assert.equal(formatMinorDecimal(1850, "CAD"), "18.50");
+  assert.equal(formatMinorDecimal(1850, "JPY"), "1850");
+  assert.equal(parseExactMinor("1850", "JPY", "price"), 1850);
+  assert.throws(() => parseExactMinor("18.50", "JPY", "price"), /whole JPY amount without decimals/);
+  assert.throws(() => parseExactMinor("1850", "CAD", "price"), /two-decimal CAD amount/);
 });
 
 test("parseAndAuditDataset accounts for exact SKU counts, edge cases, unsupported fields, and detects unknown CSV columns", () => {
@@ -96,7 +109,6 @@ test("parseAndAuditDataset accounts for exact SKU counts, edge cases, unsupporte
   assert.equal(audit.parsedOrdersTotalMinor, dataset.expectedOrdersTotalMinor);
   assert.equal(audit.parsedRefundedTotalMinor, dataset.expectedRefundedTotalMinor);
 
-  // Verify intentional edge cases were generated.
   assert.ok(dataset.edgeCases.utf8Products > 0);
   assert.ok(dataset.edgeCases.multiOptionProducts > 0);
   assert.ok(dataset.edgeCases.zeroInventorySkus > 0);
@@ -104,7 +116,6 @@ test("parseAndAuditDataset accounts for exact SKU counts, edge cases, unsupporte
   assert.ok(dataset.edgeCases.partiallyRefundedOrders > 0);
   assert.ok(dataset.edgeCases.fullyRefundedOrders > 0);
 
-  // Verify compatibility diff reports supported, conditional, and unsupported fields with accurate affected counts.
   const { compatibility } = audit;
   assert.equal(
     compatibility.totalFieldsInspected,
@@ -128,7 +139,6 @@ test("parseAndAuditDataset accounts for exact SKU counts, edge cases, unsupporte
   assert.equal(byField.get("Variant Fulfillment Service")?.status, "conditional");
   assert.equal(byField.get("Variant Fulfillment Service")?.affectedRows, 9);
 
-  // Inject an unexpected custom CSV column and verify it is flagged unsupported instead of silently ignored.
   const mutatedCsv = dataset.catalogCsv
     .split("\r\n")
     .map((line, idx) => (!line ? line : idx === 0 ? `${line},Custom ERP Slot` : `${line},slot-1`))
@@ -184,20 +194,87 @@ test("dry-run benchmark executes over loopback HTTP with zero silent drops, matc
   assert.equal(catalogOnly.integrity.importedCustomers, 0);
 });
 
-test("live mode imports against a simulated Archway Admin API and fails closed on HTTP errors, 202 approvals, and rejected records", async (t) => {
+test("live mode writes products, stock, metafields, collections, and canonical NDJSON, verifies persisted readbacks, and fails closed on every drift or HTTP error", async (t) => {
   const orgId = "00000000-0000-4000-8000-000000000001";
   const base = `/admin/v1/orgs/${orgId}`;
-  let mode: "ok" | "ready-503" | "product-202" | "product-500" | "ndjson-rejected" | "sku-drift" = "ok";
-  let productCalls = 0;
-  let ndjsonCalls = 0;
+  const defaultLocId = "11111111-1111-4111-8111-111111111111";
+
+  type FaultMode =
+    | "ok"
+    | "ready-503"
+    | "no-locations"
+    | "product-202"
+    | "product-500"
+    | "ndjson-rejected"
+    | "ndjson-skipped-stale"
+    | "sku-drift"
+    | "stock-drift"
+    | "tax-seo-drift"
+    | "metafield-drift"
+    | "collection-drop"
+    | "order-total-drift";
+
+  let fault: FaultMode = "ok";
+  let seq = 0;
+
+  type StoredProduct = {
+    id: string;
+    version: number;
+    handle: string;
+    title: string;
+    taxCode: string | null;
+    seo: { title: string | null; description: string | null };
+    variants: {
+      id: string;
+      sku: string;
+      priceMinor: number;
+      taxable: boolean;
+      onHand: number;
+      onHandAtDefault: number;
+    }[];
+    metafields: { namespace: string; key: string; type: string; value: string }[];
+  };
+  type StoredCollection = {
+    id: string;
+    version: number;
+    handle: string;
+    title: string;
+    productIds: string[];
+  };
+  type StoredCustomer = { id: string; email: string; firstName: string | null; lastName: string | null; redacted: boolean };
+  type StoredOrder = { id: string; sourceId: string; currency: string; totalMinor: string; refundedMinor: string };
+
+  let productsByHandle = new Map<string, StoredProduct>();
+  let productsById = new Map<string, StoredProduct>();
+  let collectionsByHandle = new Map<string, StoredCollection>();
+  let collectionsById = new Map<string, StoredCollection>();
+  let customersByEmail = new Map<string, StoredCustomer>();
+  let ordersBySource = new Map<string, StoredOrder>();
+  let ordersById = new Map<string, StoredOrder>();
+  let metafieldCalls = 0;
+  let collectionMemberCalls = 0;
+
+  const resetStore = () => {
+    seq = 0;
+    productsByHandle = new Map();
+    productsById = new Map();
+    collectionsByHandle = new Map();
+    collectionsById = new Map();
+    customersByEmail = new Map();
+    ordersBySource = new Map();
+    ordersById = new Map();
+    metafieldCalls = 0;
+    collectionMemberCalls = 0;
+  };
 
   const server = createServer(async (req, res) => {
     const rawUrl = req.url ?? "/";
-    const pathname = rawUrl.split("?")[0] ?? "/";
+    const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
     res.setHeader("content-type", "application/json");
 
     if (req.method === "GET" && pathname === "/ready") {
-      if (mode === "ready-503") {
+      if (fault === "ready-503") {
         res.writeHead(503).end(JSON.stringify({ error: "database unavailable" }));
         return;
       }
@@ -212,33 +289,158 @@ test("live mode imports against a simulated Archway Admin API and fails closed o
 
     const body = await text(req);
 
+    if (req.method === "GET" && pathname === `${base}/locations`) {
+      res.writeHead(200).end(JSON.stringify({
+        locations: fault === "no-locations" ? [] : [{ id: defaultLocId, name: "Default", active: true, isDefault: true }],
+      }));
+      return;
+    }
+
+    if (req.method === "GET" && pathname === `${base}/collections`) {
+      const handle = parsedUrl.searchParams.get("handle") ?? "";
+      const found = collectionsByHandle.get(handle) ?? null;
+      res.writeHead(200).end(JSON.stringify({
+        collection: found ? { id: found.id, version: found.version, handle: found.handle, title: found.title } : null,
+      }));
+      return;
+    }
+
+    if (req.method === "POST" && pathname === `${base}/collections`) {
+      const parsed = JSON.parse(body) as { title: string; handle: string };
+      const id = `col-${++seq}`;
+      const col: StoredCollection = { id, version: 1, handle: parsed.handle, title: parsed.title, productIds: [] };
+      collectionsByHandle.set(parsed.handle, col);
+      collectionsById.set(id, col);
+      res.writeHead(201).end(JSON.stringify({ id: col.id, version: col.version }));
+      return;
+    }
+
+    const memberMatch = /^\/admin\/v1\/orgs\/[^/]+\/collections\/([^/]+)\/products\/([^/]+)$/.exec(pathname);
+    if (req.method === "PUT" && memberMatch) {
+      collectionMemberCalls++;
+      const col = collectionsById.get(decodeURIComponent(memberMatch[1]!));
+      const prodId = decodeURIComponent(memberMatch[2]!);
+      const parsed = JSON.parse(body) as { expectedVersion?: number };
+      if (!col || parsed.expectedVersion !== col.version) {
+        res.writeHead(409).end(JSON.stringify({ error: "version conflict" }));
+        return;
+      }
+      if (!(fault === "collection-drop" && col.productIds.length === 0)) {
+        if (!col.productIds.includes(prodId)) {
+          col.productIds.push(prodId);
+          col.version++;
+        }
+      }
+      res.writeHead(200).end(JSON.stringify({ id: col.id, version: col.version }));
+      return;
+    }
+
+    const colReadMatch = /^\/admin\/v1\/orgs\/[^/]+\/collections\/([^/]+)$/.exec(pathname);
+    if (req.method === "GET" && colReadMatch) {
+      const col = collectionsById.get(decodeURIComponent(colReadMatch[1]!));
+      if (!col) {
+        res.writeHead(404).end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      const members = col.productIds
+        .map((pid) => productsById.get(pid))
+        .filter((p): p is StoredProduct => Boolean(p))
+        .map((p) => ({ id: p.id, handle: p.handle }));
+      res.writeHead(200).end(JSON.stringify({
+        id: col.id,
+        handle: col.handle,
+        title: col.title,
+        version: col.version,
+        products: members,
+        productsCount: members.length,
+      }));
+      return;
+    }
+
     if (req.method === "POST" && pathname === `${base}/products`) {
-      productCalls++;
-      if (mode === "product-202") {
+      if (fault === "product-202") {
         res.writeHead(202).end(JSON.stringify({ requestId: "req_1" }));
         return;
       }
-      if (mode === "product-500") {
+      if (fault === "product-500") {
         res.writeHead(500).end(JSON.stringify({ error: "internal failure" }));
         return;
       }
       const parsed = JSON.parse(body) as {
         handle: string;
-        variants: { sku: string; priceMinor: number; taxable: boolean }[];
+        title: string;
+        taxCode?: string | null;
+        seo?: { title?: string | null; description?: string | null };
+        variants: {
+          sku: string;
+          priceMinor: number;
+          taxable: boolean;
+          inventoryQuantities?: { locationId: string; availableQuantity: number }[];
+        }[];
       };
-      const variants = parsed.variants.map((v, idx) =>
-        mode === "sku-drift" && idx === 0
-          ? { ...v, priceMinor: v.priceMinor + 1 }
-          : v,
-      );
-      res.writeHead(201).end(JSON.stringify({ product: { handle: parsed.handle, variants } }));
+      const productId = `prod-${++seq}`;
+      const storedVariants = parsed.variants.map((variant, idx) => {
+        const qtyEntry = variant.inventoryQuantities?.find((q) => q.locationId === defaultLocId);
+        const onHand = qtyEntry ? qtyEntry.availableQuantity : 0;
+        return {
+          id: `var-${++seq}`,
+          sku: variant.sku,
+          priceMinor: fault === "sku-drift" && idx === 0 ? variant.priceMinor + 1 : variant.priceMinor,
+          taxable: variant.taxable,
+          onHand: fault === "stock-drift" && idx === 0 ? onHand + 1 : onHand,
+          onHandAtDefault: fault === "stock-drift" && idx === 0 ? onHand + 1 : onHand,
+        };
+      });
+      const stored: StoredProduct = {
+        id: productId,
+        version: 1,
+        handle: parsed.handle,
+        title: parsed.title,
+        taxCode: fault === "tax-seo-drift" ? null : (parsed.taxCode ?? null),
+        seo: {
+          title: parsed.seo?.title ?? null,
+          description: parsed.seo?.description ?? null,
+        },
+        variants: storedVariants,
+        metafields: [],
+      };
+      productsByHandle.set(stored.handle, stored);
+      productsById.set(stored.id, stored);
+      // Match real src/admin/product-create.ts response shape: variants is string[] of variant IDs.
+      res.writeHead(201).end(JSON.stringify({
+        id: stored.id,
+        version: stored.version,
+        variants: storedVariants.map((variant) => variant.id),
+      }));
+      return;
+    }
+
+    if (req.method === "PUT" && pathname === `${base}/metafields`) {
+      metafieldCalls++;
+      const parsed = JSON.parse(body) as {
+        metafields: { ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string }[];
+      };
+      if (fault !== "metafield-drift") {
+        for (const mf of parsed.metafields) {
+          const prod = productsById.get(mf.ownerId);
+          if (prod) {
+            prod.metafields.push({ namespace: mf.namespace, key: mf.key, type: mf.type, value: mf.value });
+          }
+        }
+      }
+      res.writeHead(200).end(JSON.stringify({ updated: parsed.metafields.length }));
+      return;
+    }
+
+    if (req.method === "GET" && pathname === `${base}/products`) {
+      const handle = parsedUrl.searchParams.get("handle") ?? "";
+      res.writeHead(200).end(JSON.stringify({ product: productsByHandle.get(handle) ?? null }));
       return;
     }
 
     if (req.method === "POST" && pathname === `${base}/import/canonical-ndjson`) {
-      ndjsonCalls++;
       const lines = body.trim().split("\n").filter(Boolean);
-      if (mode === "ndjson-rejected") {
+      if (fault === "ndjson-rejected") {
         res.writeHead(200).end(JSON.stringify({
           dryRun: false,
           accepted: lines.length - 1,
@@ -251,6 +453,49 @@ test("live mode imports against a simulated Archway Admin API and fails closed o
           errors: [{ line: 1, kind: "order", ref: "7000001", message: "invalid currency" }],
         }));
         return;
+      }
+      if (fault === "ndjson-skipped-stale") {
+        res.writeHead(200).end(JSON.stringify({
+          dryRun: false,
+          accepted: lines.length,
+          created: lines.length - 1,
+          updated: 0,
+          unchanged: 0,
+          skippedStale: 1,
+          skippedDeleted: 0,
+          rejected: 0,
+          errors: [],
+        }));
+        return;
+      }
+      for (const rawLine of lines) {
+        const rec = JSON.parse(rawLine) as Record<string, unknown>;
+        if (rec.entity_type === "customer") {
+          const email = String(rec.email).toLowerCase();
+          customersByEmail.set(email, {
+            id: `cust-${++seq}`,
+            email,
+            firstName: rec.first_name ? String(rec.first_name) : null,
+            lastName: rec.last_name ? String(rec.last_name) : null,
+            redacted: false,
+          });
+        } else if (rec.entity_type === "order") {
+          const sourceId = String(rec.external_id);
+          const payload = rec.payload_json as { refunds?: { amount_minor?: number }[] } | null;
+          const refundedSum = (payload?.refunds ?? []).reduce((sum, r) => sum + Number(r.amount_minor ?? 0), 0);
+          const totalMinor = fault === "order-total-drift" && ordersBySource.size === 0
+            ? Number(rec.total_minor) + 1
+            : Number(rec.total_minor);
+          const order: StoredOrder = {
+            id: `ord-${++seq}`,
+            sourceId,
+            currency: String(rec.currency),
+            totalMinor: String(totalMinor),
+            refundedMinor: String(refundedSum),
+          };
+          ordersBySource.set(sourceId, order);
+          ordersById.set(order.id, order);
+        }
       }
       res.writeHead(200).end(JSON.stringify({
         dryRun: false,
@@ -266,6 +511,28 @@ test("live mode imports against a simulated Archway Admin API and fails closed o
       return;
     }
 
+    if (req.method === "GET" && pathname === `${base}/customers`) {
+      const email = (parsedUrl.searchParams.get("email") ?? "").toLowerCase();
+      res.writeHead(200).end(JSON.stringify({ customer: customersByEmail.get(email) ?? null }));
+      return;
+    }
+
+    const orderSourceMatch = /^\/admin\/v1\/orgs\/[^/]+\/orders-by-source\/([^/]+)$/.exec(pathname);
+    if (req.method === "GET" && orderSourceMatch) {
+      const found = ordersBySource.get(decodeURIComponent(orderSourceMatch[1]!)) ?? null;
+      res.writeHead(200).end(JSON.stringify({ order: found ? { id: found.id } : null }));
+      return;
+    }
+
+    const orderReadMatch = /^\/admin\/v1\/orgs\/[^/]+\/orders\/([^/]+)$/.exec(pathname);
+    if (req.method === "GET" && orderReadMatch) {
+      const found = ordersById.get(decodeURIComponent(orderReadMatch[1]!)) ?? null;
+      res.writeHead(200).end(JSON.stringify({
+        order: found ? { id: found.id, currency: found.currency, totals: { totalMinor: found.totalMinor, refundedMinor: found.refundedMinor } } : null,
+      }));
+      return;
+    }
+
     res.writeHead(404).end(JSON.stringify({ error: `unexpected ${req.method} ${pathname}` }));
   });
 
@@ -276,7 +543,9 @@ test("live mode imports against a simulated Archway Admin API and fails closed o
   assert.ok(address && typeof address !== "string");
   const apiUrl = `http://127.0.0.1:${address.port}`;
 
-  // 1. Happy path live import
+  // 1. Happy path live import persists products, stock, tax/SEO, metafields, collections, customers, and orders.
+  resetStore();
+  fault = "ok";
   const okReport = await runMigrationBenchmark({
     skus: 25,
     orders: 10,
@@ -290,50 +559,44 @@ test("live mode imports against a simulated Archway Admin API and fails closed o
   assert.equal(okReport.mode, "live");
   assert.equal(okReport.integrity.passed, true);
   assert.equal(okReport.integrity.importedSkus, 25);
+  assert.equal(okReport.integrity.importedCollections, okReport.dataset.collections);
+  assert.equal(okReport.integrity.importedCustomers, okReport.dataset.customers);
   assert.equal(okReport.integrity.importedOrders, 10);
-  assert.ok(productCalls > 0);
-  assert.ok(ndjsonCalls >= 2);
+  assert.equal(okReport.integrity.catalogChecksumMatch, true);
+  assert.equal(okReport.integrity.historyChecksumMatch, true);
+  assert.ok(metafieldCalls > 0, "expected PUT /metafields calls for custom.material");
+  assert.ok(collectionMemberCalls === okReport.dataset.products, "expected collection membership write per product");
 
-  // 2. Missing owner key fails closed before any HTTP call
+  // 2. Missing owner key fails closed before any HTTP call.
   await assert.rejects(
     () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "" }),
     /ARCHWAY_OWNER_KEY/,
   );
 
-  // 3. /ready HTTP 503 fails closed
-  mode = "ready-503";
-  await assert.rejects(
-    () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
-    /Live preflight .* HTTP 503/,
-  );
+  const failClosedCases: readonly [FaultMode, RegExp][] = [
+    ["ready-503", /Live preflight .* HTTP 503/],
+    ["no-locations", /active location from GET \/locations/],
+    ["product-202", /HTTP 202 \(awaiting merchant approval\)/],
+    ["product-500", /POST \/products .* HTTP 500/],
+    ["ndjson-rejected", /Canonical NDJSON batch rejected, skipped, or incomplete.*invalid currency/],
+    ["ndjson-skipped-stale", /skippedStale=1/],
+    ["sku-drift", /catalogChecksumMatch=false/],
+    ["stock-drift", /catalogChecksumMatch=false/],
+    ["tax-seo-drift", /catalogChecksumMatch=false/],
+    ["metafield-drift", /catalogChecksumMatch=false/],
+    ["collection-drop", /catalogChecksumMatch=false/],
+    ["order-total-drift", /historyChecksumMatch=false/],
+  ];
 
-  // 4. POST /products HTTP 202 approval pause fails closed
-  mode = "product-202";
-  await assert.rejects(
-    () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
-    /HTTP 202 \(awaiting merchant approval\)/,
-  );
-
-  // 5. POST /products HTTP 500 fails closed
-  mode = "product-500";
-  await assert.rejects(
-    () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
-    /POST \/products .* HTTP 500/,
-  );
-
-  // 6. Canonical NDJSON rejected record fails closed
-  mode = "ndjson-rejected";
-  await assert.rejects(
-    () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
-    /Canonical NDJSON batch rejected or incomplete.*invalid currency/,
-  );
-
-  // 7. Server-side price drift fails checksum integrity check
-  mode = "sku-drift";
-  await assert.rejects(
-    () => runMigrationBenchmark({ skus: 5, orders: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
-    /catalogChecksumMatch=false/,
-  );
+  for (const [modeName, expectedError] of failClosedCases) {
+    resetStore();
+    fault = modeName;
+    await assert.rejects(
+      () => runMigrationBenchmark({ skus: 6, orders: 2, batchSize: 10, concurrency: 2, mode: "live", apiUrl, orgId, ownerKey: "cmk_live_test_key" }),
+      expectedError,
+      `fault ${modeName} must fail closed`,
+    );
+  }
 });
 
 test("CLI argument parser and subprocess invocation handle --help, --format json, --format markdown, and invalid inputs", () => {

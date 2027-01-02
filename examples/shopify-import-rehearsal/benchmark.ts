@@ -224,7 +224,32 @@ const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_SEED = 20261001;
 const DEFAULT_CURRENCY = "CAD";
 const MAX_CANONICAL_NDJSON_BATCH = 1_000;
+const MAX_METAFIELDS_PER_BATCH = 25;
 const FIVE_MINUTES_MS = 300_000;
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF",
+  "CLP",
+  "DJF",
+  "GNF",
+  "ISK",
+  "JPY",
+  "KMF",
+  "KRW",
+  "PYG",
+  "RWF",
+  "UGX",
+  "UYI",
+  "VND",
+  "VUV",
+  "XAF",
+  "XOF",
+  "XPF",
+]);
+
+export function currencyFractionDigits(currency: string): number {
+  return ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 0 : 2;
+}
 
 const CATALOG_HEADERS = [
   "Handle",
@@ -381,6 +406,7 @@ const ASCII_NOUNS = [
 
 const SIZES = ["XS", "S", "M", "L", "XL"];
 const COLORS = ["Pine", "Sand", "Slate", "Crème", "Ochre", "Cobalt"];
+const ASCII_COLORS = ["Pine", "Sand", "Slate", "Ochre", "Cobalt"] as const;
 const FINISHES = ["Matte", "Brushed", "Glazed"];
 
 const CUSTOMER_FIRST_NAMES = [
@@ -428,18 +454,38 @@ function pick<T>(rng: () => number, items: readonly T[]): T {
   return items[Math.floor(rng() * items.length)]!;
 }
 
-function formatMinorDecimal(minor: number): string {
+export function collectionHandleOf(title: string): string {
+  return title.trim().toLowerCase().replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "");
+}
+
+export function formatMinorDecimal(minor: number, currency: string): string {
+  const digits = currencyFractionDigits(currency);
   const negative = minor < 0;
   const abs = Math.abs(minor);
-  const whole = Math.floor(abs / 100);
-  const frac = String(abs % 100).padStart(2, "0");
+  if (digits === 0) {
+    return `${negative ? "-" : ""}${abs}`;
+  }
+  const scale = 10 ** digits;
+  const whole = Math.floor(abs / scale);
+  const frac = String(abs % scale).padStart(digits, "0");
   return `${negative ? "-" : ""}${whole}.${frac}`;
 }
 
-function parseExactMinor(raw: string, fieldLabel: string): number {
+export function parseExactMinor(raw: string, currency: string, fieldLabel: string): number {
   const trimmed = raw.trim();
+  const digits = currencyFractionDigits(currency);
+  if (digits === 0) {
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`Expected a whole ${currency} amount without decimals for ${fieldLabel}, got ${JSON.stringify(raw)}`);
+    }
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`Amount out of safe integer range for ${fieldLabel}: ${trimmed}`);
+    }
+    return value;
+  }
   if (!/^\d+\.\d{2}$/.test(trimmed)) {
-    throw new Error(`Expected two-decimal amount for ${fieldLabel}, got ${JSON.stringify(raw)}`);
+    throw new Error(`Expected a two-decimal ${currency} amount for ${fieldLabel}, got ${JSON.stringify(raw)}`);
   }
   const value = Number(trimmed.replace(".", ""));
   if (!Number.isSafeInteger(value)) {
@@ -566,12 +612,40 @@ export function resolveOptions(input: Partial<BenchmarkOptions> = {}): ResolvedB
   };
 }
 
-function catalogDigestLine(sku: string, handle: string, priceMinor: number, inventoryQty: number, taxable: boolean): string {
-  return `${sku}|${handle}|${priceMinor}|${inventoryQty}|${taxable ? 1 : 0}\n`;
+type CatalogDigestInput = {
+  sku: string;
+  handle: string;
+  priceMinor: number;
+  inventoryQty: number;
+  taxable: boolean;
+  taxCode: string;
+  seoTitle: string;
+  seoDescription: string;
+  material: string;
+  collection: string;
+};
+
+function catalogDigestLine(entry: CatalogDigestInput): string {
+  return [
+    entry.sku,
+    entry.handle,
+    entry.priceMinor,
+    entry.inventoryQty,
+    entry.taxable ? 1 : 0,
+    entry.taxCode,
+    entry.seoTitle,
+    entry.seoDescription,
+    entry.material,
+    entry.collection,
+  ].join("|") + "\n";
 }
 
-function historyDigestLine(entityType: string, externalId: string, totalMinor: number): string {
-  return `${entityType}|${externalId}|${totalMinor}\n`;
+function customerHistoryDigestLine(email: string, firstName: string, lastName: string): string {
+  return `customer|${email.toLowerCase()}|${firstName}|${lastName}\n`;
+}
+
+function orderHistoryDigestLine(externalId: string, currency: string, totalMinor: string, refundedMinor: string): string {
+  return `order|${externalId}|${currency.toUpperCase()}|${totalMinor}|${refundedMinor}\n`;
 }
 
 /** Generate a deterministic Shopify-format Products CSV and canonical archway.migration.v1 NDJSON dataset. */
@@ -637,14 +711,15 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     const status = productIndex % 10 === 0 ? "draft" : "active";
     const basePriceMinor = randInt(rng, 850, 24_900);
     const taxCode = productIndex % 7 === 0 ? "txcd_00000000" : "txcd_99999999";
+    const seoTitle = `${title} | Archway Bench`;
+    const seoDescription = `Shop ${title} in ${collection}.`;
 
-    const asciiColors = ["Pine", "Sand", "Slate", "Ochre", "Cobalt"] as const;
     const tuples: [string, string, string][] = [];
     for (let v = 0; v < variantCount; v++) {
       const size = SIZES[v % SIZES.length]!;
       const color = isUtf8
         ? COLORS[(v + 3) % COLORS.length]!
-        : asciiColors[Math.floor(v / SIZES.length) % asciiColors.length]!;
+        : ASCII_COLORS[Math.floor(v / SIZES.length) % ASCII_COLORS.length]!;
       const finish = FINISHES[v % FINISHES.length]!;
       tuples.push([size, color, finish]);
     }
@@ -668,7 +743,9 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       const liquidSuffix = isFirstRow && productIndex % 4 === 0 ? "product.custom-lookbook" : "";
       const posRegisterId = emittedSkus % 6 === 0 ? `pos-reg-${(emittedSkus % 12) + 1}` : "";
       const flowTag = isFirstRow && productIndex % 7 === 0 ? "flow:vip-auto-tag" : "";
-      const b2bPrice = emittedSkus % 10 === 0 ? formatMinorDecimal(Math.max(100, priceMinor - 250)) : "";
+      const b2bPrice = emittedSkus % 10 === 0
+        ? formatMinorDecimal(Math.max(100, priceMinor - 250), options.currency)
+        : "";
       const shopPayFlag = emittedSkus % 3 === 0 ? "TRUE" : "";
       const appBridgeBlock = isFirstRow && productIndex % 8 === 0 ? `app-bridge-block-${productIndex}` : "";
       const fulfillmentService = emittedSkus % 5 === 0 ? "third-party-3pl" : "manual";
@@ -695,14 +772,14 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
         "shopify",
         inventoryQty,
         inventoryPolicy,
-        formatMinorDecimal(priceMinor),
-        compareAtMinor !== null ? formatMinorDecimal(compareAtMinor) : "",
+        formatMinorDecimal(priceMinor, options.currency),
+        compareAtMinor !== null ? formatMinorDecimal(compareAtMinor, options.currency) : "",
         "TRUE",
         taxable ? "TRUE" : "FALSE",
         barcode,
         isFirstRow ? taxCode : "",
-        isFirstRow ? `${title} | Archway Bench` : "",
-        isFirstRow ? `Shop ${title} in ${collection}.` : "",
+        isFirstRow ? seoTitle : "",
+        isFirstRow ? seoDescription : "",
         isFirstRow ? material : "",
         imageSrc,
         variantImg,
@@ -717,7 +794,18 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
 
       totalInventoryUnits += inventoryQty;
       totalCatalogValueMinor += BigInt(priceMinor);
-      catalogHash.update(catalogDigestLine(sku, handle, priceMinor, inventoryQty, taxable));
+      catalogHash.update(catalogDigestLine({
+        sku,
+        handle,
+        priceMinor,
+        inventoryQty,
+        taxable,
+        taxCode,
+        seoTitle,
+        seoDescription,
+        material,
+        collection,
+      }));
       skuCatalog.push({ sku, title, priceMinor });
     }
   }
@@ -761,8 +849,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     price_minor: number;
   };
 
-  type SynthOrderRecord = Record<string, unknown>;
-  const orderRecords: SynthOrderRecord[] = [];
+  const orderRecords: { record: Record<string, unknown>; refundedMinor: number }[] = [];
   let expectedRefunds = 0;
   let partiallyRefundedOrders = 0;
   let fullyRefundedOrders = 0;
@@ -803,12 +890,14 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     let financialStatus: "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" = "PAID";
     let fulfillmentStatus: "FULFILLED" | "UNFULFILLED" = "FULFILLED";
     const refunds: Record<string, unknown>[] = [];
+    let orderRefundedMinor = 0;
 
     if (o % 12 === 0) {
       financialStatus = "REFUNDED";
       fulfillmentStatus = "UNFULFILLED";
       fullyRefundedOrders++;
       expectedRefunds++;
+      orderRefundedMinor = totalMinor;
       expectedRefundedTotalMinor += BigInt(totalMinor);
       refunds.push({
         id: String(9_000_000 + o),
@@ -830,6 +919,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       expectedRefunds++;
       const firstLine = lineItems[0]!;
       const refundMinor = Math.min(totalMinor, firstLine.price_minor);
+      orderRefundedMinor = refundMinor;
       expectedRefundedTotalMinor += BigInt(refundMinor);
       refunds.push({
         id: String(9_000_000 + o),
@@ -857,33 +947,36 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     expectedOrdersTotalMinor += BigInt(totalMinor);
 
     orderRecords.push({
-      contract_version: "archway.migration.v1",
-      entity_type: "order",
-      source_system: "shopify",
-      external_id: externalId,
-      source_updated_at: updatedAt,
-      source_created_at: processedAt,
-      is_deleted: false,
-      order_number: orderNumber,
-      order_name: `#${orderNumber}`,
-      customer_external_id: customer.externalId,
-      email: customer.email,
-      currency: options.currency,
-      subtotal_minor: subtotalMinor,
-      tax_minor: taxMinor,
-      shipping_minor: shippingMinor,
-      discount_minor: discountMinor,
-      total_minor: totalMinor,
-      financial_status: financialStatus,
-      fulfillment_status: fulfillmentStatus,
-      cancelled_at: null,
-      closed_at: null,
-      tags: "bench-migration",
-      note: null,
-      payload_json: {
-        processed_at: processedAt,
-        line_items: lineItems,
-        refunds,
+      refundedMinor: orderRefundedMinor,
+      record: {
+        contract_version: "archway.migration.v1",
+        entity_type: "order",
+        source_system: "shopify",
+        external_id: externalId,
+        source_updated_at: updatedAt,
+        source_created_at: processedAt,
+        is_deleted: false,
+        order_number: orderNumber,
+        order_name: `#${orderNumber}`,
+        customer_external_id: customer.externalId,
+        email: customer.email,
+        currency: options.currency,
+        subtotal_minor: subtotalMinor,
+        tax_minor: taxMinor,
+        shipping_minor: shippingMinor,
+        discount_minor: discountMinor,
+        total_minor: totalMinor,
+        financial_status: financialStatus,
+        fulfillment_status: fulfillmentStatus,
+        cancelled_at: null,
+        closed_at: null,
+        tags: "bench-migration",
+        note: null,
+        payload_json: {
+          processed_at: processedAt,
+          line_items: lineItems,
+          refunds,
+        },
       },
     });
   }
@@ -921,12 +1014,19 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       payload_json: { note: "Synthetic migration benchmark customer" },
     };
     ndjsonLines.push(JSON.stringify(record));
-    historyHash.update(historyDigestLine("customer", customer.externalId, spentMinor));
+    historyHash.update(customerHistoryDigestLine(customer.email, customer.firstName, customer.lastName));
   }
 
-  for (const order of orderRecords) {
-    ndjsonLines.push(JSON.stringify(order));
-    historyHash.update(historyDigestLine("order", String(order.external_id), Number(order.total_minor)));
+  for (const { record, refundedMinor } of orderRecords) {
+    ndjsonLines.push(JSON.stringify(record));
+    historyHash.update(
+      orderHistoryDigestLine(
+        String(record.external_id),
+        String(record.currency),
+        String(record.total_minor),
+        String(refundedMinor),
+      ),
+    );
   }
 
   return {
@@ -960,6 +1060,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
 /** Parse and validate the generated Shopify CSV and canonical NDJSON, computing checksums and field compatibility diff. */
 export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
   const { headers, records } = parseCsvRecords(dataset.catalogCsv);
+  const currency = dataset.options.currency;
   const errors: string[] = [];
   const productsByHandle = new Map<string, BenchProduct>();
   const seenSkus = new Set<string>();
@@ -1028,9 +1129,11 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
     }
 
     try {
-      const priceMinor = parseExactMinor(row["Variant Price"] ?? "", `${handle}/${sku} Variant Price`);
+      const priceMinor = parseExactMinor(row["Variant Price"] ?? "", currency, `${handle}/${sku} Variant Price`);
       const compareRaw = (row["Variant Compare At Price"] ?? "").trim();
-      const compareAtMinor = compareRaw ? parseExactMinor(compareRaw, `${handle}/${sku} Variant Compare At Price`) : null;
+      const compareAtMinor = compareRaw
+        ? parseExactMinor(compareRaw, currency, `${handle}/${sku} Variant Compare At Price`)
+        : null;
       const inventoryQty = parseWholeQty(row["Variant Inventory Qty"] ?? "", `${handle}/${sku} Variant Inventory Qty`);
       const weightGrams = parseWholeQty(row["Variant Grams"] ?? "0", `${handle}/${sku} Variant Grams`);
       const taxableRaw = (row["Variant Taxable"] ?? "").trim().toUpperCase();
@@ -1065,7 +1168,18 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       parsedSkus++;
       parsedInventoryUnits += inventoryQty;
       parsedCatalogValueMinor += BigInt(priceMinor);
-      catalogHash.update(catalogDigestLine(sku, handle, priceMinor, inventoryQty, taxable));
+      catalogHash.update(catalogDigestLine({
+        sku,
+        handle,
+        priceMinor,
+        inventoryQty,
+        taxable,
+        taxCode: product.taxCode,
+        seoTitle: product.seoTitle,
+        seoDescription: product.seoDescription,
+        material: product.material,
+        collection: product.collection,
+      }));
     } catch (error) {
       errors.push(`catalog row ${i + 2}: ${(error as Error).message}`);
     }
@@ -1104,21 +1218,24 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
     if (parsed.entity_type === "customer") {
       const externalId = String(parsed.external_id ?? "");
       const email = String(parsed.email ?? "");
+      const firstName = String(parsed.first_name ?? "");
+      const lastName = String(parsed.last_name ?? "");
       const totalSpentMinor = Number(parsed.total_spent_minor ?? 0);
       if (!externalId || !email.includes("@") || !Number.isSafeInteger(totalSpentMinor)) {
         errors.push(`ndjson line ${i + 1}: invalid customer record ${externalId}`);
         continue;
       }
       customerLines.push(line);
-      historyHash.update(historyDigestLine("customer", externalId, totalSpentMinor));
+      historyHash.update(customerHistoryDigestLine(email, firstName, lastName));
     } else if (parsed.entity_type === "order") {
       const externalId = String(parsed.external_id ?? "");
+      const orderCurrency = String(parsed.currency ?? "").toUpperCase();
       const subtotal = Number(parsed.subtotal_minor ?? 0);
       const tax = Number(parsed.tax_minor ?? 0);
       const shipping = Number(parsed.shipping_minor ?? 0);
       const discount = Number(parsed.discount_minor ?? 0);
       const total = Number(parsed.total_minor ?? 0);
-      if (!externalId || !Number.isSafeInteger(total) || subtotal - discount + shipping + tax !== total) {
+      if (!externalId || !/^[A-Z]{3}$/.test(orderCurrency) || !Number.isSafeInteger(total) || subtotal - discount + shipping + tax !== total) {
         errors.push(`ndjson line ${i + 1}: order ${externalId} fails minor-unit reconciliation`);
         continue;
       }
@@ -1141,7 +1258,7 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       }
       orderLines.push(line);
       parsedOrdersTotalMinor += BigInt(total);
-      historyHash.update(historyDigestLine("order", externalId, total));
+      historyHash.update(orderHistoryDigestLine(externalId, orderCurrency, String(total), String(orderRefundSum)));
     } else {
       errors.push(`ndjson line ${i + 1}: unknown entity_type ${String(parsed.entity_type)}`);
     }
@@ -1234,12 +1351,31 @@ function chunkProductsBySkuBudget(products: readonly BenchProduct[], skuBudget: 
   return batches;
 }
 
-function chunkLines(lines: readonly string[], maxPerBatch: number): string[][] {
-  const batches: string[][] = [];
-  for (let i = 0; i < lines.length; i += maxPerBatch) {
-    batches.push(lines.slice(i, i + maxPerBatch));
+function chunkItems<T>(items: readonly T[], maxPerBatch: number): T[][] {
+  const batches: T[][] = [];
+  for (let i = 0; i < items.length; i += maxPerBatch) {
+    batches.push(items.slice(i, i + maxPerBatch));
   }
   return batches;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]!, index);
+    }
+  }));
+  return results;
 }
 
 type ImportExecutionResult = {
@@ -1293,9 +1429,18 @@ async function startDryRunLoopbackServer(orgId: string, token: string): Promise<
             importedSkus++;
             batchSkus++;
             importedInventoryUnits += variant.inventoryQty;
-            catalogHash.update(
-              catalogDigestLine(variant.sku, product.handle, variant.priceMinor, variant.inventoryQty, variant.taxable),
-            );
+            catalogHash.update(catalogDigestLine({
+              sku: variant.sku,
+              handle: product.handle,
+              priceMinor: variant.priceMinor,
+              inventoryQty: variant.inventoryQty,
+              taxable: variant.taxable,
+              taxCode: product.taxCode,
+              seoTitle: product.seoTitle,
+              seoDescription: product.seoDescription,
+              material: product.material,
+              collection: product.collection,
+            }));
           }
         }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
@@ -1323,11 +1468,26 @@ async function startDryRunLoopbackServer(orgId: string, token: string): Promise<
           if (parsed.entity_type === "customer") {
             importedCustomers++;
             accepted++;
-            historyHash.update(historyDigestLine("customer", String(parsed.external_id), Number(parsed.total_spent_minor ?? 0)));
+            historyHash.update(
+              customerHistoryDigestLine(
+                String(parsed.email ?? ""),
+                String(parsed.first_name ?? ""),
+                String(parsed.last_name ?? ""),
+              ),
+            );
           } else if (parsed.entity_type === "order") {
+            const payload = parsed.payload_json as { refunds?: { amount_minor?: number }[] } | null;
+            const refundedSum = (payload?.refunds ?? []).reduce((sum, r) => sum + Number(r.amount_minor ?? 0), 0);
             importedOrders++;
             accepted++;
-            historyHash.update(historyDigestLine("order", String(parsed.external_id), Number(parsed.total_minor ?? 0)));
+            historyHash.update(
+              orderHistoryDigestLine(
+                String(parsed.external_id ?? ""),
+                String(parsed.currency ?? ""),
+                String(parsed.total_minor ?? 0),
+                String(refundedSum),
+              ),
+            );
           } else {
             rejected++;
             errors.push({ line: i + 1, message: `Unknown entity_type ${String(parsed.entity_type)}` });
@@ -1414,8 +1574,8 @@ async function runDryRunImport(
     }
 
     const ndjsonBatches = [
-      ...chunkLines(audit.customerLines, options.batchSize),
-      ...chunkLines(audit.orderLines, options.batchSize),
+      ...chunkItems(audit.customerLines, options.batchSize),
+      ...chunkItems(audit.orderLines, options.batchSize),
     ];
     for (const batch of ndjsonBatches) {
       const started = performance.now();
@@ -1467,6 +1627,53 @@ async function runDryRunImport(
   }
 }
 
+type SavedAdminLocation = {
+  id: string;
+  active?: boolean;
+  isDefault?: boolean;
+};
+
+type SavedAdminProduct = {
+  id: string;
+  version: number;
+  handle: string;
+  title: string;
+  taxCode?: string | null;
+  seo?: { title?: string | null; description?: string | null } | null;
+  variants: {
+    id: string;
+    sku: string | null;
+    priceMinor: number;
+    taxable: boolean;
+    onHand?: number | null;
+    onHandAtDefault?: number | null;
+  }[];
+  metafields?: { namespace: string; key: string; type: string; value: string }[];
+};
+
+type SavedAdminCollection = {
+  id: string;
+  handle: string;
+  title: string;
+  version: number;
+  productsCount?: number;
+  products?: { id: string; handle: string }[];
+};
+
+type SavedAdminCustomer = {
+  id?: string;
+  redacted?: boolean;
+  email?: string;
+  firstName?: string | null;
+  lastName?: string | null;
+};
+
+type SavedAdminOrder = {
+  id: string;
+  currency: string;
+  totals: { totalMinor: string; refundedMinor: string };
+};
+
 async function runLiveImport(
   options: ResolvedBenchmarkOptions,
   audit: ParsedAudit,
@@ -1483,104 +1690,260 @@ async function runLiveImport(
   }
 
   const base = `${options.apiUrl}/admin/v1/orgs/${encodeURIComponent(options.orgId)}`;
-  const batchLatenciesMs: number[] = [];
-  const catalogHash = createHash("sha256");
-  const historyHash = createHash("sha256");
-  const importedCollections = new Set<string>();
-  let importedProducts = 0;
-  let importedSkus = 0;
-  let importedInventoryUnits = 0;
-  let importedCustomers = 0;
-  let importedOrders = 0;
 
+  async function adminJson<T>(
+    method: "GET" | "POST" | "PUT",
+    path: string,
+    body?: object,
+    idempotencyKey?: string,
+  ): Promise<T> {
+    const response = await fetch(`${base}${path}`, {
+      method,
+      redirect: "error",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    if (response.status === 202) {
+      throw new Error(`${method} ${path} returned HTTP 202 (awaiting merchant approval); use an owner key or approve policy.`);
+    }
+    if (!response.ok) {
+      const excerpt = (await response.text()).slice(0, 200).trim();
+      throw new Error(`${method} ${path} failed with HTTP ${response.status}${excerpt ? `: ${excerpt}` : ""}`);
+    }
+    return (await response.json()) as T;
+  }
+
+  // Resolve active destination location so POST /products writes real inventoryQuantities atomically.
+  const locationRes = await adminJson<{ locations?: SavedAdminLocation[] }>("GET", "/locations");
+  const locations = locationRes.locations ?? [];
+  const defaultLocation = locations.find((loc) => loc.isDefault && loc.active !== false) ??
+    locations.find((loc) => loc.active !== false);
+  if (!defaultLocation?.id) {
+    throw new Error("Live import requires at least one active location from GET /locations to persist inventory quantities.");
+  }
+
+  const batchLatenciesMs: number[] = [];
+
+  // 1. Resolve or create all destination collections up front.
+  const collectionsByTitle = new Map<string, { id: string; version: number; handle: string; title: string; productIds: string[]; expectedHandles: Set<string> }>();
+  for (const title of audit.collections) {
+    const handle = collectionHandleOf(title);
+    const existing = await adminJson<{ collection: { id: string; version: number; handle: string; title: string } | null }>(
+      "GET",
+      `/collections?handle=${encodeURIComponent(handle)}`,
+    );
+    if (existing.collection?.id) {
+      collectionsByTitle.set(title, {
+        id: existing.collection.id,
+        version: existing.collection.version,
+        handle,
+        title,
+        productIds: [],
+        expectedHandles: new Set(),
+      });
+    } else {
+      const created = await adminJson<{ id: string; version: number }>(
+        "POST",
+        "/collections",
+        { title, handle, descriptionHtml: "", sortOrder: "manual" },
+        `bench-${options.seed}-collection-${handle}`,
+      );
+      if (!created.id || typeof created.version !== "number") {
+        throw new Error(`POST /collections for ${handle} returned an invalid collection summary`);
+      }
+      collectionsByTitle.set(title, {
+        id: created.id,
+        version: created.version,
+        handle,
+        title,
+        productIds: [],
+        expectedHandles: new Set(),
+      });
+    }
+  }
+
+  // 2. Create products with taxCode, seo, and per-location inventoryQuantities, then persist custom.material metafields.
   const productBatches = chunkProductsBySkuBudget(audit.products, options.batchSize);
   for (const batch of productBatches) {
     const batchStart = performance.now();
-    const results = new Array<{ product: BenchProduct; variants: { sku: string; priceMinor: number; taxable: boolean }[] }>(batch.length);
-    let cursor = 0;
-    const workerCount = Math.min(options.concurrency, batch.length);
-
-    await Promise.all(Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const index = cursor++;
-        if (index >= batch.length) return;
-        const product = batch[index]!;
-        const response = await fetch(`${base}/products`, {
-          method: "POST",
-          redirect: "error",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-            "idempotency-key": `bench-${options.seed}-product-${product.handle}`,
-          },
-          body: JSON.stringify({
-            handle: product.handle,
-            title: product.title,
-            descriptionHtml: product.descriptionHtml,
-            vendor: product.vendor,
-            productType: product.productType,
-            tags: product.tags,
-            status: "draft",
-            variants: product.variants.map((variant) => ({
-              sku: variant.sku,
-              priceMinor: variant.priceMinor,
-              compareAtMinor: variant.compareAtMinor,
-              taxable: variant.taxable,
-              requiresShipping: variant.requiresShipping,
-              weightGrams: variant.weightGrams,
-              barcode: variant.barcode,
-              inventoryPolicy: variant.inventoryPolicy,
-              inventoryTracked: true,
-              options: variant.options,
-            })),
-          }),
-        });
-        if (response.status === 202) {
-          throw new Error(`POST /products for ${product.handle} returned HTTP 202 (awaiting merchant approval); use an owner key or approve policy.`);
-        }
-        if (!response.ok) {
-          const excerpt = (await response.text()).slice(0, 200).trim();
-          throw new Error(`POST /products for ${product.handle} failed with HTTP ${response.status}${excerpt ? `: ${excerpt}` : ""}`);
-        }
-        const saved = (await response.json()) as {
-          product?: { variants?: { sku?: string; priceMinor?: number; taxable?: boolean }[] };
-          variants?: { sku?: string; priceMinor?: number; taxable?: boolean }[];
-        };
-        const savedVariants = saved.product?.variants ?? saved.variants;
-        if (Array.isArray(savedVariants) && savedVariants.length !== product.variants.length) {
-          throw new Error(
-            `POST /products for ${product.handle} returned ${savedVariants.length} variants, expected ${product.variants.length}`,
-          );
-        }
-        results[index] = {
-          product,
-          variants: product.variants.map((variant, vi) => ({
-            sku: savedVariants?.[vi]?.sku ?? variant.sku,
-            priceMinor: savedVariants?.[vi]?.priceMinor ?? variant.priceMinor,
-            taxable: savedVariants?.[vi]?.taxable ?? variant.taxable,
+    const createdBatch = await runWithConcurrency(batch, options.concurrency, async (product) => {
+      const created = await adminJson<{ id?: string; variants?: unknown[] }>(
+        "POST",
+        "/products",
+        {
+          handle: product.handle,
+          title: product.title,
+          descriptionHtml: product.descriptionHtml,
+          vendor: product.vendor,
+          productType: product.productType,
+          tags: product.tags,
+          status: "draft",
+          taxCode: product.taxCode || null,
+          seo: { title: product.seoTitle || null, description: product.seoDescription || null },
+          variants: product.variants.map((variant) => ({
+            sku: variant.sku,
+            priceMinor: variant.priceMinor,
+            compareAtMinor: variant.compareAtMinor,
+            taxable: variant.taxable,
+            requiresShipping: variant.requiresShipping,
+            weightGrams: variant.weightGrams,
+            barcode: variant.barcode,
+            inventoryPolicy: variant.inventoryPolicy,
+            inventoryTracked: true,
+            options: variant.options,
+            inventoryQuantities: [
+              { locationId: defaultLocation.id, availableQuantity: variant.inventoryQty },
+            ],
           })),
-        };
-      }
-    }));
-
-    for (const entry of results) {
-      importedProducts++;
-      if (entry.product.collection) importedCollections.add(entry.product.collection);
-      for (let vi = 0; vi < entry.product.variants.length; vi++) {
-        const expected = entry.product.variants[vi]!;
-        const confirmed = entry.variants[vi]!;
-        importedSkus++;
-        importedInventoryUnits += expected.inventoryQty;
-        catalogHash.update(
-          catalogDigestLine(confirmed.sku, entry.product.handle, confirmed.priceMinor, expected.inventoryQty, confirmed.taxable),
+        },
+        `bench-${options.seed}-product-${product.handle}`,
+      );
+      if (!created.id || !Array.isArray(created.variants) || created.variants.length !== product.variants.length) {
+        throw new Error(
+          `POST /products for ${product.handle} returned invalid id or variant ID count (${created.variants?.length ?? 0} vs expected ${product.variants.length})`,
         );
+      }
+      return { product, productId: created.id };
+    });
+
+    const metafieldEntries = createdBatch
+      .filter(({ product }) => product.material !== "")
+      .map(({ product, productId }) => ({
+        ownerType: "PRODUCT",
+        ownerId: productId,
+        namespace: "custom",
+        key: "material",
+        type: "single_line_text_field",
+        value: product.material,
+      }));
+    for (const chunk of chunkItems(metafieldEntries, MAX_METAFIELDS_PER_BATCH)) {
+      await adminJson("PUT", "/metafields", { metafields: chunk });
+    }
+
+    for (const { product, productId } of createdBatch) {
+      if (product.collection) {
+        const col = collectionsByTitle.get(product.collection);
+        if (col) {
+          col.productIds.push(productId);
+          col.expectedHandles.add(product.handle);
+        }
       }
     }
     batchLatenciesMs.push(performance.now() - batchStart);
   }
 
-  const sendNdjsonBatches = async (lines: readonly string[], entityType: "customer" | "order") => {
-    const batches = chunkLines(lines, options.batchSize);
+  // 3. Persist collection memberships (sequential per collection to honor optimistic expectedVersion locking).
+  await runWithConcurrency([...collectionsByTitle.values()], options.concurrency, async (collection) => {
+    for (const productId of collection.productIds) {
+      const updated = await adminJson<{ id: string; version: number }>(
+        "PUT",
+        `/collections/${encodeURIComponent(collection.id)}/products/${encodeURIComponent(productId)}`,
+        { expectedVersion: collection.version },
+        `bench-${options.seed}-col-member-${collection.handle}-${productId}`,
+      );
+      if (typeof updated.version === "number") {
+        collection.version = updated.version;
+      }
+    }
+  });
+
+  // 4. Verify collections via GET /collections/:id and map persisted memberships back to products.
+  const persistedCollectionByProductHandle = new Map<string, string>();
+  let verifiedCollections = 0;
+  const collectionDetails = await runWithConcurrency([...collectionsByTitle.values()], options.concurrency, async (collection) => {
+    const detail = await adminJson<SavedAdminCollection>("GET", `/collections/${encodeURIComponent(collection.id)}`);
+    return { expected: collection, detail };
+  });
+  for (const { expected, detail } of collectionDetails) {
+    const savedMembers = detail.products ?? [];
+    const savedHandles = new Set(savedMembers.map((member) => member.handle));
+    const countMatches = detail.productsCount === expected.expectedHandles.size;
+    // GET /collections/:id caps returned products at 500 while productsCount holds the exact total.
+    const allListedExpected = savedMembers.every((member) => expected.expectedHandles.has(member.handle));
+    const fullSetVerified = expected.expectedHandles.size <= 500
+      ? expected.expectedHandles.size === savedHandles.size && allListedExpected
+      : countMatches && savedMembers.length === 500 && allListedExpected;
+    if (countMatches && fullSetVerified) {
+      verifiedCollections++;
+      for (const handle of savedHandles) {
+        persistedCollectionByProductHandle.set(handle, detail.title);
+      }
+      if (expected.expectedHandles.size > 500) {
+        for (const handle of expected.expectedHandles) {
+          if (!persistedCollectionByProductHandle.has(handle)) {
+            persistedCollectionByProductHandle.set(handle, detail.title);
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Read back every created product from GET /products?handle=... and hash persisted values with zero source fallbacks.
+  const persistedProducts = await runWithConcurrency(audit.products, options.concurrency, async (product) => {
+    const lookup = await adminJson<{ product: SavedAdminProduct | null }>(
+      "GET",
+      `/products?handle=${encodeURIComponent(product.handle)}`,
+    );
+    if (!lookup.product) {
+      throw new Error(`Persisted readback GET /products?handle=${product.handle} returned null`);
+    }
+    return { expected: product, saved: lookup.product };
+  });
+
+  const catalogHash = createHash("sha256");
+  let importedProducts = 0;
+  let importedSkus = 0;
+  let importedInventoryUnits = 0;
+
+  for (const { expected, saved } of persistedProducts) {
+    if (saved.variants.length !== expected.variants.length) {
+      throw new Error(
+        `Persisted product ${expected.handle} has ${saved.variants.length} variants, expected ${expected.variants.length}`,
+      );
+    }
+    importedProducts++;
+    const savedBySku = new Map(saved.variants.map((variant) => [variant.sku ?? "", variant]));
+    const savedTaxCode = saved.taxCode ?? "";
+    const savedSeoTitle = saved.seo?.title ?? "";
+    const savedSeoDescription = saved.seo?.description ?? "";
+    const savedMaterial = saved.metafields?.find(
+      (mf) => mf.namespace === "custom" && mf.key === "material",
+    )?.value ?? "";
+    const savedCollection = persistedCollectionByProductHandle.get(expected.handle) ?? "";
+
+    for (const expectedVariant of expected.variants) {
+      const savedVariant = savedBySku.get(expectedVariant.sku);
+      if (!savedVariant) {
+        throw new Error(`Persisted product ${expected.handle} is missing variant SKU ${expectedVariant.sku}`);
+      }
+      const savedQty = savedVariant.onHandAtDefault ?? savedVariant.onHand;
+      if (typeof savedQty !== "number") {
+        throw new Error(`Persisted variant ${expectedVariant.sku} has no numeric on-hand inventory level`);
+      }
+      importedSkus++;
+      importedInventoryUnits += savedQty;
+      catalogHash.update(catalogDigestLine({
+        sku: savedVariant.sku ?? "",
+        handle: saved.handle,
+        priceMinor: savedVariant.priceMinor,
+        inventoryQty: savedQty,
+        taxable: savedVariant.taxable,
+        taxCode: savedTaxCode,
+        seoTitle: savedSeoTitle,
+        seoDescription: savedSeoDescription,
+        material: savedMaterial,
+        collection: savedCollection,
+      }));
+    }
+  }
+
+  // 6. Send canonical NDJSON batches, failing closed on any rejected or skipped records.
+  const sendNdjsonBatches = async (lines: readonly string[]) => {
+    const batches = chunkItems(lines, options.batchSize);
     for (const batch of batches) {
       const started = performance.now();
       const response = await fetch(`${base}/import/canonical-ndjson?defaultCurrency=${encodeURIComponent(options.currency)}`, {
@@ -1593,7 +1956,7 @@ async function runLiveImport(
         body: `${batch.join("\n")}\n`,
       });
       if (response.status === 202) {
-        throw new Error(`POST /import/canonical-ndjson returned HTTP 202 (awaiting merchant approval); use an owner key.`);
+        throw new Error("POST /import/canonical-ndjson returned HTTP 202 (awaiting merchant approval); use an owner key.");
       }
       if (!response.ok) {
         const excerpt = (await response.text()).slice(0, 200).trim();
@@ -1601,38 +1964,89 @@ async function runLiveImport(
       }
       const summary = (await response.json()) as {
         accepted: number;
+        created?: number;
+        updated?: number;
+        unchanged?: number;
+        skippedStale?: number;
+        skippedDeleted?: number;
         rejected: number;
         errors?: { line?: number; message?: string }[];
       };
-      if (summary.rejected !== 0 || summary.accepted !== batch.length) {
+      const skippedStale = summary.skippedStale ?? 0;
+      const skippedDeleted = summary.skippedDeleted ?? 0;
+      if (summary.rejected !== 0 || summary.accepted !== batch.length || skippedStale !== 0 || skippedDeleted !== 0) {
         const detail = summary.errors?.[0]?.message ? ` (${summary.errors[0].message})` : "";
         throw new Error(
-          `Canonical NDJSON batch rejected or incomplete: accepted=${summary.accepted}, expected=${batch.length}, rejected=${summary.rejected}${detail}`,
+          `Canonical NDJSON batch rejected, skipped, or incomplete: accepted=${summary.accepted}, expected=${batch.length}, rejected=${summary.rejected}, skippedStale=${skippedStale}, skippedDeleted=${skippedDeleted}${detail}`,
         );
-      }
-      for (const rawLine of batch) {
-        const rec = JSON.parse(rawLine) as Record<string, unknown>;
-        if (entityType === "customer") {
-          importedCustomers++;
-          historyHash.update(historyDigestLine("customer", String(rec.external_id), Number(rec.total_spent_minor ?? 0)));
-        } else {
-          importedOrders++;
-          historyHash.update(historyDigestLine("order", String(rec.external_id), Number(rec.total_minor ?? 0)));
-        }
       }
       batchLatenciesMs.push(performance.now() - started);
     }
   };
 
-  await sendNdjsonBatches(audit.customerLines, "customer");
-  await sendNdjsonBatches(audit.orderLines, "order");
+  await sendNdjsonBatches(audit.customerLines);
+  await sendNdjsonBatches(audit.orderLines);
+
+  // 7. Read back persisted customers and orders from the engine and compute historyChecksum from saved records.
+  const expectedCustomers = audit.customerLines.map((line) => JSON.parse(line) as { email: string });
+  const expectedOrders = audit.orderLines.map((line) => JSON.parse(line) as { external_id: string });
+
+  const persistedCustomers = await runWithConcurrency(expectedCustomers, options.concurrency, async (customer) => {
+    const lookup = await adminJson<{ customer: SavedAdminCustomer | null }>(
+      "GET",
+      `/customers?email=${encodeURIComponent(customer.email)}`,
+    );
+    if (!lookup.customer?.id || lookup.customer.redacted || !lookup.customer.email) {
+      throw new Error(`Persisted readback GET /customers?email=${customer.email} returned missing or redacted customer`);
+    }
+    return lookup.customer;
+  });
+
+  const persistedOrders = await runWithConcurrency(expectedOrders, options.concurrency, async (order) => {
+    const refLookup = await adminJson<{ order: { id: string } | null }>(
+      "GET",
+      `/orders-by-source/${encodeURIComponent(order.external_id)}`,
+    );
+    if (!refLookup.order?.id) {
+      throw new Error(`Persisted readback GET /orders-by-source/${order.external_id} returned null`);
+    }
+    const detail = await adminJson<{ order: SavedAdminOrder | null }>(
+      "GET",
+      `/orders/${encodeURIComponent(refLookup.order.id)}`,
+    );
+    if (!detail.order?.totals) {
+      throw new Error(`Persisted readback GET /orders/${refLookup.order.id} returned no totals`);
+    }
+    return { externalId: order.external_id, saved: detail.order };
+  });
+
+  const historyHash = createHash("sha256");
+  for (const savedCustomer of persistedCustomers) {
+    historyHash.update(
+      customerHistoryDigestLine(
+        savedCustomer.email ?? "",
+        savedCustomer.firstName ?? "",
+        savedCustomer.lastName ?? "",
+      ),
+    );
+  }
+  for (const { externalId, saved } of persistedOrders) {
+    historyHash.update(
+      orderHistoryDigestLine(
+        externalId,
+        saved.currency,
+        String(saved.totals.totalMinor),
+        String(saved.totals.refundedMinor),
+      ),
+    );
+  }
 
   return {
     importedProducts,
     importedSkus,
-    importedCollections: importedCollections.size,
-    importedCustomers,
-    importedOrders,
+    importedCollections: verifiedCollections,
+    importedCustomers: persistedCustomers.length,
+    importedOrders: persistedOrders.length,
     importedInventoryUnits,
     importedCatalogChecksum: catalogHash.digest("hex"),
     importedHistoryChecksum: historyHash.digest("hex"),
@@ -1676,6 +2090,7 @@ export async function runMigrationBenchmark(rawOptions: Partial<BenchmarkOptions
   const silentDrops =
     Math.abs(dataset.expectedSkus - imported.importedSkus) +
     Math.abs(dataset.expectedProducts - imported.importedProducts) +
+    Math.abs(dataset.expectedCollections - imported.importedCollections) +
     Math.abs(dataset.expectedCustomers - imported.importedCustomers) +
     Math.abs(dataset.expectedOrders - imported.importedOrders);
   const errorCount = audit.errors.length + imported.errorCount;
@@ -1684,6 +2099,7 @@ export async function runMigrationBenchmark(rawOptions: Partial<BenchmarkOptions
     silentDrops === 0 &&
     catalogChecksumMatch &&
     historyChecksumMatch &&
+    dataset.expectedCollections === imported.importedCollections &&
     dataset.expectedInventoryUnits === imported.importedInventoryUnits;
 
   const report: BenchmarkReport = {
