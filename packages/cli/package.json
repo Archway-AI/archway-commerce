@@ -22,8 +22,8 @@
   ],
   "dependencies": {
     "@babel/parser": "^8.1.9",
-    "graphql": "17.0.2",
-    "liquidjs": "10.31.0",
+    "graphql": "17.2.0",
+    "liquidjs": "10.31.2",
     "smol-toml": "^1.9.1"
   },
   "scripts": {
