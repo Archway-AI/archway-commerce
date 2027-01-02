@@ -21,7 +21,16 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     for (const url of ["/settings?section=shipping", "/settings/shipping"]) {
       await page.goto(url);
       await expect(page.getByRole("heading", { name: "Shipping and delivery", level: 1 })).toBeVisible();
-      await expect(page.locator("div.max-w-\\[900px\\] section[aria-label] > div h2")).toHaveText(["Shipping", "Additional delivery methods"]);
+      await expect(page.getByRole("main").locator("section[aria-label] > div h2")).toHaveText([
+        "Shipping",
+        "Custom shipping profiles",
+        "Saved packages",
+        "Additional delivery methods",
+        "Archway Shipping (Pre-negotiated USPS, UPS, DHL)",
+        "Carrier tracking and 3PL providers",
+        "Custom fulfillment services",
+        "Routing and markets",
+      ]);
       await expect(page.getByRole("link", { name: /General profile/ })).toHaveAttribute("href", "/settings/shipping/profiles/general");
       await expect(page.getByRole("link", { name: /Pickup in store/ })).toHaveAttribute("href", "/settings/shipping/pickup");
       await expect(page.getByLabel("Zone name")).toHaveCount(0);
@@ -39,8 +48,8 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Zone name").fill(zone);
     await dialog.getByLabel("Countries").fill("us, ca");
-    await expect(dialog.getByRole("button", { name: "Done" })).toHaveAttribute("data-archway-action", "cm.shipping_zone.create");
-    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(dialog.getByRole("button", { name: "Create zone" })).toHaveAttribute("data-archway-action", "cm.shipping_zone.create");
+    await dialog.getByRole("button", { name: "Create zone" }).click();
     const card = page.locator("div.rounded-\\[var\\(--radius-md\\)\\]").filter({ has: page.getByRole("button", { name: `Actions for ${zone}` }) });
     await expect(card).toHaveCount(1);
     await expect(card).toContainText("United States, Canada");
@@ -48,8 +57,8 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     await card.getByRole("button", { name: "Add rate" }).click();
     await dialog.getByLabel("Rate name").fill("Standard");
     await dialog.getByLabel(/^Price/).fill("7.50");
-    await expect(dialog.getByRole("button", { name: "Done" })).toHaveAttribute("data-archway-action", "cm.shipping_rate.create");
-    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(dialog.getByRole("button", { name: "Add rate" })).toHaveAttribute("data-archway-action", "cm.shipping_rate.create");
+    await dialog.getByRole("button", { name: "Add rate" }).click();
     await expect(card).toContainText("$7.50");
 
     await card.getByRole("button", { name: "Actions for Standard" }).click();
@@ -57,8 +66,8 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     await dialog.getByLabel("Conditions").selectOption("weight");
     await dialog.getByLabel(/Minimum weight/).fill("500");
     await dialog.getByLabel(/^Price/).fill("9.25");
-    await expect(dialog.getByRole("button", { name: "Save", exact: true })).toHaveAttribute("data-archway-action", "cm.shipping_rate.update");
-    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "Save rate", exact: true })).toHaveAttribute("data-archway-action", "cm.shipping_rate.update");
+    await dialog.getByRole("button", { name: "Save rate", exact: true }).click();
     await expect(card).toContainText("$9.25");
     await expect(card).toContainText("Item weight: 500 g and over");
     await page.reload();
@@ -84,7 +93,7 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     await page.getByRole("button", { name: "Add pickup option" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Rate name").fill(name);
-    await dialog.getByRole("button", { name: "Done" }).click();
+    await dialog.getByRole("button", { name: "Add pickup option" }).click();
     await expect(page.getByText(name)).toHaveCount(1);
     await page.goto("/settings?section=shipping");
     await expect(page.getByRole("link", { name: /Pickup in store/ })).toContainText("On");
@@ -157,7 +166,7 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
   test("Locations: rows open a detail page; add, rename, fulfillment switch, Discard, Save, deactivate", async ({ page }) => {
     await page.goto("/settings/locations");
     await expect(page.getByRole("heading", { name: "Locations", level: 1 })).toBeVisible();
-    await expect(page.getByText("Status", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Status", { exact: true })).toBeVisible();
     const name = `Dock ${Date.now()}`;
     await page.getByRole("button", { name: "Add location" }).click();
     const dialog = page.getByRole("dialog");
@@ -173,7 +182,7 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     await expect(link).toHaveCount(1);
     await link.click();
     await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible();
-    const field = page.getByLabel("Name", { exact: true });
+    const field = page.getByRole("main").getByLabel("Name", { exact: true });
     await field.fill(`${name} B`);
     await expect(bar(page)).toBeVisible();
     await page.getByRole("button", { name: "Discard" }).click();
@@ -190,7 +199,7 @@ test.describe("Shipping, taxes, locations, brand and storefront filters", () => 
     await save(page).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
-    await expect(page.getByLabel("Name", { exact: true })).toHaveValue(`${name} B`);
+    await expect(page.getByRole("main").getByLabel("Name", { exact: true })).toHaveValue(`${name} B`);
     await expect(page.getByRole("switch", { name: /Fulfill online orders/ })).toHaveAttribute("aria-checked", was === "true" ? "false" : "true");
     await expect(page.getByRole("button", { name: /^Address/ })).toContainText("Montreal");
 

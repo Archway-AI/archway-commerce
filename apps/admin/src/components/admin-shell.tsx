@@ -16,6 +16,7 @@ import { formatInt } from "../lib/format.ts";
 import { titleBarForPath, type AdminNavGroup, type AdminNavIconName, type AdminNavItem } from "../lib/nav.ts";
 import { usePhoneLayout } from "../lib/phone-layout.ts";
 import { markSettingsChoice } from "../lib/settings-focus.ts";
+import { resolveActiveSettingsItem, type SettingsMenuItem } from "../lib/settings-rail.ts";
 
 const CommandSearchDialog = dynamic(() => import("./command-search-dialog.tsx"), { ssr: false });
 
@@ -190,14 +191,23 @@ function AdminShellFrame({
   const [page, setPage] = useState<FramePageState | null>(null);
   const [settingsColumn, setSettingsColumn] = useState<HTMLElement | null>(null);
   const [settingsHref, setSettingsHref] = useState("/settings");
+  const [settingsRailItems, setSettingsRailItems] = useState<readonly SettingsMenuItem[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const searchReturnFocusRef = useRef<HTMLElement | null>(null);
   const signOutForm = useRef<HTMLFormElement>(null);
 
+  const syncSettingsItems = useCallback((next: readonly SettingsMenuItem[]) => {
+    setSettingsRailItems((prev) =>
+      prev.length === next.length && prev.every((item, i) => item.id === next[i]?.id && item.href === next[i]?.href)
+        ? prev
+        : next,
+    );
+  }, []);
+
   const openSearch = useCallback(() => {
     searchReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSearchOpen(true);
-  }, []);
+  }, [setSearchOpen]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -231,12 +241,15 @@ function AdminShellFrame({
   const approvals = pendingApprovalsCount > 0 || settingsItems.some((item) => item.id === "approvals");
   const current = findActiveEntry([...nav], pathname, { homeHref: "/" });
 
+  const activeSettingsId = !settingsIndex ? resolveActiveSettingsItem(settingsRailItems, pathname, section) : undefined;
+  const resolvedSettingsHref = activeSettingsId ? `/settings?selected=${encodeURIComponent(activeSettingsId)}` : settingsHref;
+
   const frameNav: FrameNav = inSettings
     ? {
         kind: "list",
         label: "Settings",
         // On a phone the settings list is a page of its own, so a settings page goes back to it first.
-        back: phone && !settingsIndex ? { label: "Back to Settings", href: settingsHref } : { label: "Back to admin", href: returnHref },
+        back: phone && !settingsIndex ? { label: "Back to Settings", href: resolvedSettingsHref } : { label: "Back to admin", href: returnHref },
         children: <div ref={setSettingsColumn} className="h-full" />,
       }
     : {
@@ -252,7 +265,13 @@ function AdminShellFrame({
       };
 
   return (
-    <FrameSlotsProvider setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore}>
+    <FrameSlotsProvider
+      setPage={setPage}
+      settingsColumn={settingsColumn}
+      setSettingsHref={setSettingsHref}
+      setSettingsItems={syncSettingsItems}
+      isShadowStore={isShadowStore}
+    >
       <AppFrame
         appSlug="commerce"
         appName="Commerce"

@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import { createContext, useContext, useLayoutEffect, type ReactNode } from "react";
+import type { SettingsMenuItem } from "../lib/settings-rail.ts";
 
 export type FrameBack = { label: string; href: string };
 export type FramePageState = { pathname: string; title: string; back: FrameBack | undefined };
@@ -13,6 +14,8 @@ type FrameSlots = {
   settingsColumn: HTMLElement | null;
   /** The settings list as its own page, which a phone goes back to. */
   setSettingsHref: (href: string) => void;
+  /** Active Settings menu items so Back to Settings resolves immediately across sibling layouts. */
+  setSettingsItems?: ((items: readonly SettingsMenuItem[]) => void) | undefined;
   /** True when Console reports the active store is a shadow store. */
   isShadowStore?: boolean | undefined;
 };
