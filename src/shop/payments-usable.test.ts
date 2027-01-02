@@ -29,6 +29,7 @@ const MERCH_ID = "01950000-0000-7000-8000-000000000003";
 
 const NO_ROUTES: PaymentsRouteState = {
   currency: "USD",
+  shopCountry: "US",
   hasAccounts: false,
   primaryProvider: null,
   routes: [],
@@ -368,6 +369,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       env: {},
       routeState: {
         currency: "USD",
+        shopCountry: "US",
         hasAccounts: true,
         primaryProvider: null,
         routes: [candidate({ provider: "braintree", live: false })],
@@ -694,6 +696,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
         env: {},
         routeState: {
           currency: "USD",
+          shopCountry: "US",
           hasAccounts: true,
           primaryProvider: "stripe",
           routes: [candidate({ provider: "braintree", merchantAccountId: btMid, live: false, connected: false })],
@@ -740,10 +743,11 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     const braintreeDeps = { ...baseDeps, braintreePrimary: true, braintreeLive: false, paymentsShop: ORG_ID };
     const btRoute = [candidate({ provider: "braintree", live: false, connected: false, primary: ACCT_ID, primaryProvider: "braintree" })];
     const btWithTax = checkoutPaymentReadiness({
-      orgId: ORG_ID, deps: braintreeDeps, currency: "USD", hasAccounts: true, primaryProvider: "braintree", routes: btRoute, taxMode: "stripe_tax",
+      orgId: ORG_ID, deps: braintreeDeps, currency: "USD", shopCountry: "US", hasAccounts: true, primaryProvider: "braintree", routes: btRoute, taxMode: "stripe_tax",
     });
     assert.equal(btWithTax.usable, false);
     assert.equal(btWithTax.taxBlocked, true);
+    assert.equal(btWithTax.braintreeGeoBlocked, false);
 
     const stripeWithTax = checkoutPaymentReadiness({
       orgId: ORG_ID,
@@ -772,6 +776,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       env: {},
       routeState: {
         currency: "USD",
+        shopCountry: "US",
         hasAccounts: true,
         primaryProvider: "braintree",
         routes: [candidate({ provider: "braintree", live: false, connected: false, primary: ACCT_ID, primaryProvider: "braintree" })],
@@ -779,5 +784,348 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     });
     assert.equal(btTaxView.provider.usable, false);
     assert.ok(btTaxView.provider.problems.some((p) => p.includes("automatic tax is enabled")));
+  });
+
+  test("Braintree readiness matches checkout across shop countries, 3DS policies, fallback rules, and proven 3DS linkage", () => {
+    const btBase = {
+      "payments.primary": "braintree",
+      "braintree.merchantId": "bt-geo-merch",
+      "braintree.merchantAccountId": "bt-geo-acct",
+      "braintree.publicKey": "bt-geo-pub",
+      "braintree.privateKey": "bt-geo-priv_" + randomBytes(6).toString("hex"),
+      "braintree.environment": "sandbox",
+    };
+    const btRoute = (currency: string | null = null) => [
+      candidate({
+        provider: "braintree",
+        live: false,
+        connected: false,
+        currency,
+        primary: ACCT_ID,
+        primaryProvider: "braintree",
+      }),
+    ];
+    const methodEnabled = (view: ReturnType<typeof buildPaymentsView>, id: string) =>
+      view.methods.find((m) => m.id === id)?.enabled;
+
+    // US shop: off/sca_only enable cards + PayPal + Venmo; required blocks cards while keeping wallets enabled.
+    for (const policy of ["off", "sca_only"] as const) {
+      const settings = expandSettings({ ...btBase, "braintree.threeDSecure": policy });
+      const view = buildPaymentsView({
+        orgId: ORG_ID,
+        settings,
+        env: {},
+        routeState: { currency: "USD", shopCountry: "US", hasAccounts: true, primaryProvider: "braintree", routes: btRoute("USD") },
+      });
+      assert.equal(view.shopCountry, "US");
+      assert.equal(view.provider.usable, true, `US ${policy}`);
+      assert.deepEqual(view.provider.problems, []);
+      assert.equal(methodEnabled(view, "braintree"), true, `US ${policy} cards`);
+      assert.equal(methodEnabled(view, "paypal"), true, `US ${policy} paypal`);
+      assert.equal(methodEnabled(view, "venmo"), true, `US ${policy} venmo`);
+      assertNoLeaks(view, [btBase["braintree.privateKey"], ACCT_ID, MERCH_ID]);
+    }
+    {
+      const settings = expandSettings({ ...btBase, "braintree.threeDSecure": "required" });
+      const view = buildPaymentsView({
+        orgId: ORG_ID,
+        settings,
+        env: {},
+        routeState: { currency: "USD", shopCountry: "US", hasAccounts: true, primaryProvider: "braintree", routes: btRoute("USD") },
+      });
+      assert.equal(view.shopCountry, "US");
+      assert.equal(view.provider.usable, true, "US required keeps wallets usable");
+      assert.equal(methodEnabled(view, "braintree"), false, "US required blocks Braintree cards");
+      assert.equal(methodEnabled(view, "paypal"), true, "US required keeps PayPal enabled");
+      assert.equal(methodEnabled(view, "venmo"), true, "US required keeps Venmo enabled");
+      assert.ok(view.provider.problems.some((p) => /card payments are blocked/i.test(p) && /required/i.test(p)));
+      assert.match(view.methods.find((m) => m.id === "braintree")!.detail, /Cards are blocked.*required.*without proven 3DS linkage/i);
+    }
+
+    // CA shop: off/sca_only enable cards + PayPal (no Venmo in CAD/CA); required blocks cards while keeping PayPal enabled.
+    for (const policy of ["off", "sca_only"] as const) {
+      const settings = expandSettings({ ...btBase, "braintree.threeDSecure": policy });
+      const view = buildPaymentsView({
+        orgId: ORG_ID,
+        settings,
+        env: {},
+        routeState: { currency: "CAD", shopCountry: "CA", hasAccounts: true, primaryProvider: "braintree", routes: btRoute("CAD") },
+      });
+      assert.equal(view.shopCountry, "CA");
+      assert.equal(view.provider.usable, true, `CA ${policy}`);
+      assert.deepEqual(view.provider.problems, []);
+      assert.equal(methodEnabled(view, "braintree"), true, `CA ${policy} cards`);
+      assert.equal(methodEnabled(view, "paypal"), true, `CA ${policy} paypal`);
+      assert.equal(methodEnabled(view, "venmo"), false, `CA ${policy} venmo`);
+    }
+    {
+      const settings = expandSettings({ ...btBase, "braintree.threeDSecure": "required" });
+      const view = buildPaymentsView({
+        orgId: ORG_ID,
+        settings,
+        env: {},
+        routeState: { currency: "CAD", shopCountry: "CA", hasAccounts: true, primaryProvider: "braintree", routes: btRoute("CAD") },
+      });
+      assert.equal(view.shopCountry, "CA");
+      assert.equal(view.provider.usable, true, "CA required keeps PayPal wallet usable");
+      assert.equal(methodEnabled(view, "braintree"), false, "CA required blocks Braintree cards");
+      assert.equal(methodEnabled(view, "paypal"), true, "CA required keeps PayPal enabled");
+      assert.equal(methodEnabled(view, "venmo"), false, "CA required keeps Venmo disabled");
+      assert.ok(view.provider.problems.some((p) => /card payments are blocked/i.test(p)));
+    }
+
+    // AU, DE, GB, and missing/blank/unknown shop countries fail closed across off, sca_only, and required.
+    for (const scenario of [
+      { shopCountry: "AU", currency: "AUD", expectedCountry: "AU" },
+      { shopCountry: "AU", currency: "USD", expectedCountry: "AU" },
+      { shopCountry: "DE", currency: "EUR", expectedCountry: "DE" },
+      { shopCountry: "DE", currency: "USD", expectedCountry: "DE" },
+      { shopCountry: "GB", currency: "GBP", expectedCountry: "GB" },
+      { shopCountry: "", currency: "USD", expectedCountry: null },
+      { shopCountry: "   ", currency: "USD", expectedCountry: null },
+      { shopCountry: null, currency: "USD", expectedCountry: null },
+      { shopCountry: undefined, currency: "USD", expectedCountry: null },
+      { shopCountry: "XX", currency: "USD", expectedCountry: "XX" },
+    ]) {
+      for (const policy of ["off", "sca_only", "required"] as const) {
+        const settings = expandSettings({ ...btBase, "braintree.threeDSecure": policy });
+        const view = buildPaymentsView({
+          orgId: ORG_ID,
+          settings,
+          env: {},
+          routeState: {
+            currency: scenario.currency,
+            ...(scenario.shopCountry !== undefined ? { shopCountry: scenario.shopCountry } : {}),
+            hasAccounts: true,
+            primaryProvider: "braintree",
+            routes: btRoute(scenario.currency),
+          },
+        });
+        const label = `${String(scenario.shopCountry)}/${scenario.currency}/${policy}`;
+        assert.equal(view.shopCountry, scenario.expectedCountry, label);
+        assert.equal(view.provider.usable, false, `${label} must not be usable`);
+        assert.equal(methodEnabled(view, "braintree"), false, `${label} cards disabled`);
+        assert.equal(methodEnabled(view, "paypal"), false, `${label} paypal disabled`);
+        assert.equal(methodEnabled(view, "venmo"), false, `${label} venmo disabled`);
+        assert.ok(
+          view.provider.problems.some((p) => /US or CA/i.test(p) && /3DS linkage is unproven/i.test(p)),
+          `${label} problems: ${JSON.stringify(view.provider.problems)}`,
+        );
+        assertNoLeaks(view, [btBase["braintree.privateKey"], ACCT_ID, MERCH_ID]);
+      }
+    }
+
+    // AU Braintree primary with an active Stripe fallback routing rule stays usable via fallback while Braintree methods stay disabled.
+    const stripeSk = "sk_test_" + randomBytes(12).toString("hex");
+    const stripePk = "pk_test_" + randomBytes(12).toString("hex");
+    const multiSettings = expandSettings({
+      ...btBase,
+      "braintree.threeDSecure": "sca_only",
+      "stripe.secretKey": stripeSk,
+      "stripe.publishableKey": stripePk,
+    });
+    const BT_MID = "01950000-0000-7000-8000-000000000040";
+    const STRIPE_MID = "01950000-0000-7000-8000-000000000041";
+    const multiRoutes: CheckoutCandidate[] = [
+      candidate({
+        provider: "braintree",
+        accountId: ACCT_ID,
+        merchantAccountId: BT_MID,
+        live: false,
+        connected: false,
+        primary: ACCT_ID,
+        primaryProvider: "braintree",
+      }),
+      candidate({
+        provider: "stripe",
+        accountId: "01950000-0000-7000-8000-000000000042",
+        merchantAccountId: STRIPE_MID,
+        live: false,
+        connected: true,
+        primary: ACCT_ID,
+        primaryProvider: "braintree",
+      }),
+    ];
+    const auWithStripeFallback = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: multiSettings,
+      env: {},
+      routeState: {
+        currency: "AUD",
+        shopCountry: "AU",
+        hasAccounts: true,
+        primaryProvider: "braintree",
+        routes: multiRoutes,
+        rules: [{ primary: BT_MID, fallbacks: [STRIPE_MID] }],
+      },
+    });
+    assert.equal(auWithStripeFallback.provider.usable, true);
+    assert.equal(methodEnabled(auWithStripeFallback, "braintree"), false);
+    assert.equal(methodEnabled(auWithStripeFallback, "paypal"), false);
+    assert.equal(methodEnabled(auWithStripeFallback, "venmo"), false);
+    assert.ok(auWithStripeFallback.provider.problems.some((p) => /fall back/i.test(p) && /AU/.test(p)));
+    assertNoLeaks(auWithStripeFallback, [stripeSk, stripePk, btBase["braintree.privateKey"], BT_MID, STRIPE_MID]);
+
+    // AU Braintree primary with a Braintree-only rule (no Stripe fallback) stays unusable.
+    const auBraintreeOnlyRule = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: multiSettings,
+      env: {},
+      routeState: {
+        currency: "AUD",
+        shopCountry: "AU",
+        hasAccounts: true,
+        primaryProvider: "braintree",
+        routes: multiRoutes,
+        rules: [{ primary: BT_MID, fallbacks: [] }],
+      },
+    });
+    assert.equal(auBraintreeOnlyRule.provider.usable, false);
+    assert.equal(methodEnabled(auBraintreeOnlyRule, "braintree"), false);
+    assert.equal(methodEnabled(auBraintreeOnlyRule, "paypal"), false);
+
+    // AU Stripe primary without a Stripe route cannot rely on an unproven Braintree rule target.
+    const stripeOnlyWithAuBtRule = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: expandSettings({
+        "stripe.secretKey": stripeSk,
+        "stripe.publishableKey": stripePk,
+        "braintree.merchantId": btBase["braintree.merchantId"],
+        "braintree.merchantAccountId": btBase["braintree.merchantAccountId"],
+        "braintree.publicKey": btBase["braintree.publicKey"],
+        "braintree.privateKey": btBase["braintree.privateKey"],
+        "braintree.environment": "sandbox",
+      }),
+      env: {},
+      routeState: {
+        currency: "AUD",
+        shopCountry: "AU",
+        hasAccounts: true,
+        primaryProvider: "stripe",
+        routes: [multiRoutes[0]!],
+        rules: [{ primary: BT_MID, fallbacks: [] }],
+      },
+    });
+    assert.equal(stripeOnlyWithAuBtRule.provider.usable, false);
+
+    // Proven 3DS linkage via registered gateway enables non-US/CA under sca_only/required (not off) and mirrors cardPolicy.
+    const challengeOrigin = "https://3ds.example.net";
+    const checkoutOrigin = "https://shop.example.org";
+    const secret = "s".repeat(32);
+    const provenRoute = candidate({
+      provider: "braintree",
+      accountId: ACCT_ID,
+      merchantAccountId: MERCH_ID,
+      live: false,
+      connected: false,
+      primary: ACCT_ID,
+      primaryProvider: "braintree",
+    });
+    const provenGateway = {
+      route: {
+        orgId: ORG_ID,
+        paymentProvider: "braintree" as const,
+        accountId: ACCT_ID,
+        merchantAccountId: MERCH_ID,
+        live: false,
+      },
+      threeDSecureLinkageProven: true,
+      verifyChallenge: async () => true,
+    };
+    const baseDeps = checkoutDepsFor(
+      { ARCHWAY_3DS_CHALLENGE_ORIGIN: challengeOrigin, ARCHWAY_3DS_GRANT_SECRET: secret },
+      expandSettings({ ...btBase, "urls.checkoutUrl": checkoutOrigin }),
+      paymentsFromSettings(expandSettings(btBase), {}, [], ORG_ID),
+    );
+    const provenDeps = (policy: "off" | "sca_only" | "required", withChallenge = true) => ({
+      ...baseDeps,
+      braintreePrimary: true,
+      braintreeLive: false,
+      braintreeThreeDSecure: policy,
+      challengeOrigin: withChallenge ? challengeOrigin : undefined,
+      threeDSecureSecret: withChallenge ? secret : undefined,
+      paymentsShop: ORG_ID,
+      registry: () => new Map([[MERCH_ID, provenGateway]]) as never,
+    });
+
+    const auProvenOff = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("off"), currency: "AUD", shopCountry: "AU",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(auProvenOff.usable, false);
+    assert.equal(auProvenOff.braintreeGeoBlocked, true);
+    assert.equal(auProvenOff.braintreeCardsBlocked, true);
+
+    const auProvenSca = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("sca_only", false), currency: "AUD", shopCountry: "AU",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(auProvenSca.usable, true);
+    assert.equal(auProvenSca.braintreeGeoBlocked, false);
+    assert.equal(auProvenSca.braintreeCardsBlocked, false);
+    assert.equal(auProvenSca.braintree3dsLinkageProven, true);
+
+    const auProvenReqWithChallenge = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("required", true), currency: "AUD", shopCountry: "AU",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(auProvenReqWithChallenge.usable, true);
+    assert.equal(auProvenReqWithChallenge.braintreeCardsBlocked, false);
+
+    const auProvenReqMissingChallenge = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("required", false), currency: "AUD", shopCountry: "AU",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(auProvenReqMissingChallenge.usable, true);
+    assert.equal(auProvenReqMissingChallenge.braintreeGeoBlocked, false);
+    assert.equal(auProvenReqMissingChallenge.braintreeCardsBlocked, true);
+
+    const deProvenScaWithChallenge = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("sca_only", true), currency: "EUR", shopCountry: "DE",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(deProvenScaWithChallenge.usable, true);
+    assert.equal(deProvenScaWithChallenge.braintreeGeoBlocked, false);
+    assert.equal(deProvenScaWithChallenge.braintreeCardsBlocked, false);
+
+    const deProvenScaNoChallenge = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("sca_only", false), currency: "EUR", shopCountry: "DE",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(deProvenScaNoChallenge.usable, true);
+    assert.equal(deProvenScaNoChallenge.braintreeCardsBlocked, true);
+
+    const usProvenReqWithChallenge = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: provenDeps("required", true), currency: "USD", shopCountry: "US",
+      hasAccounts: true, primaryProvider: "braintree", routes: [provenRoute],
+    });
+    assert.equal(usProvenReqWithChallenge.usable, true);
+    assert.equal(usProvenReqWithChallenge.braintreeCardsBlocked, false);
+
+    // hasFollowableCheckoutRule respects ineligibleAccountIds when a Braintree target is excluded.
+    assert.equal(
+      hasFollowableCheckoutRule(
+        multiRoutes,
+        [{ primary: BT_MID, fallbacks: [] }],
+        { braintree: false },
+        false,
+        undefined,
+        undefined,
+        new Set([BT_MID]),
+      ),
+      false,
+    );
+    assert.equal(
+      hasFollowableCheckoutRule(
+        multiRoutes,
+        [{ primary: BT_MID, fallbacks: [STRIPE_MID] }],
+        { braintree: false, stripe: false },
+        false,
+        undefined,
+        undefined,
+        new Set([BT_MID]),
+      ),
+      true,
+    );
   });
 });

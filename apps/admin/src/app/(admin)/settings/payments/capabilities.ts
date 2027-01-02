@@ -82,7 +82,11 @@ export const PROVIDER_CAPABILITY_ROWS: readonly CapabilityRow[] = [
 ];
 
 export type PaymentCapabilityNotice = {
-  id: "non-stripe-with-stripe-tax" | "non-stripe-checkout-scope" | "stripe-combination-limits";
+  id:
+    | "non-stripe-with-stripe-tax"
+    | "non-stripe-checkout-scope"
+    | "braintree-cards-blocked"
+    | "stripe-combination-limits";
   tone: "warning" | "info";
   title: string;
   message: string;
@@ -293,13 +297,14 @@ export function validatePaymentsViewConfiguration({
     taxMode === "stripe_tax" || (payments.provider.problems ?? []).some((problem) => /automatic tax is enabled/i.test(problem))
       ? "stripe_tax"
       : taxMode;
+  const resolvedShopCountry = shopCountry !== undefined ? shopCountry : (payments.shopCountry ?? null);
 
   return validatePaymentConfiguration({
     primaryProvider: payments.provider.connected ? primary : null,
     enabledProviders,
     routingProviders: routingTargets.map((t) => t.paymentProvider),
     taxMode: effectiveTaxMode,
-    ...(shopCountry !== undefined ? { shopCountry } : {}),
+    shopCountry: resolvedShopCountry,
     ...(shippingCountry !== undefined ? { shippingCountry } : {}),
     ...(enabledFeatures ? { enabledFeatures } : {}),
     ...(require3dsLinkage !== undefined ? { require3dsLinkage } : {}),
@@ -360,6 +365,23 @@ export function paymentCapabilityNotices({
           "PayPal and Braintree process conventional fixed-price checkouts only (no Stripe Tax, gift cards, store credit, subscriptions, preorders, or agent checkout), and shippable orders require a delivery address on the cart before payment.",
       });
     }
+  }
+
+  const braintreeCardMethod = payments.methods.find((m) => m.id === "braintree");
+  if (
+    primary === "braintree" &&
+    payments.provider.connected &&
+    payments.provider.usable &&
+    braintreeCardMethod &&
+    !braintreeCardMethod.enabled
+  ) {
+    notices.push({
+      id: "braintree-cards-blocked",
+      tone: "warning",
+      title: "Braintree card payments blocked",
+      message:
+        "Cards through Braintree are disabled under the current 3D Secure 2 policy without proven 3DS linkage. Eligible Braintree wallets remain available at checkout; use Stripe for 3DS card payments.",
+    });
   }
 
   if (stripeConfigured) {

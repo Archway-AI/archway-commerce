@@ -1,10 +1,12 @@
 // One shared rule for whether a shop can take a checkout payment now, used by checkout (core.ts, start.ts)
-// and GET /payments (shop/payments-admin.ts). Market limits (US/CA) and cart-specific requirements depend on
-// the buyer or cart and are intentionally outside shop-level usability.
+// and GET /payments (shop/payments-admin.ts). Buyer destination and cart-specific requirements depend on
+// the buyer or cart; store-level country and Braintree 3DS eligibility are enforced here so Admin matches checkout.
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { selectRoute } from "../payments/accounts.ts";
+import { BRAINTREE_SDK_3DS_LINKAGE_PROVEN } from "../payments/braintree-sdk.ts";
 import type { PaymentProviderId, Route } from "../payments/port.ts";
+import { evaluateBraintreeCardPolicy, isBraintreeUnproven3dsCountry, isolatedOrigin } from "./braintree-3ds.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { eligibleRoutingAccountIds, type CheckoutCandidate, type CheckoutRule } from "./routing.ts";
 
@@ -154,6 +156,80 @@ export function stripeRouteBindingValid(
 
 export type CheckoutRuleTarget = Pick<CheckoutRule, "primary" | "fallbacks">;
 
+type BraintreeGatewayLike = {
+  route: Route;
+  threeDSecureLinkageProven?: boolean;
+  verifyChallenge?: unknown;
+};
+
+function findRegisteredBraintreeGateway(
+  orgId: string,
+  deps: Pick<CheckoutDeps, "registry">,
+  candidate: Pick<CheckoutCandidate, "accountId" | "merchantAccountId" | "live">,
+): BraintreeGatewayLike | undefined {
+  if (!deps.registry) return undefined;
+  try {
+    const gateway = deps.registry(orgId).get(candidate.merchantAccountId) as BraintreeGatewayLike | undefined;
+    if (
+      gateway &&
+      gateway.route.paymentProvider === "braintree" &&
+      gateway.route.orgId === orgId &&
+      gateway.route.accountId === candidate.accountId &&
+      gateway.route.merchantAccountId === candidate.merchantAccountId &&
+      gateway.route.live === candidate.live
+    ) {
+      return gateway;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function braintreeRoute3dsState(
+  orgId: string,
+  deps: Pick<CheckoutDeps, "registry">,
+  candidate: Pick<CheckoutCandidate, "accountId" | "merchantAccountId" | "live">,
+): { proven: boolean; canVerifyChallenge: boolean } {
+  if (BRAINTREE_SDK_3DS_LINKAGE_PROVEN) return { proven: true, canVerifyChallenge: true };
+  const gateway = findRegisteredBraintreeGateway(orgId, deps, candidate);
+  if (!gateway || gateway.threeDSecureLinkageProven !== true) {
+    return { proven: false, canVerifyChallenge: false };
+  }
+  return { proven: true, canVerifyChallenge: Boolean(gateway.verifyChallenge) };
+}
+
+function followableRuleTargets(
+  routes: readonly CheckoutCandidate[],
+  rules: readonly CheckoutRuleTarget[],
+  modes: Partial<Record<PaymentProviderId, boolean>>,
+  live: boolean,
+  stripeAccount?: string,
+  stripeLiveAllowed?: () => boolean,
+  ineligibleAccountIds?: ReadonlySet<string>,
+): CheckoutCandidate[] {
+  if (rules.length === 0) return [];
+  const { active, eligible } = eligibleRoutingAccountIds(routes, modes, live, ineligibleAccountIds);
+  const byId = new Map(routes.map((r) => [r.merchantAccountId, r]));
+  const usableTarget = (merchantAccountId: string): CheckoutCandidate | undefined => {
+    if (!eligible.has(merchantAccountId)) return undefined;
+    const route = byId.get(merchantAccountId);
+    if (!route) return undefined;
+    if (route.provider === "stripe") {
+      if (live && !(stripeLiveAllowed?.() ?? false)) return undefined;
+      return (route.stripeAccount ?? undefined) === stripeAccount ? route : undefined;
+    }
+    return route;
+  };
+  const matched: CheckoutCandidate[] = [];
+  for (const rule of rules) {
+    const targets = active.has(rule.primary) ? [rule.primary, ...rule.fallbacks] : [rule.primary];
+    const first = targets.map(usableTarget).find((r): r is CheckoutCandidate => r !== undefined);
+    if (first) matched.push(first);
+  }
+  return matched;
+}
+
 /**
  * Whether at least one active checkout rule has a target (or fallback, when its primary is active)
  * that checkoutRoute could follow in this mode, without mutating routingHealth.
@@ -165,30 +241,28 @@ export function hasFollowableCheckoutRule(
   live: boolean,
   stripeAccount?: string,
   stripeLiveAllowed?: () => boolean,
+  ineligibleAccountIds?: ReadonlySet<string>,
 ): boolean {
-  if (rules.length === 0) return false;
-  const { active, eligible } = eligibleRoutingAccountIds(routes, modes, live);
-  const byId = new Map(routes.map((r) => [r.merchantAccountId, r]));
-  const canUse = (merchantAccountId: string) => {
-    if (!eligible.has(merchantAccountId)) return false;
-    const route = byId.get(merchantAccountId);
-    if (!route) return false;
-    if (route.provider === "stripe") {
-      if (live && !(stripeLiveAllowed?.() ?? false)) return false;
-      return (route.stripeAccount ?? undefined) === stripeAccount;
-    }
-    return true;
-  };
-  return rules.some((rule) => {
-    const targets = active.has(rule.primary) ? [rule.primary, ...rule.fallbacks] : [rule.primary];
-    return targets.some(canUse);
-  });
+  return (
+    followableRuleTargets(routes, rules, modes, live, stripeAccount, stripeLiveAllowed, ineligibleAccountIds).length > 0
+  );
 }
 
 export type CheckoutReadinessInput = {
   orgId: string;
-  deps: CheckoutPaymentDeps & Pick<CheckoutDeps, "stripeLivemode" | "stripeAccount" | "stripeLiveAllowed">;
+  deps: CheckoutPaymentDeps &
+    Pick<
+      CheckoutDeps,
+      | "stripeLivemode"
+      | "stripeAccount"
+      | "stripeLiveAllowed"
+      | "braintreeThreeDSecure"
+      | "challengeOrigin"
+      | "threeDSecureSecret"
+    > &
+    Partial<Pick<CheckoutDeps, "checkoutOrigin" | "tag">>;
   currency: string;
+  shopCountry?: string | null;
   hasAccounts: boolean;
   primaryProvider: string | null;
   routes: readonly CheckoutCandidate[];
@@ -203,14 +277,19 @@ export type CheckoutReadinessResult = {
   liveBlocked: boolean;
   routeOk: boolean;
   taxBlocked: boolean;
+  braintreeGeoBlocked: boolean;
+  braintreeCardsBlocked: boolean;
+  braintreeRouteUsable: boolean;
+  braintree3dsLinkageProven: boolean;
 };
 
 /**
  * Evaluates shop-level checkout payment readiness using the exact same configuration, live-gate,
- * default-route, tax-mode, and routing-rule eligibility rules as checkout/core.ts, checkout/start.ts, and checkout/routing.ts.
+ * default-route, tax-mode, Braintree geographic/3DS, and routing-rule eligibility rules as
+ * checkout/core.ts, checkout/start.ts, checkout/braintree-3ds.ts, and checkout/routing.ts.
  */
 export function checkoutPaymentReadiness(input: CheckoutReadinessInput): CheckoutReadinessResult {
-  const { orgId, deps, currency, hasAccounts, primaryProvider, routes, rules = [], taxMode } = input;
+  const { orgId, deps, currency, shopCountry, hasAccounts, primaryProvider, routes, rules = [], taxMode } = input;
   const provider = checkoutPrimaryProvider(deps);
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const configured = isCheckoutPaymentConfigured(deps, adyen);
@@ -226,8 +305,12 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
             : Boolean(deps.stripeLivemode);
   const liveBlocked = provider === "stripe" && live && !(deps.stripeLiveAllowed?.() ?? false);
   const taxActive = Boolean(taxMode && taxMode !== "none");
+  const normalizedShopCountry = shopCountry?.trim().toUpperCase() || null;
+  const shopUsOrCa = isBraintreeUnproven3dsCountry(normalizedShopCountry);
+  const braintreePolicy = deps.braintreeThreeDSecure ?? "off";
 
   let defaultRouteOk = true;
+  let selectedBraintreeRoute: Route | undefined;
   if (provider === "stripe") {
     if (hasAccounts) {
       if (!isPrimaryProviderAllowed("stripe", primaryProvider, false)) {
@@ -242,28 +325,130 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
     if (!isPrimaryProviderAllowed(provider, primaryProvider, hostedCard)) {
       defaultRouteOk = false;
     } else {
-      defaultRouteOk = Boolean(selectCandidateRoute(routes, orgId, provider, live, currency));
+      const selected = selectCandidateRoute(routes, orgId, provider, live, currency);
+      if (provider === "braintree") selectedBraintreeRoute = selected;
+      defaultRouteOk = Boolean(selected);
     }
   }
 
-  const modes = checkoutProviderModes(deps, adyen);
-  const followableRule = hasFollowableCheckoutRule(
+  const defaultBraintree3ds = selectedBraintreeRoute
+    ? braintreeRoute3dsState(orgId, deps, selectedBraintreeRoute)
+    : { proven: BRAINTREE_SDK_3DS_LINKAGE_PROVEN, canVerifyChallenge: BRAINTREE_SDK_3DS_LINKAGE_PROVEN };
+  const defaultBraintreeGeoEligible = shopUsOrCa || (braintreePolicy !== "off" && defaultBraintree3ds.proven);
+
+  const rawModes = checkoutProviderModes(deps, adyen);
+  const modes: Partial<Record<PaymentProviderId, boolean>> = taxActive
+    ? { stripe: rawModes.stripe }
+    : { ...rawModes };
+  let ineligibleBraintreeIds: Set<string> | undefined;
+  if (!shopUsOrCa && modes.braintree !== undefined) {
+    if (braintreePolicy === "off") {
+      delete modes.braintree;
+    } else {
+      let anyProvenBraintree = false;
+      for (const candidate of routes) {
+        if (
+          candidate.provider !== "braintree" ||
+          candidate.live !== live ||
+          candidate.retired ||
+          !candidate.accepting ||
+          !candidate.active
+        ) {
+          continue;
+        }
+        if (braintreeRoute3dsState(orgId, deps, candidate).proven) {
+          anyProvenBraintree = true;
+        } else {
+          (ineligibleBraintreeIds ??= new Set()).add(candidate.merchantAccountId);
+        }
+      }
+      if (!anyProvenBraintree) delete modes.braintree;
+    }
+  }
+
+  const ruleTargets = followableRuleTargets(
     routes,
     rules,
-    taxActive ? { stripe: modes.stripe } : modes,
+    modes,
     live,
     deps.stripeAccount,
     deps.stripeLiveAllowed,
+    ineligibleBraintreeIds,
   );
+  const followableRule = ruleTargets.length > 0;
+  const followableBraintreeTargets = ruleTargets.filter((r) => r.provider === "braintree");
+
   const taxBlocked = taxActive && provider !== "stripe" && !followableRule;
+  const braintreeGeoBlocked = provider === "braintree" && !defaultBraintreeGeoEligible && !followableRule;
   const routeOk = defaultRouteOk || followableRule;
+  const usable = configured && !liveBlocked && !taxBlocked && !braintreeGeoBlocked && routeOk;
+
+  const eligibleBraintreeCandidates: Pick<CheckoutCandidate, "accountId" | "merchantAccountId" | "live">[] = [];
+  if (provider === "braintree" && configured && !liveBlocked && !taxActive) {
+    if (selectedBraintreeRoute && defaultBraintreeGeoEligible) {
+      eligibleBraintreeCandidates.push(selectedBraintreeRoute);
+    }
+    for (const target of followableBraintreeTargets) {
+      eligibleBraintreeCandidates.push(target);
+    }
+  }
+  const braintreeRouteUsable = eligibleBraintreeCandidates.length > 0;
+  const braintree3dsLinkageProven =
+    provider === "braintree"
+      ? eligibleBraintreeCandidates.length > 0
+        ? eligibleBraintreeCandidates.some((c) => braintreeRoute3dsState(orgId, deps, c).proven)
+        : defaultBraintree3ds.proven
+      : false;
+
+  let braintreeCardsBlocked = false;
+  if (provider === "braintree") {
+    const canCandidateAcceptCards = (
+      state: { proven: boolean; canVerifyChallenge: boolean },
+      candidateLive: boolean,
+    ) => {
+      const candidateChallengeOrigin =
+        state.proven &&
+        state.canVerifyChallenge &&
+        deps.threeDSecureSecret &&
+        deps.checkoutOrigin &&
+        deps.tag
+          ? isolatedOrigin(
+              { challengeOrigin: deps.challengeOrigin, checkoutOrigin: deps.checkoutOrigin, tag: deps.tag },
+              candidateLive,
+            )
+          : undefined;
+      return !evaluateBraintreeCardPolicy({
+        policy: braintreePolicy,
+        geography: {
+          shopCountry: normalizedShopCountry,
+          shippingCountry: normalizedShopCountry,
+          currency,
+        },
+        threeDSecureLinkageProven: state.proven,
+        challengeOrigin: candidateChallengeOrigin,
+      }).blocked;
+    };
+    if (braintreeGeoBlocked) {
+      braintreeCardsBlocked = true;
+    } else if (braintreeRouteUsable) {
+      braintreeCardsBlocked = !eligibleBraintreeCandidates.some((candidate) =>
+        canCandidateAcceptCards(braintreeRoute3dsState(orgId, deps, candidate), candidate.live),
+      );
+    } else {
+      braintreeCardsBlocked = !canCandidateAcceptCards(defaultBraintree3ds, live);
+    }
+  }
 
   return {
-    usable: configured && !liveBlocked && !taxBlocked && routeOk,
+    usable,
     provider,
     configured,
     liveBlocked,
     routeOk,
     taxBlocked,
+    braintreeGeoBlocked,
+    braintreeCardsBlocked,
+    braintreeRouteUsable,
+    braintree3dsLinkageProven,
   };
 }

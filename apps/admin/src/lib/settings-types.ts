@@ -188,6 +188,7 @@ export type PaymentsView = {
   paypalConnect?: PayPalConnectSummary;
   connect?: import("./engine-types.ts").StripeConnectSummary;
   experimentalAdaptersEnabled?: boolean;
+  shopCountry?: string | null;
   provider: { id?: string; name: string; connected: boolean; mode: "test" | "live" | null; livePaymentsAllowed: boolean; usable: boolean; problems?: string[] };
   methods: { id: string; name: string; enabled: boolean; detail: string }[];
   capture: { method: CaptureMethod; options: CaptureMethod[]; detail: string };
