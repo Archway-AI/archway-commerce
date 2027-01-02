@@ -22,7 +22,7 @@ Status words: **exact** means the whole response matches (cursors by type only, 
 | `getBlog` | `operations/blogs` | Blog page; article page (for the blog's article list) | 3 (`news` with 50 and with 2 articles, unknown blog) | exact |
 | `getBlogArticle` | `operations/blogs` | Article page | 5 (three articles, unknown article, unknown blog) | exact |
 | `getPage` | `operations/pages` | `/pages/[handle]` | 3 (`about` which does not exist on mock.shop, `contact`, `liquid`) | exact |
-| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact |
+| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact with policy-body allowance (`withPolicyBodyAllowance` in `conformance/run.ts`: four named sanitizer differences in `body`; titles, handles, urls, and ids match exactly) |
 | `getCollection` | `operations/collections` | `/collections/[handle]`, markdown view | 4 (`men` twice, the second recorded at `2026-07` and identical to the first; `women`; unknown handle) | exact |
 | `getCollections` | `operations/collections` | `/collections/[handle]` static params, `llms.txt` | 1 | exact |
 | `getCollectionsWithFeaturedImage` | `operations/collections` | `/collections` | 1 | exact |
@@ -88,6 +88,62 @@ Verified in `src/catalog` against the Storefront contract:
 - A hyphenated search word (`t-shirt`) stays one word.
 - `scripts/seed-mockshop.ts` skips a recommendations fixture whose product does not exist.
 
+## Public reference suite, release gate and evidence
+
+What anyone can run from a clean clone, with no server, no database, no network and no private recordings:
+
+```sh
+node conformance/reference/run.ts --report /tmp/reference.json
+node --test conformance/lib/evidence.test.ts conformance/reference/run.test.ts
+```
+
+`conformance/reference/cases/` holds 3 cases (20 steps), authored by Archway from public documentation shapes (each file's `source` says which; `PROVENANCE.md` group G6b). Each step calls this repository's own code and compares a subset of the answer:
+
+| Case | Steps | Code it runs | Asserts |
+|---|---:|---|---|
+| `cart-discount-gift-card-tender` | 3 | `priceRequest` (`src/pricing/engine.ts`, the Wasm engine) | a 10% order code (6800 of items, 680 off, 500 shipping, 6620 total); two gift cards pay in order after discount and shipping (2000, then 4620, 5380 left on the second), one card part-pays (3620 payable), a gift card that is itself for sale is neither discounted nor paid for by a gift card |
+| `partial-fulfillment-refund-quantities` | 9 | `planReservation` (`src/fulfillment/allocation.ts`), `shareMinor` (`src/money/money.ts`), `allocateRefund` (`src/pricing/engine.ts`) | stock split over two locations (two parcels), a short unit, a whole serve from a later location; a refund by quantity (1 of 2 units of a 4500 line is 2250, rounding down); the refund paid back to the funding payment, the left-over never dropped, an order-edit credit going back to the payment that paid the edit |
+| `webhook-envelope-hmac` | 8 | `signBody` (`src/webhooks/outbox.ts`), `deliveryHeaders` (`src/events/webhooks.ts`), `buildArchwayV1Envelope` and `archwayV1Headers` (`src/events/archway-v1.ts`) | the base64 HMAC-SHA256 equals the value openssl computes; a receiver that recomputes it accepts it and refuses an altered body, another secret or a padded-off signature; the Shopify delivery headers (topic, shop domain, API version, stable webhook id, microsecond triggered-at); the `archway_v1` envelope and its `t=<unix>,v1=<hex>` signature; a missing snapshot fails closed |
+
+None of the three needs `DATABASE_URL`. Items that still need it, and are not part of this suite, are the per-order line states that decide what can still be fulfilled or refunded (`src/orders/state.ts`, read from the order tables; tests `src/orders/mq7f3-return-refund-lines.test.ts`, `mq7f4-refund-allocation.test.ts`, `mq7f8-edited-quantity-refund.test.ts`), the placement of an order with a discount and gift card (`src/checkout`), and every replay of an HTTP route (`conformance/run.ts`, `discovery.ts`, `subscriptions.ts`, `cart/flow.ts`, `events/run.ts`, `ucp`, `acp`, `customer-account`, `admin-graphql`, all running against a seeded engine on `DATABASE_URL`).
+
+### Status words
+
+Every runner (`conformance/run.ts`, `conformance/events/run.ts`, `conformance/reference/run.ts`) ends with one status. A run that executed no fixture is never a pass.
+
+| Status | Meaning | Exit |
+|---|---|---:|
+| `PASS` | at least one fixture ran and none failed (and under `--require-complete-corpus` or `--strict-oracle`, all 96 expected Storefront fixtures ran) | 0 |
+| `FAIL` | a fixture failed, or (with `--require-oracle`) the external oracle has no fixtures, or (with `--require-complete-corpus`, `--strict-oracle`, `CONFORMANCE_REQUIRE_COMPLETE=1`, or `ARCHWAY_RELEASE_QUALIFICATION=1`) any of the 96 expected non-cart Storefront fixtures is missing | 1 |
+| `SKIPPED` | nothing ran because `ARCHWAY_ORACLE_DIR` is unset, or holds no `conformance/fixtures` or `conformance/events/fixtures` | 0 |
+
+`conformance/run.ts` only replays the recorded non-cart fixtures, and the 7 committed `Cart*` fixtures are replayed by `conformance/cart/flow.ts`, so on a public checkout `node conformance/run.ts` prints `SKIPPED`, not `PASS`.
+
+### Maintainer release gate
+
+Check every release against the complete private oracle. `--require-oracle` only rejects an empty oracle corpus, so a partial corpus can still pass under it. For Storefront release qualification, pass `--require-complete-corpus` or `--strict-oracle`, or set `CONFORMANCE_REQUIRE_COMPLETE=1` or `ARCHWAY_RELEASE_QUALIFICATION=1`. That gate requires all 96 expected non-cart fixtures to execute and pass, and writes `--manifest` with exact matches, shape-only comparisons, and accepted policy differences reported separately:
+
+```sh
+ARCHWAY_ORACLE_DIR=<oracle checkout> PORT=<port> node conformance/run.ts --require-complete-corpus --report out/storefront.json --manifest out/storefront-manifest.json
+ARCHWAY_ORACLE_DIR=<oracle checkout> CONFORMANCE_URL=<events engine> node conformance/events/run.ts --require-oracle --report out/events.json
+node conformance/reference/run.ts --report out/reference.json
+```
+
+The verification wrapper enforces the same Storefront complete-corpus gate across both seeded shops via `ARCHWAY_ORACLE_DIR=<oracle checkout> pnpm verify contract --strict-oracle` or `ARCHWAY_RELEASE_QUALIFICATION=1 pnpm verify contract`.
+
+Without the oracle, `node conformance/run.ts --strict-oracle` prints `ERROR: external oracle fixtures missing: ...` and exits 1. With a partial corpus, it prints `ERROR: incomplete Storefront oracle corpus: ...`, writes the same evidence to `--report` and `--manifest`, and exits 1. A release has not been qualified unless all three reports say `"status": "PASS"` and the Storefront manifest executes all 96 expected fixtures with 0 failures and 0 skips.
+
+### Evidence file
+
+`--report <file>` writes one JSON object per run (`--json` prints the same object as the last line of stdout instead). `commit` is `git rev-parse HEAD` of this checkout, or `null` outside a git checkout. `reason` is `null` on a pass.
+
+```json
+{ "commit": "27e34abe6d88cbfbfdaf62e4c6b74865c7e39313", "timestamp": "2026-12-31T12:00:00.000Z", "suite": "reference",
+  "executed": 3, "passed": 3, "failed": 0, "skipped": 0, "status": "PASS", "reason": null }
+```
+
+`conformance/events/run.ts` used to write its per-fixture detail to `--report`; that is now `--detail <file>`.
+
 ## Customer Account API
 
-`conformance/customer-account/` holds 23 fixtures for the Customer Account API and the OpenID Connect documents (`pnpm conformance:customer-account`, needs `scripts/dev-customer-server.ts`). They are hand-written in the shapes of Shopify's published schema (2026-10), because no recording exists: a recording needs a real shop and a real shopper. The documents are copied from vercel/shop and from Hydrogen's skeleton template (branch 2026-04), and the source of each is in its file. `conformance/customer-account/build-fixtures.py` writes the files. The run compares field structure and value types, not values. `pnpm conformance` replays the 96 non-cart Storefront oracle fixtures when `ARCHWAY_ORACLE_DIR` is set.
+`conformance/customer-account/` holds 23 fixtures for the Customer Account API and the OpenID Connect documents (`pnpm conformance:customer-account`, needs `scripts/dev-customer-server.ts`). They are hand-written in the shapes of Shopify's published schema (2026-10), because no recording exists. A recording needs a real shop and a real shopper. The documents are copied from vercel/shop and from Hydrogen's skeleton template (branch 2026-04), and the source of each is in its file. `conformance/customer-account/build-fixtures.py` writes the files. The run compares field structure and value types, not values. `pnpm conformance` replays the 96 non-cart Storefront oracle fixtures when `ARCHWAY_ORACLE_DIR` is set.

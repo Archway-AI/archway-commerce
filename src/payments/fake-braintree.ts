@@ -189,6 +189,12 @@ export class FakeBraintree implements BraintreeGateway, FinanceGateway {
 
   private write(tx: FakeTransaction): TransactionResult {
     this.transactions.set(tx.id, tx);
+    if (tx.refundedTransactionId) {
+      const parent = this.transactions.get(tx.refundedTransactionId);
+      if (parent && !(parent.refundIds ?? []).includes(tx.id)) {
+        parent.refundIds = [...(parent.refundIds ?? []), tx.id];
+      }
+    }
     if (this.loseNextResponse) {
       this.loseNextResponse = false;
       throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
@@ -199,6 +205,11 @@ export class FakeBraintree implements BraintreeGateway, FinanceGateway {
   private find(id: string) {
     const tx = this.transactions.get(id);
     if (!tx) throw new Error("Missing transaction");
+    const children = [...this.transactions.values()].filter(t => t.refundedTransactionId === id).map(t => t.id);
+    if (children.length) {
+      const merged = [...new Set([...(tx.refundIds ?? []), ...children])];
+      tx.refundIds = merged;
+    }
     return tx;
   }
 
@@ -282,7 +293,10 @@ export class FakeBraintree implements BraintreeGateway, FinanceGateway {
       if (!["authorized", "submitted_for_settlement"].includes(tx.status)) return { success: false };
       return this.write({ ...tx, status: "voided" });
     }),
-    refund: (id, amount) => this.request(() => {
+    refund: (id, request) => this.request(() => {
+      const amount = typeof request === "string" ? request : request.amount;
+      const orderId = typeof request === "string" ? undefined : request.orderId;
+      if (orderId !== undefined && (!orderId.trim() || orderId.length > 255)) return { success: false };
       const tx = this.find(id);
       const credits = [...this.transactions.values()].filter((t) => t.refundedTransactionId === id && t.status !== "voided");
       const available = subtractMinor(this.amount(tx.amount), ...credits.map((t) => this.amount(t.amount)));
@@ -291,7 +305,7 @@ export class FakeBraintree implements BraintreeGateway, FinanceGateway {
       }
       return this.write({
         id: randomUUID(), createdAt: this.now ?? new Date(), refundedTransactionId: id, status: "submitted_for_settlement",
-        amount, currencyIsoCode: this.currency, merchantAccountId: this.merchantAccountId, orderId: tx.orderId, method: tx.method,
+        amount, currencyIsoCode: this.currency, merchantAccountId: this.merchantAccountId, orderId: orderId ?? tx.orderId, method: tx.method,
       });
     }),
     find: (id) => this.request(() => this.find(id)),

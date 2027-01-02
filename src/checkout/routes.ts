@@ -9,7 +9,7 @@ import { hostedCredential, hostedGateway, confirmHostedCard } from "./hosted-car
 import { cardPolicy, challengeDocument, startChallenge, verifyInstrument } from "./braintree-3ds.ts";
 import { checkoutGateway, confirmBraintree, revisionOf, venmoClientOptions } from "./braintree.ts";
 import { isEmail } from "./assets/fields.js";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
@@ -25,7 +25,7 @@ import { carts, checkouts } from "../db/schema.ts";
 import { deliverEmailsInBackground } from "../email/deliver.ts";
 import { shopContactAddress, wouldSendTo } from "../email/config.ts";
 import { checkoutDone, markCheckoutDone } from "./done-cookie.ts";
-import { checkoutCsp, checkoutFraudDevice, checkoutImageAllowed, checkoutPage, hasAddressElement, pageContextOf, shopBrand, thanksCsp } from "./checkout-page.ts";
+import { checkoutCsp, checkoutFraudDevice, checkoutImageAllowed, checkoutPage, hasAddressElement, pageContextOf, reviewCsp, shopBrand, thanksCsp, zeroDueReviewPage } from "./checkout-page.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
 import { readPageShop } from "./page-data.ts";
 import type { PageShop } from "./page-data.ts";
@@ -45,7 +45,8 @@ import { orderStatusLink, STATUS_LINK_TTL_MS } from "../customer/crypto.ts";
 import { pendingPage, thanksPage } from "./thanks-page.ts";
 import { StatusReconciler } from "./status-reconcile.ts";
 import type { ReconcileOptions } from "./status-reconcile.ts";
-import { closingState, createSession, REFUSAL_STATUS, resolveSession } from "./core.ts";
+import { closingState, confirmZeroDueSession, createSession, REFUSAL_STATUS, resolveSession } from "./core.ts";
+import { signZeroDueConfirmToken, verifyZeroDueConfirmToken } from "./free.ts";
 import { allowedCountries } from "./start.ts";
 import { changeCheckoutDiscount } from "./discount.ts";
 import { changeCheckoutStoreCredit } from "./store-credit.ts";
@@ -105,6 +106,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   const discounts = limiter({ name: "checkout-discount", max: 30, windowMs: 5 * 60_000 });
   const consentLimit = limiter({ name: "checkout-consent", max: 60, windowMs: 60_000 });
   const paymentLimit = limiter({ name: "checkout-payment", max: 60, windowMs: 60_000 });
+  const completeLimit = limiter({ name: "checkout-complete", max: 60, windowMs: 60_000 });
+  const confirmSecret = deps.statusLinkSecret ?? randomBytes(32).toString("base64url");
   const tipLimit = limiter({ name: "checkout-tip", max: 60, windowMs: 60_000 });
   const thanksLimit = limiter({ name: "checkout-thanks", max: 60, windowMs: 60_000 });
   const statusLimit = limiter({ name: "checkout-status", max: 120, windowMs: 60_000 });
@@ -172,6 +175,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // /checkouts/cn/<token> is Shopify's path, the one a shop's domain proxies here; /checkout/<token> is the address links carried before it.
   app.get("/checkouts/cn/:token", checkoutPageHandler);
   app.get("/checkout/:token", checkoutPageHandler);
+  app.post("/checkouts/cn/:token/complete", completeZeroDueHandler);
+  app.post("/checkout/:token/complete", completeZeroDueHandler);
   app.post("/checkouts/cn/:token/tip", checkoutPageHandler);
   // The "Email me with news and offers" box, and the optional phone field (consent.ts). The Stripe session id in the body is the page's own secret;
   // it must belong to this cart.
@@ -483,6 +488,16 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     const orgId = (await hostShop(c)) ?? deps.paymentsShop;
     return orgId ? shopBrand(db, orgId) : {};
   }
+  function parseFormTip(form: URLSearchParams): unknown {
+    const choice = form.get("bps");
+    if (choice === "custom" || (!form.has("bps") && form.has("minor"))) return { minor: form.get("minor") };
+    if (form.has("bps")) return { bps: choice && /^\d{1,4}$/.test(choice) ? Number(choice) : null };
+    if (form.has("tip")) {
+      try { return JSON.parse(form.get("tip")!); } catch { return null; }
+    }
+    return undefined;
+  }
+
   async function checkoutPageHandler(c: Context) {
     if (requestPublicOrigin(c.req.raw) === deps.challengeOrigin && deps.challengeOrigin !== deps.checkoutOrigin) return c.notFound();
     // The URL holds the cart's secret key, so nothing may cache it or pass it on as a referrer.
@@ -520,7 +535,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       requestOrigin: requestPublicOrigin(c.req.raw),
       adyenHandle: c.req.query("h") || undefined,
       browserCompleted: (cart) => checkoutDone(c, deps.statusLinkSecret, cart),
-      allowZeroDueWithoutProvider: c.req.method === "GET",
+      allowZeroDueWithoutProvider: true,
+      reviewZeroDue: true,
     });
     switch (outcome.kind) {
       case "not_configured": {
@@ -536,6 +552,28 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         return c.html(refusalPage(outcome.message, deps.storefrontUrl, brand, deps.cartUrl), status);
       }
       case "redirect": return c.redirect(outcome.url, 303);
+      case "review": {
+        const routed = routedShopOf(c.env);
+        const { orgId } = outcome.checkout;
+        const read = await withReadOnlyOrgTx(db, orgId, () => readPageShop(db, orgId, { lines: outcome.checkout.lines, urls: deps }));
+        const context = pageContextOf(read, routed?.orgId === orgId ? routed.brand : undefined);
+        const theme = await themeRenderFor(storedTheme(read.theme), read.policy);
+        const csp = withThemeCsp(reviewCsp(context.images, context.logoUrl), theme);
+        c.header("Content-Security-Policy", csp);
+        const confirmToken = signZeroDueConfirmToken(confirmSecret, outcome.terms);
+        return c.html(zeroDueReviewPage({
+          checkout: outcome.checkout,
+          token: c.req.param("token") ?? "",
+          key: c.req.query("key") ?? "",
+          confirmToken,
+          shippingRate: c.req.query("shipping_rate"),
+          shippingRates: c.req.query("shipping_rates"),
+          storefrontUrl: deps.storefrontUrl,
+          cartUrl: outcome.checkout.cancelUrl ?? deps.cartUrl,
+          context,
+          theme,
+        }));
+      }
       case "payment": {
         const routed = routedShopOf(c.env);
         const { orgId } = outcome.checkout;
@@ -575,6 +613,88 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
             (outcome.checkoutHandle
               ? `${deps.checkoutOrigin}/orders/thanks?checkout_handle=${encodeURIComponent(outcome.checkoutHandle)}`
               : thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId))),
+          303,
+        );
+    }
+  }
+
+  async function completeZeroDueHandler(c: Context) {
+    if (requestPublicOrigin(c.req.raw) === deps.challengeOrigin && deps.challengeOrigin !== deps.checkoutOrigin) return c.notFound();
+    c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, completeLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
+    // Browsers may send a null Origin on a no-referrer form navigation.
+    const sameOriginForm = c.req.header("Origin") === "null" && c.req.header("Sec-Fetch-Site") === "same-origin"
+      && c.req.header("Sec-Fetch-Mode") === "navigate";
+    if (!sameOriginForm && !isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) {
+      const brand = await requestBrand(c);
+      c.header("Content-Security-Policy", plainCsp(brand));
+      return c.html(refusalPage("Forbidden.", deps.storefrontUrl, brand, deps.cartUrl), 403);
+    }
+    const contentType = (c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+    if (contentType !== "application/x-www-form-urlencoded") {
+      const brand = await requestBrand(c);
+      c.header("Content-Security-Policy", plainCsp(brand));
+      return c.html(refusalPage("Unsupported confirmation submission.", deps.storefrontUrl, brand, deps.cartUrl), 415);
+    }
+    const raw = await readBoundedText(c.req.raw, PAGE_FORM_BODY_BYTES);
+    if (raw === null) {
+      const brand = await requestBrand(c);
+      c.header("Content-Security-Policy", plainCsp(brand));
+      return c.html(refusalPage("Request too large.", deps.storefrontUrl, brand, deps.cartUrl), 413);
+    }
+    const token = c.req.param("token") ?? "";
+    const form = new URLSearchParams(raw);
+    const key = c.req.query("key") ?? form.get("key") ?? "";
+    const confirmToken = form.get("confirm_token");
+    if (!token || !key || !confirmToken) {
+      const brand = await requestBrand(c);
+      c.header("Content-Security-Policy", plainCsp(brand));
+      return c.html(refusalPage("This order confirmation is missing required details.", deps.storefrontUrl, brand, deps.cartUrl), 400);
+    }
+    const shippingRate = c.req.query("shipping_rate") ?? form.get("shipping_rate") ?? undefined;
+    const shippingRates = c.req.query("shipping_rates") ?? form.get("shipping_rates") ?? undefined;
+    const reviewUrl = `/checkouts/cn/${encodeURIComponent(token)}?key=${encodeURIComponent(key)}`
+      + (shippingRate ? `&shipping_rate=${encodeURIComponent(shippingRate)}` : "")
+      + (shippingRates ? `&shipping_rates=${encodeURIComponent(shippingRates)}` : "");
+    const claims = verifyZeroDueConfirmToken(confirmSecret, confirmToken);
+    if (!claims || claims.cartToken !== token) {
+      const brand = await requestBrand(c);
+      c.header("Content-Security-Policy", plainCsp(brand));
+      return c.html(refusalPage("This order confirmation is invalid or has expired. Review your order again.", deps.storefrontUrl, brand, reviewUrl, "Review your order"), 403);
+    }
+    const tip = parseFormTip(form);
+    const outcome = await confirmZeroDueSession(db, deps, {
+      token,
+      key,
+      ...(tip !== undefined ? { tip } : {}),
+      shippingRate,
+      shippingRates,
+      hostOrgId: await hostShop(c),
+      claims,
+    });
+    switch (outcome.kind) {
+      case "not_configured": {
+        const brand = await requestBrand(c);
+        c.header("Content-Security-Policy", plainCsp(brand));
+        return c.html(refusalPage(notConfiguredMessage(), deps.storefrontUrl, brand, deps.cartUrl), 503);
+      }
+      case "refused": {
+        const brand = outcome.orgId ? await shopBrand(db, outcome.orgId) : await requestBrand(c);
+        c.header("Content-Security-Policy", plainCsp(brand));
+        const status = outcome.reason === "invalid_link" ? 404 : REFUSAL_STATUS[outcome.reason];
+        if (outcome.reason === "cart_completed") return c.html(paidCartPage(outcome.message, deps.storefrontUrl, brand), status);
+        if (status === 409) return c.html(refusalPage(outcome.message, deps.storefrontUrl, brand, reviewUrl, "Review your order"), status);
+        return c.html(refusalPage(outcome.message, deps.storefrontUrl, brand, deps.cartUrl), status);
+      }
+      case "paid":
+        markCheckoutDone(c, deps.statusLinkSecret, { orgId: outcome.orgId, cartId: outcome.cartId });
+        if (outcome.commitMs !== undefined) appendServerTiming(c, "order-commit", outcome.commitMs);
+        if (outcome.free && !outcome.duplicate && email) void deliverEmailsInBackground(db, email);
+        if (outcome.free && !outcome.duplicate && opts.events) deliverWebhooksInBackground(db, opts.events, outcome.orgId ?? routedShopOf(c.env)?.orgId);
+        return c.redirect(
+          outcome.successUrl ?? thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId)),
           303,
         );
     }

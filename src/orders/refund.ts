@@ -18,7 +18,7 @@
 //      before that never showed one, so nothing is lost when the code is made late.
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { returnCapacity } from "../returns/packages.ts";
 import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
@@ -841,10 +841,138 @@ export type Allocation = { tender: "gift_card" | "replacement_gift_card"; giftCa
   | { tender: "store_credit"; amountMinor: string }
   /** `paymentIntent`: the payment this share returns to, when it is not the order's own. `refundId`: the leg's id, when it is not the request's. */
   | { tender: PaymentProviderId; amountMinor: string; paymentIntent?: string; refundId?: string };
+export type RefundLegSummary = {
+  refundId: string;
+  provider: string;
+  status: string;
+  amountMinor: string;
+};
+export type OrderRefundPlanView = {
+  requestId: string;
+  refundIds: string[];
+  legs: RefundLegSummary[];
+  replacementGiftCardId: string | null;
+  createdAt: string;
+};
 type Plan = { result: Record<string, unknown>; stripeMinor: bigint };
 
 const PAYMENT_TENDERS: ReadonlySet<string> = new Set<PaymentProviderId>(["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"]);
 const isGatewayOrder = (order: Pick<OrderRow, "paymentProvider">) => Boolean(order.paymentProvider && order.paymentProvider !== "stripe");
+
+const nonEmptyTrimmed = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
+
+const numericMinorString = (value: unknown): string | null => {
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return null;
+};
+
+function parsePlanLegs(raw: unknown): RefundLegSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RefundLegSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const refundId = nonEmptyTrimmed(rec.refundId);
+    const provider = nonEmptyTrimmed(rec.provider);
+    const status = nonEmptyTrimmed(rec.status);
+    const amountMinor = numericMinorString(rec.amountMinor);
+    if (!refundId || !provider || !status || amountMinor === null) continue;
+    out.push({ refundId, provider, status, amountMinor });
+  }
+  return out;
+}
+
+function parsePlanRefundIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const id = nonEmptyTrimmed(item);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/** Projects only structured, non-personal settlement metadata from a stored refund plan row. */
+export function projectRefundPlanView(row: {
+  requestId: string;
+  result: Record<string, unknown>;
+  replacementGiftCardId: string | null;
+  createdAt: Date;
+}): OrderRefundPlanView {
+  const result = row.result && typeof row.result === "object" && !Array.isArray(row.result) ? row.result : {};
+  const refundObj =
+    result.refund && typeof result.refund === "object" && !Array.isArray(result.refund)
+      ? (result.refund as Record<string, unknown>)
+      : null;
+
+  let legs = parsePlanLegs(Array.isArray(result.legs) ? result.legs : refundObj?.legs);
+  const rawIds = parsePlanRefundIds(Array.isArray(result.refundIds) ? result.refundIds : refundObj?.refundIds);
+  const refundIds: string[] = [...rawIds];
+
+  // Legacy plans predating result.legs / result.refundIds still record every provider split in result.allocation.
+  if (legs.length === 0 && refundIds.length === 0 && Array.isArray(result.allocation)) {
+    const legacyLegs: RefundLegSummary[] = [];
+    for (const entry of result.allocation) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const tender = nonEmptyTrimmed(rec.tender);
+      const amountMinor = numericMinorString(rec.amountMinor);
+      if (!tender || !PAYMENT_TENDERS.has(tender) || amountMinor === null) continue;
+      const id = nonEmptyTrimmed(rec.refundId) ?? row.requestId;
+      legacyLegs.push({ refundId: id, provider: tender, status: "pending", amountMinor });
+    }
+    legs = legacyLegs;
+  }
+
+  for (const leg of legs) {
+    if (!refundIds.includes(leg.refundId)) refundIds.push(leg.refundId);
+  }
+
+  return {
+    requestId: row.requestId,
+    refundIds,
+    legs,
+    replacementGiftCardId: row.replacementGiftCardId ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+const TERMINAL_FAILED_GOV_STATUSES = ["failed", "rejected", "expired", "closed"] as const;
+
+/** Authoritative planned refund legs for an order, used by Admin recovery instead of guessing derived IDs. */
+export async function refundPlansForOrder(db: Queryable, orgId: string, orderId: string): Promise<OrderRefundPlanView[]> {
+  const rows = await db
+    .select({
+      requestId: refundPlans.requestId,
+      result: refundPlans.result,
+      replacementGiftCardId: refundPlans.replacementGiftCardId,
+      createdAt: refundPlans.createdAt,
+    })
+    .from(refundPlans)
+    .leftJoin(
+      govRequests,
+      and(eq(govRequests.orgId, refundPlans.orgId), eq(govRequests.id, refundPlans.requestId)),
+    )
+    .where(and(
+      eq(refundPlans.orgId, orgId),
+      eq(refundPlans.orderId, orderId),
+      or(isNull(govRequests.status), notInArray(govRequests.status, [...TERMINAL_FAILED_GOV_STATUSES])),
+    ))
+    .orderBy(asc(refundPlans.createdAt), asc(refundPlans.requestId));
+  return rows.map(projectRefundPlanView);
+}
+
+function aggregateRefundLegStatus(
+  legs: readonly RefundLegSummary[],
+  settled: readonly { id: string; status: string | null }[],
+): string | null {
+  if (legs.some((leg) => leg.status === "failed")) return "failed";
+  if (legs.length === 1 && settled.length === 1) return settled[0].status;
+  if (legs.length > 0 && legs.every((leg) => leg.status === "succeeded")) return "succeeded";
+  return "pending";
+}
 
 /** One gift credit of a refund: the card's ledger entry, the refund transaction and the refund row, in the caller's transaction. */
 async function creditGift(
@@ -995,12 +1123,20 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     let gateway: PaymentGatewayPort | undefined;
     if (locked && isGatewayOrder(locked)) {
       gateway = await resolveRefundGateway(tx, db, orgId, locked, registry);
-    } else if (locked) {
+    } else if (locked && locked.paymentProvider === "stripe") {
       if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+      await assertStripeRoute(tx, orgId, locked);
+    } else if (locked && (locked.providerAccountId || locked.merchantAccountId)) {
       await assertStripeRoute(tx, orgId, locked);
     }
     const stored = locked && await readPlan(tx, locked, requestId);
-    if (stored) return { plan: stored, resumed: true, gateway };
+    if (stored) {
+      if (!gateway && stored.stripeMinor > 0n) {
+        if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+        await assertStripeRoute(tx, orgId, locked);
+      }
+      return { plan: stored, resumed: true, gateway };
+    }
     if ((!mayReadPersonalData || onGraphql) && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
       await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql, requestId);
     }
@@ -1025,6 +1161,10 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       ? await placeUnusableShare(tx, order, unusable, afterStoreCredit)
       : { toStripe: afterStoreCredit, rest: 0n };
     if (replacementAmount > 0n && (!mayReadPersonalData || onGraphql)) throw replacementRefusal(mayReadPersonalData, onGraphql, orgId, input);
+    if (!gateway && remaining > 0n) {
+      if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+      await assertStripeRoute(tx, orgId, locked);
+    }
     const stripeLegs = remaining > 0n ? await allocateOrderRefund(tx, order, remaining, returned) : { legs: [], rest: 0n };
     if (remaining > 0n && !stripeLegs.legs.length) {
       if (storeCreditRoom && !storeCreditRoom.usable) {
@@ -1067,6 +1207,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     let refunded = order.refundedMinor;
     let firstGiftRefundId: string | null = null;
     const allocation: Allocation[] = [];
+    const plannedLegs: RefundLegSummary[] = [];
 
     for (const step of giftSteps) {
       const split = rowSplits[splitIdx++];
@@ -1077,6 +1218,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       );
       if (firstGiftRefundId === null) firstGiftRefundId = done.refundId;
       allocation.push({ tender: "gift_card", giftCardId: step.card.id, lastCharacters: step.card.lastCharacters, amountMinor: String(step.amount) });
+      plannedLegs.push({ refundId: done.refundId, provider: "gift_card", status: "succeeded", amountMinor: String(step.amount) });
     }
 
     if (storeCreditAmount > 0n) {
@@ -1112,6 +1254,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       refunded = sumMinor(refunded, storeCreditAmount);
       if (firstGiftRefundId === null) firstGiftRefundId = entryId;
       allocation.push({ tender: "store_credit", amountMinor: String(storeCreditAmount) });
+      plannedLegs.push({ refundId: entryId, provider: "store_credit", status: "succeeded", amountMinor: String(storeCreditAmount) });
     }
 
     let replacement: { card: GiftCard } | undefined;
@@ -1138,6 +1281,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       });
       if (firstGiftRefundId === null) firstGiftRefundId = replRefundId;
       allocation.push({ tender: "replacement_gift_card", giftCardId: replacement.card.id, lastCharacters: replacement.card.lastCharacters, amountMinor: String(replacementAmount) });
+      plannedLegs.push({ refundId: replRefundId, provider: "replacement_gift_card", status: "succeeded", amountMinor: String(replacementAmount) });
     }
 
     if (remaining > 0n) {
@@ -1146,6 +1290,7 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       for (const [i, leg] of stripeLegs.legs.entries()) {
         const split = rowSplits[splitIdx++];
         const id = i === 0 ? requestId : legId(requestId, i);
+        const providerName = order.paymentProvider ?? "stripe";
         await tx.insert(refunds).values({
           ...taxColumns(order),
           orgId, orderId: order.id, id, amountMinor: leg.amountMinor,
@@ -1154,7 +1299,8 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
           reason: effectiveNote, status: "pending", createdAt: new Date(), paymentIntent: leg.own ? null : leg.paymentIntent,
           ...sourceFor(leg.amountMinor, c => leg.own ? c.sourceEditId === null : !!(c.sourceEditId && payments.find(p => p.intent === leg.paymentIntent)?.edits?.[c.sourceEditId])),
         });
-        allocation.push({ tender: order.paymentProvider ?? "stripe", amountMinor: String(leg.amountMinor), ...(i > 0 ? { refundId: id } : {}), ...(leg.own ? {} : { paymentIntent: leg.paymentIntent }) });
+        allocation.push({ tender: providerName, amountMinor: String(leg.amountMinor), ...(i > 0 ? { refundId: id } : {}), ...(leg.own ? {} : { paymentIntent: leg.paymentIntent }) });
+        plannedLegs.push({ refundId: id, provider: providerName, status: "pending", amountMinor: String(leg.amountMinor) });
       }
     }
 
@@ -1199,11 +1345,14 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     }));
 
     const hasShipping = input.shipping !== undefined || effectiveShippingMinor > 0n;
+    const plannedRefundIds = plannedLegs.map((leg) => leg.refundId);
     const result: Record<string, unknown> = {
       ...(processedReturn ? { processedReturn } : {}),
       refund: {
         id: requestId,
         status: remaining > 0n ? "pending" : "succeeded",
+        refundIds: plannedRefundIds,
+        legs: plannedLegs,
         amountMinor,
         shippingMinor: String(effectiveShippingMinor),
         ...(order.landedCostMode === "ddp" ? landedAmounts(math) : {}),
@@ -1211,6 +1360,8 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
         currency: order.currency,
         note: effectiveNote,
       },
+      refundIds: plannedRefundIds,
+      legs: plannedLegs,
       order: { id: order.id, number: order.number },
       allocation,
       ...(redirected.length ? { redirected } : {}),
@@ -1442,7 +1593,12 @@ const queueReturnedLegsCreated = (db: Db, order: OrderRow, requestId: string, pl
 /** `mayReadPersonalData`: the requester's right, which decides whether a refund that would make a replacement gift card may run; `onGraphql`: the request came by Admin GraphQL, which cannot show the card's code, so none may (see `refuseReplacementCard`). */
 export async function refundOrder(db: Db, stripe: StripePort | undefined, orgId: string, requestId: string, input: RefundRequestInput, mayReadPersonalData: boolean, onGraphql = false, tax: TaxClient | undefined = stripe, registry?: CheckoutDeps["registry"]): Promise<ExecResult> {
   const { plan, resumed, gateway } = await commitPlan(db, orgId, requestId, input, mayReadPersonalData, onGraphql, stripe, registry);
-  const body = plan.result as { refund: { id: string; status: string | null; amountMinor: number; currency: string }; order: { id: string; number: number } };
+  const body = plan.result as {
+    refund: { id: string; status: string | null; amountMinor: number; currency: string; legs?: RefundLegSummary[]; refundIds?: string[] };
+    legs?: RefundLegSummary[];
+    refundIds?: string[];
+    order: { id: string; number: number };
+  };
   const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, body.order.id)));
   const route = gateway ? null : await assertStripeRoute(db, orgId, order);
   if (route && stripe?.forRoute) {
@@ -1458,9 +1614,35 @@ export async function refundOrder(db: Db, stripe: StripePort | undefined, orgId:
       const legs = legsOf(plan, requestId, order);
       for (const [i, leg] of legs.entries()) settled.push(gateway ? await settleGatewayLeg(db, gateway, order, leg, resumed)
         : await settleLeg(db, stripe!, order, leg, legs.slice(i).map((l) => l.id), requestId, input, resumed));
-      // One leg is the common case and answers as before. With several, the answer names the first and succeeds only when every leg does.
       await queueCreated(db, order, requestId, input);
-      answer = { ...plan.result, refund: { ...body.refund, id: settled[0].id, status: settled.every((r) => r.status === settled[0].status) ? settled[0].status : "pending" } };
+      const providerName = order.paymentProvider ?? "stripe";
+      const priorLegs = Array.isArray(body.legs)
+        ? body.legs
+        : Array.isArray(body.refund.legs)
+          ? body.refund.legs
+          : [];
+      const nonProviderLegs = priorLegs.filter((leg) => !PAYMENT_TENDERS.has(leg.provider));
+      const settledProviderLegs: RefundLegSummary[] = settled.map((resultLeg, idx) => ({
+        refundId: resultLeg.id,
+        provider: providerName,
+        status: resultLeg.status ?? "pending",
+        amountMinor: String(legs[idx].amountMinor),
+      }));
+      const allLegs: RefundLegSummary[] = [...nonProviderLegs, ...settledProviderLegs];
+      const allRefundIds = allLegs.map((leg) => leg.refundId);
+      const aggregateStatus = aggregateRefundLegStatus(allLegs, settled);
+      answer = {
+        ...plan.result,
+        refundIds: allRefundIds,
+        legs: allLegs,
+        refund: {
+          ...body.refund,
+          id: settled[0].id,
+          status: aggregateStatus,
+          refundIds: allRefundIds,
+          legs: allLegs,
+        },
+      };
     } catch (error) {
       // A refusal ends the request, and the gift card part stays paid back: a replacement card it made must reach the caller now or never.
       if (error instanceof RefundError && !error.outcomeUnknown) {

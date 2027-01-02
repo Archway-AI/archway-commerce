@@ -27,8 +27,12 @@ on:
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
       - scripts/quickstart.sh
+      - scripts/release-smoke.ts
       - scripts/seed-mockshop.ts
       - examples/tour.ts
+      - src/http/discovery.ts
+      - packages/cli/src/doctor.ts
+      - packages/cli/src/cli.ts
       - src/db/app-role-grant.ts
       - src/db/org-scope.ts
       - vercel.json
@@ -149,6 +153,20 @@ jobs:
               --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
           ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
             node examples/tour.ts --strict
+          node scripts/release-smoke.ts \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713 \
+            --org-id "$ARCHWAY_ADMIN_TOKEN_ORG" \
+            --admin-token "$owner_key" \
+            --with-refund \
+            --json
+          doctor_json=$(node packages/cli/src/cli.ts doctor \
+            --demo \
+            --json \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713)
+          printf '%s\n' "$doctor_json"
+          printf '%s' "$doctor_json" | jq -e '.ok == true and all(.checks[]; .status != "warn" and .status != "fail")' > /dev/null
 
       - name: Check the scheduler
         run: |

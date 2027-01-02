@@ -185,30 +185,45 @@ export async function confirmAuthorizationRelease(tx: Tx, orgId: string, orderId
   return cancelOrderNow(tx, orgId, orderId, input, decision?.actor ?? request?.actor ?? "system", now);
 }
 
-export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: string, state: "paid" | "voided" | "declined",
-  amount: Amount, now: Date, chargeId?: string | null, request?: Request): Promise<OrderRow> {
+export async function settleManualOperation(
+  tx: Tx,
+  order: OrderRow,
+  paymentId: string,
+  state: "paid" | "voided" | "declined",
+  amount: Amount,
+  now: Date,
+  chargeId?: string | null,
+  request?: Request,
+  reconciledCapture?: { operationKey: string; amountMinor: bigint },
+): Promise<OrderRow> {
   const { orgId, id } = order;
   if (order.financialStatus !== "authorized") return order;
   if (identity(order).providerPaymentId !== paymentId || amount.currency !== order.currency) return conflict("Authorization mismatch");
   const op = await pending(tx, order);
   if (state === "voided" && amount.minor === order.authorizedMinor)
     return confirmAuthorizationRelease(tx, orgId, id, op?.operation === "order_void" ? null : "canceled by provider", now, request);
-  if (state === "voided" || !op || op.operation !== "order_capture") {
+  const usingReconciledCapture = state === "paid" && !op && reconciledCapture !== undefined;
+  if (state === "voided" || (!usingReconciledCapture && (!op || op.operation !== "order_capture"))) {
     const reason = state === "voided" ? "void amount does not match authorization" : "capture has no matching request";
     return editFlag(tx, order, old => withSegment(old, "Provider settlement ", "Provider settlement " + reason + ", verification required"), now);
   }
-  if (String(amount.minor) !== op.operationKey.split(":").at(-1)) return conflict("Capture amount mismatch");
-  if (order.paymentProvider === "adyen") {
-    const [dispatch] = await tx.select({ remoteId: ops.remoteId }).from(ops).where(and(
-      eq(ops.orgId, orgId), eq(ops.paymentProvider, "adyen"), eq(ops.providerAccountId, op.providerAccountId),
-      eq(ops.merchantAccountId, op.merchantAccountId), eq(ops.operationKey, op.requestDigest), eq(ops.operation, "capture")));
-    if (!dispatch || !chargeId || (dispatch.remoteId && dispatch.remoteId !== chargeId)) return conflict("Adyen capture reference mismatch");
+  const captureOpKey = op ? op.operationKey : reconciledCapture!.operationKey;
+  if (op) {
+    if (String(amount.minor) !== op.operationKey.split(":").at(-1)) return conflict("Capture amount mismatch");
+    if (order.paymentProvider === "adyen") {
+      const [dispatch] = await tx.select({ remoteId: ops.remoteId }).from(ops).where(and(
+        eq(ops.orgId, orgId), eq(ops.paymentProvider, "adyen"), eq(ops.providerAccountId, op.providerAccountId),
+        eq(ops.merchantAccountId, op.merchantAccountId), eq(ops.operationKey, op.requestDigest), eq(ops.operation, "capture")));
+      if (!dispatch || !chargeId || (dispatch.remoteId && dispatch.remoteId !== chargeId)) return conflict("Adyen capture reference mismatch");
+    }
+  } else if (amount.minor !== reconciledCapture!.amountMinor || amount.minor <= 0n || amount.minor > order.authorizedMinor) {
+    return conflict("Capture amount mismatch");
   }
   if (state === "declined") {
-    await mark(tx, op, "refused", now);
+    if (op) await mark(tx, op, "refused", now);
     return editFlag(tx, order, current => withSegment(current, "Capture failed", "Capture failed, review before retrying"), now);
   }
-  await recordTransaction(tx, order, "capture", op.operationKey, amount.minor, now, chargeId);
+  await recordTransaction(tx, order, "capture", captureOpKey, amount.minor, now, chargeId);
   const gift = order.checkoutId ? sumMinor([
     await finishTender(tx, orgId, order.checkoutId, id),
     order.storeCreditMinor > 0n ? await finishStoreCreditTender(tx, orgId, order.checkoutId, id, now) : 0n,
@@ -218,18 +233,20 @@ export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: 
   const [paid] = await tx.update(orders).set({ capturedMinor, financialStatus: "paid", updatedAt: now,
     providerChargeId: chargeId ?? order.providerChargeId, stripeChargeId: order.paymentProvider === "stripe" ? chargeId ?? order.stripeChargeId : null, version: sql`${orders.version} + 1`,
     attentionReason: withSegment(attention, "Capture failed", null) }).where(keyOf(order)).returning();
-  await mark(tx, op, "confirmed", now);
+  if (op) await mark(tx, op, "confirmed", now);
   await prepareLandedCostCommit(tx, paid);
   await queueOrderPaid(tx, paid, { timing: "separate", paymentMinor: amount.minor, awaitsStripeRisk: paid.paymentProvider === "stripe" });
   return paid;
 }
 
-async function afterCapture(db: Db, order: OrderRow, deps: CaptureDeps) {
+export async function recordCaptureSaleTax(db: Db, order: OrderRow, deps: CaptureDeps) {
   if (order.financialStatus !== "paid" || !order.checkoutId) return;
   const tax = (order.taxProvider && deps.checkout?.taxFor?.(order.taxProvider)) || deps.checkout?.tax || deps.stripe;
   if (tax) await recordSaleTax(db, tax, order.orgId, order.checkoutId).catch(error =>
     logger.error("tax.capture_sale_failed", error, { orgId: order.orgId, orderId: order.id }));
 }
+
+const afterCapture = recordCaptureSaleTax;
 
 function matches(order: OrderRow, payment: Payment) {
   if (order.paymentProvider === "paypal" && payment.state === "paid") {

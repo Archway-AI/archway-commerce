@@ -11,8 +11,8 @@ export const fast: Suite = {
   async plan(ctx) {
     const { noDatabase } = classifyTests(ctx.repo);
     return [
-      { kind: "run", name: "typecheck (tsconfig.ci.json)", command: ["pnpm", "exec", "tsc", "-p", "tsconfig.ci.json"], timeoutMs: 15 * 60_000 },
       migrationOrder(ctx),
+      { kind: "run", name: "typecheck (tsconfig.ci.json)", command: ["pnpm", "exec", "tsc", "-p", "tsconfig.ci.json"], timeoutMs: 15 * 60_000 },
       moneyArithmetic,
       { kind: "run", name: "preview-cron script test", command: ["node", "--test", ".github/scripts/preview-cron.test.ts"] },
       { kind: "run", name: `unit tests without a database (${noDatabase.length} files)`, command: ["node", "--test", "--test-concurrency=4", ...noDatabase], env: { DATABASE_URL: undefined }, timeoutMs: 20 * 60_000 },

@@ -68,8 +68,13 @@ describe("Stripe is reached only through paymentsFor", () => {
   const code = sourceFiles("src", "scripts", "conformance").filter((f) => !f.path.startsWith("src/customer/customer-account.schema")).map((f) => ({ ...f, code: withoutComments(f.text) }));
   // The adapters wrap stripe-node behind a port. Only src/shop/payments.ts calls them.
   const ADAPTERS = ["src/checkout/stripe.ts", "src/tax/status.ts", "src/tax/registrations.ts", "src/finance/port.ts"];
-  // These tests point an adapter at a server of their own to test the adapter itself (stripe-connect.test.ts: a stalled TCP listener, CHAOS1 F1).
-  const ADAPTER_TESTS = ["src/checkout/sweep.test.ts", "src/checkout/checkout.test.ts", "src/ops/recovery.test.ts", "src/tax/status.test.ts", "src/tax/registrations.test.ts", "src/finance/port.test.ts", "src/checkout/tax-sale.test.ts", "src/returns/historical-tax.test.ts", "src/checkout/stripe-connect.test.ts", "src/subscriptions/card-custody.test.ts"];
+  // These tests and offline/test-only verification harnesses point an adapter at a fake or guarded transport to verify the adapter itself.
+  const ADAPTER_TESTS = [
+    "src/checkout/sweep.test.ts", "src/checkout/checkout.test.ts", "src/ops/recovery.test.ts", "src/tax/status.test.ts",
+    "src/tax/registrations.test.ts", "src/finance/port.test.ts", "src/checkout/tax-sale.test.ts", "src/returns/historical-tax.test.ts",
+    "src/checkout/stripe-connect.test.ts", "src/subscriptions/card-custody.test.ts", "src/tax/stripe-amount-bounds.test.ts",
+    "scripts/verify/provider-matrix-harness.ts", "scripts/verify/stripe-sandbox-harness.ts",
+  ];
   test("only the adapters construct a Stripe client", () => {
     const offenders = code.filter((f) => /\bnew\s+Stripe\s*\(/.test(f.code) && !ADAPTERS.includes(f.path)).map((f) => f.path);
     assert.deepEqual(offenders, []);

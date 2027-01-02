@@ -16,9 +16,13 @@ import { outboxDepsFromEnv } from "../webhooks/outbox.ts";
 import { baseGovernance } from "./base.ts";
 import { buildExecutors } from "./executors.ts";
 import { FakeBase } from "./fake-base.ts";
+import { sanitizeOutcomeSummary, viewOf } from "./http.ts";
 import { createKey, revokeKey } from "./keys.ts";
+import { redactOutcome } from "./pii.ts";
 import { GovernanceError } from "./port.ts";
-import type { Governance } from "./port.ts";
+import type { Governance, GovRequest } from "./port.ts";
+import { orderBrief } from "../orders/views.ts";
+import type { OrderRow } from "../orders/common.ts";
 import { governed } from "./run.ts";
 import type { GovRuntime } from "./run.ts";
 import { governanceFromEnv } from "./runtime.ts";
@@ -364,6 +368,77 @@ describe("governed admin API", () => {
       assert.equal(both.find((r) => r.status === 200)!.json.result.body.refund.amountMinor, 5000);
     });
 
+    test("non-PII agent reading an executed financial approval through personalDataGuard preserves outcome.summary with zero PII leaks", async () => {
+      const own = await world("standalone");
+      try {
+        const buyerEmail = "ada.approval@example.com";
+        const co = await beginCheckout(own.app as unknown as Hono, own.shop as Shop, own.stripe, [{ variant: own.shop.B, quantity: 1 }], [], buyerEmail);
+        const pi = "pi_test_gov_non_pii_summary";
+        const event = stripeEvent("checkout.session.completed", sessionObject({ checkoutId: co.checkout.id, orgId: own.shop.orgId, sessionId: co.sessionId, amountTotal: Number(co.checkout.totalMinor), paymentIntent: pi }));
+        assert.equal((await deliver(own.app as unknown as Hono, own.shop.orgId, event)).status, 200);
+        const [order] = await t.db.select().from(orders).where(and(eq(orders.orgId, own.shop.orgId), eq(orders.stripePaymentIntentId, pi)));
+        assert.ok(order);
+
+        const refundReason = "Buyer Ada Lovelace called from 555-0199";
+        const decisionNote = "Owner Olive verified Ada's receipt";
+        const asked = await own.call("POST", `/orders/${order.number}/refunds`, own.as.agent, { amountMinor: 500, reason: refundReason }, { "x-archway-approval": "required" });
+        assert.equal(asked.status, 202, JSON.stringify(asked.json));
+        const approvalId = asked.json.requestId as string;
+
+        const approved = await own.call("POST", `/approvals/${approvalId}/approve`, own.as.owner, { note: decisionNote });
+        assert.equal(approved.status, 200, JSON.stringify(approved.json));
+        const refundId = approved.json.result.body.refund.id as string;
+        assert.ok(refundId);
+
+        // Read GET /approvals/:id as the non-PII agent directly through the Hono app (including personalDataGuard).
+        const detailRes = await own.app.request(`/admin/v1/orgs/${own.shop.orgId}/approvals/${approvalId}`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${own.as.agent.key}` },
+        });
+        assert.equal(detailRes.status, 200);
+        assert.equal(detailRes.headers.get("x-archway-pii"), "redacted");
+        const detailJson = (await detailRes.json()) as Json;
+        assert.deepEqual(detailJson.approval.outcome, {
+          ok: true,
+          summary: {
+            httpStatus: 201,
+            resourceKind: "refund",
+            hasResourceId: true,
+            status: "succeeded",
+            refundLegCount: 1,
+            pendingLegCount: 0,
+            failedLegCount: 0,
+          },
+        });
+        assert.equal(detailJson.approval.params.reason, null);
+        assert.equal(detailJson.approval.decisionNote, null);
+        assert.equal(detailJson.approval.requester.display, null);
+
+        const detailSerialized = JSON.stringify(detailJson);
+        for (const secret of [refundReason, decisionNote, "Ada Lovelace", "555-0199", "Pricing bot", refundId, buyerEmail]) {
+          assert.equal(detailSerialized.includes(secret), false, `approval detail leaked ${secret}`);
+        }
+
+        // Also verify GET /approvals list preserves the allowlisted summary without PII leaks.
+        const listRes = await own.app.request(`/admin/v1/orgs/${own.shop.orgId}/approvals?status=executed`, {
+          method: "GET",
+          headers: { authorization: `Bearer ${own.as.agent.key}` },
+        });
+        assert.equal(listRes.status, 200);
+        assert.equal(listRes.headers.get("x-archway-pii"), "redacted");
+        const listJson = (await listRes.json()) as Json;
+        const listed = (listJson.approvals as Json[]).find((a) => a.id === approvalId);
+        assert.ok(listed, "executed approval appears in non-PII agent list");
+        assert.deepEqual(listed.outcome, detailJson.approval.outcome);
+        const listSerialized = JSON.stringify(listed);
+        for (const secret of [refundReason, decisionNote, refundId, buyerEmail]) {
+          assert.equal(listSerialized.includes(secret), false, `approval list leaked ${secret}`);
+        }
+      } finally {
+        await own.close();
+      }
+    });
+
     test("refund thresholds follow the order's currency decimals over HTTP for 0-decimal (JPY) and 2-decimal (GBP) orders", async () => {
       const customerId = randomUUIDv7();
       await t.db.insert(customers).values({ orgId: w.shop.orgId, id: customerId, legacyId: 9_000_000_001n, email: "intl@example.com" });
@@ -652,6 +727,408 @@ describe("governed admin API", () => {
       assert.equal(lines.length, 3);
       assert.deepEqual(lines.map((l) => JSON.parse(l).mode), ["standalone", "standalone", "base"]);
       assert.equal(logged.join("\n").includes(secret), false);
+    });
+  });
+
+  describe("viewOf outcome summaries for financial executors", () => {
+    const makeRequest = (action: GovRequest["action"], detail: unknown): GovRequest => ({
+      id: randomUUID(),
+      orgId: randomUUID(),
+      action,
+      params: {},
+      paramsSha256: "0".repeat(64),
+      movesMoney: true,
+      level: 1,
+      reason: "test",
+      requester: { id: "k-1", kind: "person", role: "owner", display: "Olive Owner", orgId: randomUUID() },
+      idempotencyKey: `idem-${randomUUID()}`,
+      status: "executed",
+      executor: "commerce",
+      approval: "person",
+      approverId: "k-2",
+      decisionNote: null,
+      decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+      outcome: { ok: true, detail },
+      createdAt: new Date("2026-04-01T09:59:00.000Z"),
+      expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+      claimedAt: null,
+      firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+      baseRequestId: null,
+    });
+
+    const sampleOrder = (overrides: Partial<OrderRow>): OrderRow => ({
+      id: randomUUID(),
+      number: 1042,
+      status: "open",
+      financialStatus: "paid",
+      fulfillmentStatus: "unfulfilled",
+      tags: ["vip", "secret-customer-tag"],
+      note: "Buyer Ada Lovelace at 123 Main St",
+      cancelledAt: null,
+      cancelReason: null,
+      version: 2,
+      ...overrides,
+    } as OrderRow);
+
+    test("projects real orderBrief capture and void executor payloads with financialStatus and resource identity, stripping PII", () => {
+      const capturedOrder = sampleOrder({ financialStatus: "paid", status: "open" });
+      const captureView = viewOf(makeRequest("cm.orders.capture", { status: 200, body: { order: orderBrief(capturedOrder) } }));
+      assert.deepEqual(captureView.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "order",
+          hasResourceId: true,
+          financialStatus: "paid",
+        },
+      });
+      const captureJson = JSON.stringify(captureView.outcome);
+      for (const secret of [capturedOrder.id, "Ada Lovelace", "123 Main St", "secret-customer-tag"]) {
+        assert.equal(captureJson.includes(secret), false, `capture summary leaked ${secret}`);
+      }
+
+      const voidedOrder = sampleOrder({ financialStatus: "voided", status: "cancelled", cancelledAt: new Date("2026-04-01T10:00:00.000Z") });
+      const voidView = viewOf(makeRequest("cm.orders.void", { status: 200, body: { order: orderBrief(voidedOrder) } }));
+      assert.deepEqual(voidView.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "order",
+          hasResourceId: true,
+          financialStatus: "voided",
+        },
+      });
+
+      const uncapturedOrder = sampleOrder({ financialStatus: "authorized", status: "open" });
+      const authView = viewOf(makeRequest("cm.orders.capture", { status: 200, body: { order: orderBrief(uncapturedOrder) } }));
+      assert.deepEqual(authView.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "order",
+          hasResourceId: true,
+          financialStatus: "authorized",
+        },
+      });
+
+      const missingOrderId = viewOf(makeRequest("cm.orders.capture", { status: 200, body: { order: { financialStatus: "paid" } } }));
+      assert.deepEqual(missingOrderId.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "order",
+          hasResourceId: false,
+          financialStatus: "paid",
+        },
+      });
+    });
+
+    test("projects real single-leg and multi-leg refund executor payloads and never leaks PII or once secrets", () => {
+      const multiLegSucceeded = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "re_1001",
+            status: "succeeded",
+            note: "Customer buyer@example.com called about box",
+            legs: [
+              { refundId: "rf_leg_1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+              { refundId: "rf_leg_2", provider: "stripe", status: "succeeded", amountMinor: "1000" },
+            ],
+          },
+          legs: [
+            { refundId: "rf_leg_1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+            { refundId: "rf_leg_2", provider: "stripe", status: "succeeded", amountMinor: "1000" },
+          ],
+          order: { id: randomUUID(), number: 1042 },
+        },
+        once: { replacementGiftCard: { code: "GC-TOP-SECRET-9999" } },
+      }));
+      assert.deepEqual(multiLegSucceeded.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "succeeded",
+          refundLegCount: 2,
+          pendingLegCount: 0,
+          failedLegCount: 0,
+        },
+      });
+      const refundJson = JSON.stringify(multiLegSucceeded.outcome);
+      for (const secret of ["GC-TOP-SECRET-9999", "buyer@example.com", "re_1001", "rf_leg_1"]) {
+        assert.equal(refundJson.includes(secret), false, `refund summary leaked ${secret}`);
+      }
+
+      const multiLegPending = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_1002", status: "pending" },
+          legs: [
+            { refundId: "rf_leg_1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+            { refundId: "rf_leg_2", provider: "paypal", status: "pending", amountMinor: "1000" },
+          ],
+          order: { id: randomUUID(), number: 1042 },
+        },
+      }));
+      assert.deepEqual(multiLegPending.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+          refundLegCount: 2,
+          pendingLegCount: 1,
+          failedLegCount: 0,
+        },
+      });
+
+      const contradictoryLeg = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_1003", status: "succeeded" },
+          legs: [
+            { refundId: "rf_leg_1", provider: "stripe", status: "succeeded", amountMinor: "500" },
+            { refundId: "rf_leg_2", provider: "stripe", status: "paid", amountMinor: "500" },
+          ],
+        },
+      }));
+      assert.deepEqual(contradictoryLeg.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "unknown",
+          refundLegCount: 2,
+          pendingLegCount: 0,
+          failedLegCount: 0,
+        },
+      });
+
+      const nullRefundWithOrder = viewOf(makeRequest("cm.payment.refund", {
+        status: 200,
+        body: { refund: null, order: { id: randomUUID(), financialStatus: "paid" } },
+      }));
+      assert.deepEqual(nullRefundWithOrder.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "refund",
+          hasResourceId: false,
+          financialStatus: "paid",
+        },
+      });
+    });
+
+    test("projects reconciliation payloads including state, providerStatus, checkoutReleased, and sanitizes arbitrary strings", () => {
+      const resolvedView = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_1",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "refused",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "COMPLETED",
+          nextDueAt: null,
+          providerReferenceId: "REF-1",
+          resolvedBy: "Olive Owner <olive@example.com>",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+          checkoutReleased: true,
+        },
+      }));
+      assert.deepEqual(resolvedView.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "reconciliation",
+          hasResourceId: true,
+          status: "refused",
+          resolution: "refund_or_void",
+          state: "refused",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "completed",
+          nextDueAt: null,
+          checkoutReleased: true,
+        },
+      });
+      assert.equal(JSON.stringify(resolvedView.outcome).includes("olive@example.com"), false);
+      assert.equal(JSON.stringify(resolvedView.outcome).includes("op_1"), false);
+
+      const arbitraryProvider = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_2",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "CNRY99x_raw_provider_pii_leak~",
+          nextDueAt: null,
+        },
+      }));
+      assert.equal((arbitraryProvider.outcome as { summary: { providerStatus: string } }).summary.providerStatus, "unknown");
+      assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY99x"), false);
+    });
+
+    test("forces summary.status=failed on HTTP 2xx payloads with error, errors, or userErrors", () => {
+      for (const [label, errorFields] of [
+        ["non-empty error string", { error: "provider declined" }],
+        ["non-null error object", { error: { code: "CARD_DECLINED", message: "declined" } }],
+        ["non-empty errors array", { errors: [{ message: "gateway rejected" }] }],
+        ["non-empty userErrors array", { userErrors: [{ field: ["amountMinor"], message: "exceeds balance" }] }],
+      ] as const) {
+        const refundView = viewOf(makeRequest("cm.payment.refund", {
+          status: 200,
+          body: {
+            refund: { id: "re_err_1", status: "succeeded" },
+            legs: [{ refundId: "rf_1", status: "succeeded" }],
+            ...errorFields,
+          },
+        }));
+        assert.equal((refundView.outcome as { summary: { status: string } }).summary.status, "failed", label);
+        assert.equal(JSON.stringify(refundView.outcome).includes("provider declined"), false, label);
+        assert.equal(JSON.stringify(refundView.outcome).includes("exceeds balance"), false, label);
+      }
+
+      // Empty/falsy error containers must not force failed.
+      const cleanView = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_ok_1", status: "succeeded" },
+          error: "",
+          errors: [],
+          userErrors: [],
+        },
+      }));
+      assert.equal((cleanView.outcome as { summary: { status: string } }).summary.status, "succeeded");
+    });
+
+    test("projects cm.order.collect_balance body.outcome fallback including requires_action without leaking paymentUrl", () => {
+      for (const [outcome, financialStatus] of [
+        ["paid", "paid"],
+        ["processing", "partially_paid"],
+        ["requires_action", "partially_paid"],
+        ["declined", "partially_paid"],
+      ] as const) {
+        const view = viewOf(makeRequest("cm.order.collect_balance", {
+          status: 200,
+          body: {
+            outcome,
+            schedule: { id: randomUUID(), status: outcome === "paid" ? "paid" : "pending" },
+            order: orderBrief(sampleOrder({ financialStatus })),
+            paymentUrl: "https://checkout.stripe.com/c/pay/cs_test_secret_link_12345",
+          },
+        }));
+        assert.deepEqual(view.outcome, {
+          ok: true,
+          summary: {
+            httpStatus: 200,
+            resourceKind: "order",
+            hasResourceId: true,
+            financialStatus,
+            status: outcome,
+          },
+        }, outcome);
+        assert.equal(JSON.stringify(view.outcome).includes("cs_test_secret_link"), false, outcome);
+      }
+    });
+
+    test("sanitizeOutcomeSummary and redactOutcome keep only strictly allowlisted fields and strip all PII and secrets", () => {
+      const sanitized = sanitizeOutcomeSummary({
+        httpStatus: 200,
+        resourceKind: "reconciliation",
+        hasResourceId: true,
+        status: "requires_action",
+        financialStatus: "paid",
+        refundLegCount: 2,
+        pendingLegCount: 1,
+        failedLegCount: 0,
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+        checkoutReleased: true,
+        email: "buyer@example.com",
+        note: "private note",
+        once: { secret: "GC-TOP-SECRET" },
+        extraField: "CNRY42x_leak~",
+      });
+      assert.deepEqual(sanitized, {
+        httpStatus: 200,
+        resourceKind: "reconciliation",
+        hasResourceId: true,
+        status: "requires_action",
+        financialStatus: "paid",
+        refundLegCount: 2,
+        pendingLegCount: 1,
+        failedLegCount: 0,
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "completed",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+        checkoutReleased: true,
+      });
+
+      // Invalid values in allowlisted keys are dropped cleanly.
+      assert.equal(sanitizeOutcomeSummary({
+        httpStatus: 999,
+        resourceKind: "buyer@example.com",
+        hasResourceId: "yes",
+        status: "CNRY1x_raw~",
+        financialStatus: "arbitrary",
+        refundLegCount: -1,
+        pendingLegCount: 1.5,
+        failedLegCount: "0",
+        providerStatus: "CNRY2x_raw~",
+        nextDueAt: "not-a-timestamp",
+        checkoutReleased: "true",
+      }), undefined);
+
+      // redactOutcome preserves sanitized summary only when ok === true.
+      assert.deepEqual(redactOutcome({
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "succeeded",
+          email: "buyer@example.com",
+          note: "Ada Lovelace",
+          once: { code: "GC-SECRET" },
+        },
+        detail: { raw: "must be wiped" },
+      }), {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "succeeded",
+        },
+        detail: null,
+      });
+
+      assert.deepEqual(redactOutcome({
+        ok: false,
+        code: "provider_declined",
+        summary: { httpStatus: 200, status: "succeeded" },
+      }), {
+        ok: false,
+        code: "provider_declined",
+        summary: null,
+      });
     });
   });
 });

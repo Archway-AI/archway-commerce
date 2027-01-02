@@ -1,9 +1,12 @@
 // End-to-end zero-key tour: probes Discovery and /ready, builds a Storefront cart with WELCOME10 and DEMO-GIFT-CARD-2026,
 // completes a $0 hosted checkout, and optionally verifies the order via Admin GraphQL when ARCHWAY_OWNER_KEY is set.
-// Pass --strict (or TOUR_STRICT=1) in release gates to fail closed if /ready is not HTTP 200 ok, $0 checkout is skipped
-// or returns no order number, or Admin GraphQL does not return that exact order.
-// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict])
+// Pass --strict (or TOUR_STRICT=1) in release gates to validate ARCHWAY_OWNER_KEY, GET / (apiVersion=2026-10) and GET /ready
+// BEFORE placing any order, and fail closed if the direct order lookup mismatches.
+// Pass --refund (or --cleanup) with ARCHWAY_OWNER_KEY to refund the placed demo order back to DEMO-GIFT-CARD-2026 so
+// repeated automated runs do not exhaust the seeded gift card.
+// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts [--strict] [--refund|--cleanup])
 
+import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 
 const DEFAULT_API_VERSION = "2026-10";
@@ -46,6 +49,8 @@ type AdminOrder = {
   name: string;
   displayFinancialStatus?: string | null;
   totalPriceSet?: { shopMoney?: Money | null } | null;
+  totalShippingPriceSet?: { shopMoney?: Money | null } | null;
+  lineItems?: { nodes: { id: string; quantity: number }[] } | null;
 };
 
 type DemoAddress = {
@@ -146,6 +151,47 @@ function extractOrderNameFromHtml(html: string): string | null {
   return byHash?.[1] ?? null;
 }
 
+function decodeHtmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const match of tag.matchAll(re)) {
+    const name = match[1]!.toLowerCase();
+    const raw = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[name] = decodeHtmlAttr(raw);
+  }
+  return attrs;
+}
+
+function parseReviewConfirmForm(html: string, baseUrl: string): { actionUrl: URL; fields: URLSearchParams } {
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  for (const match of html.matchAll(formRe)) {
+    const attrs = parseAttributes(match[1] ?? "");
+    if ((attrs.method ?? "").toLowerCase() !== "post") continue;
+    if (!attrs.action) continue;
+    const fields = new URLSearchParams();
+    const inputRe = /<input\b([^>]*)>/gi;
+    for (const inputMatch of (match[2] ?? "").matchAll(inputRe)) {
+      const inputAttrs = parseAttributes(inputMatch[1] ?? "");
+      if ((inputAttrs.type ?? "").toLowerCase() !== "hidden") continue;
+      if (inputAttrs.name) fields.append(inputAttrs.name, inputAttrs.value ?? "");
+    }
+    if (!fields.has("confirm_token") && attrs.id !== "zero-due-confirm-form") continue;
+    return { actionUrl: new URL(attrs.action, baseUrl), fields };
+  }
+  throw new Error(
+    "Hosted checkout review HTML did not contain a POST confirmation form with a confirm_token field. Ensure the cart totals $0 and review confirmation is enabled.",
+  );
+}
+
 function pickDemoVariant(products: ProductNode[]) {
   const available = products.flatMap((product) =>
     product.variants.nodes
@@ -205,29 +251,56 @@ const CART_FIELDS = `
   }
 `;
 
-const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
-  orders(first: 5, reverse: true, sortKey: CREATED_AT) {
-    nodes {
-      id
-      legacyResourceId
-      name
-      displayFinancialStatus
-      totalPriceSet {
-        shopMoney { amount currencyCode }
-      }
+const ADMIN_ORDER_BY_ID_QUERY = `query TourOrderById($id: ID!) {
+  order(id: $id) {
+    id
+    legacyResourceId
+    name
+    displayFinancialStatus
+    totalPriceSet {
+      shopMoney { amount currencyCode }
+    }
+    totalShippingPriceSet {
+      shopMoney { amount currencyCode }
+    }
+    lineItems(first: 20) {
+      nodes { id quantity }
     }
   }
 }`;
 
+const ADMIN_REFUND_MUTATION = `mutation TourRefund($input: RefundInput!, $key: String!) {
+  refundCreate(input: $input) @idempotent(key: $key) {
+    refund {
+      totalRefundedSet {
+        shopMoney { amount currencyCode }
+      }
+    }
+    userErrors { field message }
+  }
+}`;
+
+const MONEY_SCALE = 1_000_000n;
+function toMicros(amount: string): bigint {
+  const m = /^(\d+)(?:\.(\d{1,6}))?$/.exec(amount.trim());
+  if (!m) throw new Error(`Invalid money amount: ${JSON.stringify(amount)}`);
+  return BigInt(m[1]!) * MONEY_SCALE + BigInt((m[2] ?? "").padEnd(6, "0"));
+}
+
 async function main(): Promise<void> {
   const { values: cli } = parseArgs({
     args: process.argv.slice(2),
-    options: { strict: { type: "boolean", default: false } },
+    options: {
+      strict: { type: "boolean", default: false },
+      refund: { type: "boolean", default: false },
+      cleanup: { type: "boolean", default: false },
+    },
     strict: true,
     allowPositionals: false,
   });
   const strictEnv = process.env.TOUR_STRICT?.trim().toLowerCase();
   const strict = cli.strict || strictEnv === "1" || strictEnv === "true";
+  const refundOrder = Boolean(cli.refund || cli.cleanup);
 
   const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
   const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
@@ -236,7 +309,35 @@ async function main(): Promise<void> {
   const ownerKey = rawAdminKey && rawAdminKey.startsWith("cmk_") ? rawAdminKey : undefined;
   const log = (line: string) => console.log(line);
 
+  if ((strict || refundOrder) && !ownerKey) {
+    throw new Error(
+      strict
+        ? "Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) before creating a cart or placing an order"
+        : "--refund/--cleanup requires ARCHWAY_OWNER_KEY (cmk_...) before creating a cart or placing an order",
+    );
+  }
+
   let apiVersion = DEFAULT_API_VERSION;
+  let resolvedOrgId: string | undefined;
+
+  async function resolveOwnerOrgId(): Promise<string> {
+    if (resolvedOrgId) return resolvedOrgId;
+    const meRes = await fetch(`${apiUrl}/admin/v1/me`, {
+      headers: {
+        authorization: `Bearer ${ownerKey!}`,
+        accept: "application/json",
+      },
+    });
+    if (meRes.status !== 200) {
+      throw new Error(`GET /admin/v1/me answered HTTP ${meRes.status} (check ARCHWAY_OWNER_KEY)`);
+    }
+    const me = (await meRes.json().catch(() => null)) as { orgId?: unknown } | null;
+    if (typeof me?.orgId !== "string" || !me.orgId.trim()) {
+      throw new Error("GET /admin/v1/me did not return an orgId");
+    }
+    resolvedOrgId = me.orgId.trim();
+    return resolvedOrgId;
+  }
 
   async function storefront<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     const res = await fetch(`${apiUrl}/api/${apiVersion}/graphql.json`, {
@@ -255,14 +356,19 @@ async function main(): Promise<void> {
     return body.data;
   }
 
-  async function admin<T>(query: string): Promise<{ data: T; extensions?: { cost?: Cost } }> {
+  async function admin<T>(
+    query: string,
+    variables: Record<string, unknown> = {},
+    extraHeaders: Record<string, string> = {},
+  ): Promise<{ data: T; extensions?: { cost?: Cost } }> {
     const res = await fetch(`${apiUrl}/admin/api/${apiVersion}/graphql.json`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-shopify-access-token": ownerKey!,
+        ...extraHeaders,
       },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, variables }),
     });
     const body = (await res.json().catch(() => ({}))) as {
       data?: T;
@@ -292,11 +398,14 @@ async function main(): Promise<void> {
 
   if (discoveryRes.ok) {
     const discovery = (await discoveryRes.json().catch(() => null)) as { service?: string; apiVersion?: string } | null;
+    if (strict && discovery?.apiVersion !== DEFAULT_API_VERSION) {
+      throw new Error(`GET / discovery apiVersion=${JSON.stringify(discovery?.apiVersion ?? null)}, expected ${JSON.stringify(DEFAULT_API_VERSION)}`);
+    }
     if (discovery?.apiVersion && /^\d{4}-\d{2}$/.test(discovery.apiVersion)) {
       apiVersion = discovery.apiVersion;
     }
     log(`1. Engine        ${discovery?.service ?? "archway-commerce"}  api=${apiVersion}  (${apiUrl})`);
-  } else if (discoveryRes.status === 404) {
+  } else if (discoveryRes.status === 404 && !strict) {
     log(`1. Engine        ${apiUrl}  api=${apiVersion} (discovery endpoint not present on this image tag)`);
   } else {
     throw new Error(`GET / answered HTTP ${discoveryRes.status}`);
@@ -313,6 +422,10 @@ async function main(): Promise<void> {
     log("   Readiness     skipped (older image tag without /ready)");
   } else {
     throw new Error(`GET /ready answered HTTP ${readyRes.status}. Check: docker compose logs app db`);
+  }
+
+  if (strict || refundOrder) {
+    await resolveOwnerOrgId();
   }
 
   const catalog = await storefront<{
@@ -386,140 +499,189 @@ async function main(): Promise<void> {
     : `${DEMO_GIFT_CARD_CODE} has no remaining balance`;
   log(`3. Cart          ${cart.totalQuantity} item, ${discountSummary}, ${cardSummary}`);
 
-  const printDepletedFallback = (reason: string) => {
-    log(`4. Checkout      skipped (${reason})`);
-    log(`   Next:         Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards),`);
-    log(`                 add Stripe/PayPal/Braintree test keys in Settings -> Payments,`);
-    log("                 or reset the local demo volume: docker compose down -v && ./scripts/quickstart.sh");
-    if (!ownerKey) {
-      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
-      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    }
-  };
-
-  const printPaymentProviderConfigured = (status: number) => {
-    const label = status === 200 ? "hosted payment page rendered" : "hosted payment redirect";
-    log(`4. Checkout      ${label} (HTTP ${status}; payment provider is configured on this server)`);
-    log(`   Checkout URL  ${cart.checkoutUrl}`);
-    if (!ownerKey) {
-      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
-      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    }
-  };
-
-  const amountDue = Number(cart.cost.totalAmount.amount);
-  const cardDepleted = !appliedCard || Number(appliedCard.amountUsed.amount) <= 0;
-  if (cardDepleted && amountDue > 0) {
-    const reason = `${DEMO_GIFT_CARD_CODE} balance is depleted or not seeded; ${formatMoney(cart.cost.totalAmount)} remains due`;
-    if (strict) {
-      throw new Error(`Strict mode requires $0 checkout completion, but checkout was skipped: ${reason}`);
-    }
-    printDepletedFallback(reason);
-    return;
+  const amountDueMicros = toMicros(cart.cost.totalAmount.amount);
+  const cardDepleted = !appliedCard || toMicros(appliedCard.amountUsed.amount) <= 0n;
+  const recoveryHint =
+    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
+    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
+  if (cardDepleted && amountDueMicros !== 0n) {
+    throw new Error(
+      `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. ${recoveryHint}`,
+    );
+  }
+  if (amountDueMicros !== 0n) {
+    throw new Error(
+      `Checkout cannot complete with $0 due: ${formatMoney(cart.cost.totalAmount)} remains due after applying ${DEMO_DISCOUNT_CODE} and ${DEMO_GIFT_CARD_CODE}. ${recoveryHint}`,
+    );
+  }
+  if (strict && cardDepleted) {
+    throw new Error(
+      `Strict mode requires ${DEMO_GIFT_CARD_CODE} to apply a positive amount (applied ${appliedCard ? formatMoney(appliedCard.amountUsed) : "none"}). ${recoveryHint}`,
+    );
   }
 
-  const checkoutRes = await fetch(cart.checkoutUrl, {
+  const checkoutOrigin = new URL(cart.checkoutUrl).origin;
+  const reviewRes = await fetch(cart.checkoutUrl, {
     method: "GET",
     redirect: "manual",
     headers: { accept: "text/html" },
   });
 
-  if (checkoutRes.status === 503) {
-    const partialBalance = appliedCard && amountDue > 0;
-    const reason = partialBalance
-      ? `${DEMO_GIFT_CARD_CODE} only covered ${formatMoney(appliedCard.amountUsed)} and ${formatMoney(cart.cost.totalAmount)} remains due without a payment provider`
-      : "this server has no payment provider configured for the remaining cart total";
-    if (strict) {
-      throw new Error(`Strict mode requires $0 checkout completion, but hosted checkout answered HTTP 503 (${reason})`);
-    }
-    printDepletedFallback(reason);
-    return;
+  if (reviewRes.status === 503) {
+    throw new Error(
+      `Hosted checkout answered HTTP 503 (payment provider not configured for remaining balance). Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards) or add test credentials in Settings -> Payments.`,
+    );
+  }
+  if (reviewRes.status === 303 || reviewRes.status === 302) {
+    const location = reviewRes.headers.get("location") ?? "(missing Location)";
+    throw new Error(
+      `Hosted checkout unexpectedly redirected (HTTP ${reviewRes.status} -> ${location}) on GET instead of rendering the HTTP 200 final review page.`,
+    );
+  }
+  if (reviewRes.status !== 200) {
+    const body = (await reviewRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(`Hosted checkout review answered HTTP ${reviewRes.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
   }
 
-  let thanksUrl: string | null = null;
-  let orderName: string | null = null;
-
-  if (checkoutRes.status === 303 || checkoutRes.status === 302) {
-    const location = checkoutRes.headers.get("location");
-    if (!location) throw new Error(`Checkout redirect (HTTP ${checkoutRes.status}) had no Location header`);
-    const target = new URL(location, cart.checkoutUrl);
-    const isFreeOrderThanks =
-      target.origin === new URL(cart.checkoutUrl).origin &&
-      target.pathname === "/orders/thanks" &&
-      Boolean(target.searchParams.get("session_id")?.startsWith("free_"));
-    if (!isFreeOrderThanks) {
-      if (strict) {
-        throw new Error(`Strict mode requires $0 checkout redirect to /orders/thanks?session_id=free_..., got HTTP ${checkoutRes.status} redirect elsewhere`);
-      }
-      printPaymentProviderConfigured(checkoutRes.status);
-      return;
-    }
-    thanksUrl = target.toString();
-    const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
-    if (!thanksRes.ok) {
-      throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
-    }
-    const thanksHtml = await thanksRes.text();
-    orderName = extractOrderNameFromHtml(thanksHtml);
-
-    if (!orderName) {
-      const sessionId = target.searchParams.get("session_id");
-      if (sessionId) {
-        const statusRes = await fetch(`${apiUrl}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
-          headers: { accept: "application/json" },
-        });
-        if (statusRes.ok) {
-          const statusBody = (await statusRes.json().catch(() => null)) as { orderNumber?: number } | null;
-          if (typeof statusBody?.orderNumber === "number") orderName = `#${statusBody.orderNumber}`;
-        }
-      }
-    }
-
-    if (strict && !orderName) {
-      throw new Error("Strict mode requires an order number from /orders/thanks or /orders/status, but none was returned");
-    }
-
-    log(`4. Checkout      $0 order placed${orderName ? ` (${orderName})` : ""} via hosted checkout (HTTP ${checkoutRes.status})`);
-    log(`   Thank-you URL ${thanksUrl}`);
-  } else if (checkoutRes.ok) {
-    if (strict) {
-      throw new Error(`Strict mode requires $0 checkout completion, but hosted checkout rendered HTTP ${checkoutRes.status} instead of redirecting to /orders/thanks`);
-    }
-    printPaymentProviderConfigured(checkoutRes.status);
-    return;
-  } else {
-    const body = (await checkoutRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    throw new Error(`Hosted checkout answered HTTP ${checkoutRes.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
+  const reviewHtml = await reviewRes.text();
+  const { actionUrl, fields } = parseReviewConfirmForm(reviewHtml, cart.checkoutUrl);
+  if (actionUrl.origin !== checkoutOrigin) {
+    throw new Error(`Refusing to submit review confirmation form to cross-origin URL ${actionUrl.origin} (expected ${checkoutOrigin})`);
   }
+
+  const confirmRes = await fetch(actionUrl.toString(), {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: checkoutOrigin,
+      accept: "text/html",
+    },
+    body: fields.toString(),
+  });
+
+  if (confirmRes.status !== 303) {
+    const body = (await confirmRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(`Checkout confirmation POST answered HTTP ${confirmRes.status} (expected 303)${body ? `: ${body.slice(0, 200)}` : ""}`);
+  }
+
+  const location = confirmRes.headers.get("location");
+  if (!location) {
+    throw new Error("Checkout confirmation POST (HTTP 303) had no Location header");
+  }
+  const target = new URL(location, actionUrl);
+  const isFreeOrderThanks =
+    target.origin === checkoutOrigin &&
+    target.pathname === "/orders/thanks" &&
+    Boolean(target.searchParams.get("session_id")?.startsWith("free_"));
+  if (!isFreeOrderThanks) {
+    throw new Error(`Checkout confirmation redirected to unexpected URL ${target.toString()} (expected ${checkoutOrigin}/orders/thanks?session_id=free_...)`);
+  }
+
+  const thanksUrl = target.toString();
+  const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
+  if (!thanksRes.ok) {
+    throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
+  }
+  const thanksHtml = await thanksRes.text();
+  const orderName = extractOrderNameFromHtml(thanksHtml);
+  if (!orderName) {
+    throw new Error("Order thank-you page HTML did not contain a concrete order number");
+  }
+
+  log(`4. Checkout      $0 order placed (${orderName}) via review + POST confirm (HTTP 303)`);
+  log(`   Thank-you URL ${thanksUrl}`);
 
   if (!ownerKey) {
-    if (strict) {
-      throw new Error("Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) to verify the placed order via Admin GraphQL");
-    }
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
-    log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
+    log("   Next:         ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts");
     return;
   }
 
-  const adminRes = await admin<{ orders: { nodes: AdminOrder[] } }>(ADMIN_ORDERS_QUERY);
-  const nodes = adminRes.data.orders.nodes;
-  const matched = strict
-    ? nodes.find((o) => o.name === orderName)
-    : (orderName ? nodes.find((o) => o.name === orderName) : undefined) ?? nodes[0];
-  if (!matched) {
-    if (strict) {
-      const seen = nodes.map((o) => o.name).join(", ") || "none";
-      throw new Error(`Admin GraphQL did not return order ${orderName} (returned: ${seen})`);
-    }
-    throw new Error("Admin GraphQL returned no orders after checkout completion");
+  const orgId = await resolveOwnerOrgId();
+  const orderNumber = orderName.replace(/^#/, "");
+  const restOrderRes = await fetch(`${apiUrl}/admin/v1/orgs/${encodeURIComponent(orgId)}/orders/${encodeURIComponent(orderNumber)}`, {
+    headers: {
+      authorization: `Bearer ${ownerKey}`,
+      accept: "application/json",
+    },
+  });
+  if (restOrderRes.status !== 200) {
+    throw new Error(`Direct Admin lookup for order ${orderName} answered HTTP ${restOrderRes.status}`);
   }
-  const resolvedName = matched.name || orderName || "#order";
+  const restOrderBody = (await restOrderRes.json().catch(() => null)) as {
+    order?: { id?: string; legacyId?: string; name?: string };
+  } | null;
+  const restOrder = restOrderBody?.order;
+  if (!restOrder || restOrder.name !== orderName) {
+    throw new Error(`Direct Admin lookup did not return order ${orderName} (returned: ${restOrder?.name ?? "none"})`);
+  }
+  const rawOrderId = restOrder.legacyId ?? restOrder.id;
+  if (!rawOrderId) {
+    throw new Error(`Direct Admin lookup for order ${orderName} returned no order id`);
+  }
+  const orderGid = rawOrderId.startsWith("gid://") ? rawOrderId : `gid://shopify/Order/${rawOrderId}`;
+
+  const adminRes = await admin<{ order: AdminOrder | null }>(ADMIN_ORDER_BY_ID_QUERY, { id: orderGid });
+  const matched = adminRes.data.order;
+  if (!matched || matched.name !== orderName) {
+    throw new Error(`Admin GraphQL did not return order ${orderName} (returned: ${matched?.name ?? "none"})`);
+  }
+  if (matched.displayFinancialStatus !== "PAID") {
+    throw new Error(
+      `Admin order ${matched.name} has displayFinancialStatus=${JSON.stringify(matched.displayFinancialStatus ?? null)} (expected "PAID")`,
+    );
+  }
   const orderRef = matched.name.replace(/^#/, "") || matched.legacyResourceId || matched.id.split("/").pop() || "";
   const adminOrderUrl = `${adminUrl}/orders/${encodeURIComponent(orderRef)}`;
   const totalText = formatMoney(matched.totalPriceSet?.shopMoney);
-  const statusText = matched.displayFinancialStatus ?? "PAID";
-  log(`5. Admin API     Order ${resolvedName}  ${totalText}  ${statusText}  (${formatCost(adminRes.extensions?.cost)})`);
+  log(`5. Admin API     Order ${matched.name}  ${totalText}  ${matched.displayFinancialStatus}  (${formatCost(adminRes.extensions?.cost)})`);
   log(`   Merchant UI   ${adminOrderUrl}`);
+
+  if (refundOrder) {
+    const orderTotal = matched.totalPriceSet?.shopMoney;
+    if (!orderTotal) throw new Error(`Order ${matched.name} lacks totalPriceSet.shopMoney for cleanup refund`);
+    const lines = matched.lineItems?.nodes ?? [];
+    if (lines.length === 0) throw new Error(`Order ${matched.name} has no line items to refund`);
+    const shippingMicros = matched.totalShippingPriceSet?.shopMoney ? toMicros(matched.totalShippingPriceSet.shopMoney.amount) : 0n;
+    const key = randomUUID();
+    const refundRes = await admin<{
+      refundCreate: {
+        refund: { totalRefundedSet: { shopMoney: Money } } | null;
+        userErrors: UserError[];
+      };
+    }>(
+      ADMIN_REFUND_MUTATION,
+      {
+        input: {
+          orderId: matched.id,
+          refundLineItems: lines.map((line) => ({ lineItemId: line.id, quantity: line.quantity })),
+          ...(shippingMicros > 0n ? { shipping: { fullRefund: true } } : {}),
+        },
+        key,
+      },
+      { "idempotency-key": key },
+    );
+    checkUserErrors("refundCreate", refundRes.data.refundCreate.userErrors);
+    const refunded = refundRes.data.refundCreate.refund?.totalRefundedSet.shopMoney;
+    if (!refunded) throw new Error("refundCreate returned no refund total");
+    if (refunded.currencyCode.trim().toUpperCase() !== orderTotal.currencyCode.trim().toUpperCase()
+      || toMicros(refunded.amount) !== toMicros(orderTotal.amount)) {
+      throw new Error(
+        `Cleanup refund returned ${formatMoney(refunded)}, expected ${formatMoney(orderTotal)}`,
+      );
+    }
+    const afterRes = await admin<{ order: AdminOrder | null }>(ADMIN_ORDER_BY_ID_QUERY, { id: matched.id });
+    const afterOrder = afterRes.data.order;
+    if (!afterOrder || afterOrder.displayFinancialStatus !== "REFUNDED") {
+      throw new Error(
+        `Cleanup refund for order ${matched.name} left displayFinancialStatus=${JSON.stringify(afterOrder?.displayFinancialStatus ?? null)} (expected "REFUNDED")`,
+      );
+    }
+    log(`6. Cleanup       Refunded ${formatMoney(refunded)} back to gift card ...${appliedCard?.lastCharacters ?? "2026"} (order ${matched.name} REFUNDED)`);
+  } else if (appliedCard && Number(appliedCard.balance.amount) < variant.numericPrice) {
+    log(`   Tip:          ${DEMO_GIFT_CARD_CODE} has ${formatMoney(appliedCard.balance)} left; run ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund to preserve balance.`);
+  }
 }
 
 try {

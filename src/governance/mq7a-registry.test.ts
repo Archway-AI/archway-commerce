@@ -269,14 +269,14 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // BACKUPS1 (db/0897) adds the two owner-only store backup actions (create a snapshot, set the schedule).
     // ARCHWAY-APP-V1 (db/0900) adds cm.app.install_source and cm.app.upgrade_source (level 1, owner-only).
     // Declarative config-as-code (db/0901) adds cm.config.apply (level 1).
-    assert.equal(actions.length, 420);
+    assert.equal(actions.length, 421);
     assert.deepEqual(names(DEFAULT_RULES), actions);
     assert.deepEqual(names(ACTION_ENTRIES), actions);
     assert.deepEqual(executors, actions);
-    assert.deepEqual(actions, [...M1V1_ACTIONS, ...MQ6_ACTIONS, ...Object.values(ADMIN_ACTIONS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.actions), ...Object.values(MERGE_FIX_ACTIONS).flat(), ...TAXCALC_ACTIONS, ...BASE0B_ACTIONS, ...BASE0F_ACTIONS, ...RECON1_ACTIONS, ...CORESUB1_ACTIONS, ...CORESUB3_ACTIONS, ...SUBAPP1_ACTIONS, ...BULKCODE1_ACTIONS, ...THEME_ACTIONS, ...PIXEL_ACTIONS, ...CHECKOUT_LINKS_ACTIONS, ...SEARCH_ACTIONS, ...S2B_ACTIONS, ...S3B1_ACTIONS, ...S3B2_ACTIONS, ...PLATFORM_APP_ACTIONS, "cm.app.install_source", "cm.app.upgrade_source", "cm.config.apply", "cm.function.delete", "cm.giftcard.reissue_code", "cm.shop.domain_remove", "cm.shop.rotate_storefront_token", "cm.session.console_exchange", ...C24C_ACTIONS, ...D2_ACTIONS, ...MANAGED_SHIPPING_ACTIONS, "cm.privacy.settings_update", "cm.translation.upsert", "cm.translation.delete", "cm.abandoned_checkout.bulk_archive", "cm.abandoned_checkout.update_note", "cm.subscription.billing_cycle_batch", "cm.order.payment_terms", "cm.web_pixel.configure", "cm.market.backup_region_update", "cm.market.set_catalog", "cm.channel.create", "cm.channel.update", "cm.channel.publish", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.order_edit.update_discount", "cm.order_edit.add_shipping_line", "cm.order_edit.update_shipping_line", "cm.order_edit.remove_shipping_line", "cm.fraud.override_evaluation", "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule", "cm.checkout.create_session", "cm.order.send_status_link", "cm.order.send_payment_reminder", "cm.customer.contact", "cm.customer.request_payment_method_update", "cm.email.suppression_remove", ...DIGITAL_ACTIONS, "cm.waitlist.remove", ...BULK_OPERATION_ACTIONS, ...INVENTORY_SHIPMENT_ACTIONS, ...BACKUP_ACTIONS, ...CATALOG_BATCH_ACTIONS, ...PROFILE_AND_OPTION_ACTIONS, ...MERCHANT_BATCH_ACTIONS].sort());
+    assert.deepEqual(actions, [...M1V1_ACTIONS, ...MQ6_ACTIONS, ...Object.values(ADMIN_ACTIONS).flat(), ...Object.values(BUSINESS_DOMAINS).flatMap((l) => l.actions), ...Object.values(MERGE_FIX_ACTIONS).flat(), ...TAXCALC_ACTIONS, ...BASE0B_ACTIONS, ...BASE0F_ACTIONS, ...RECON1_ACTIONS, ...CORESUB1_ACTIONS, ...CORESUB3_ACTIONS, ...SUBAPP1_ACTIONS, ...BULKCODE1_ACTIONS, ...THEME_ACTIONS, ...PIXEL_ACTIONS, ...CHECKOUT_LINKS_ACTIONS, ...SEARCH_ACTIONS, ...S2B_ACTIONS, ...S3B1_ACTIONS, ...S3B2_ACTIONS, ...PLATFORM_APP_ACTIONS, "cm.app.install_source", "cm.app.upgrade_source", "cm.config.apply", "cm.function.delete", "cm.giftcard.reissue_code", "cm.shop.domain_remove", "cm.shop.rotate_storefront_token", "cm.session.console_exchange", ...C24C_ACTIONS, ...D2_ACTIONS, ...MANAGED_SHIPPING_ACTIONS, "cm.privacy.settings_update", "cm.translation.upsert", "cm.translation.delete", "cm.abandoned_checkout.bulk_archive", "cm.abandoned_checkout.update_note", "cm.subscription.billing_cycle_batch", "cm.order.payment_terms", "cm.web_pixel.configure", "cm.market.backup_region_update", "cm.market.set_catalog", "cm.channel.create", "cm.channel.update", "cm.channel.publish", "cm.tax.create_override", "cm.tax.update_override", "cm.tax.delete_override", "cm.order_edit.update_discount", "cm.order_edit.add_shipping_line", "cm.order_edit.update_shipping_line", "cm.order_edit.remove_shipping_line", "cm.fraud.override_evaluation", "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void", "cm.payment.reconciliation_resolve", "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.paypal_connect.start", "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.disconnect", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule", "cm.checkout.create_session", "cm.order.send_status_link", "cm.order.send_payment_reminder", "cm.customer.contact", "cm.customer.request_payment_method_update", "cm.email.suppression_remove", ...DIGITAL_ACTIONS, "cm.waitlist.remove", ...BULK_OPERATION_ACTIONS, ...INVENTORY_SHIPMENT_ACTIONS, ...BACKUP_ACTIONS, ...CATALOG_BATCH_ACTIONS, ...PROFILE_AND_OPTION_ACTIONS, ...MERCHANT_BATCH_ACTIONS].sort());
   });
 
-  test("policy levels: 176 actions at level 1 and 244 at level 2, and the merged article actions keep both lanes' levels", () => {
+  test("policy levels: 177 actions at level 1 and 244 at level 2, and the merged article actions keep both lanes' levels", () => {
     const byLevel: Record<string, number> = {};
     for (const rule of Object.values(DEFAULT_RULES)) byLevel[rule.level] = (byLevel[rule.level] ?? 0) + 1;
     // #35 had 91 at level 1; m1/v1 #63 adds cm.giftcard.reissue_code at level 1; TAXCALC adds cm.order.clear_line_tax_review at level 1 and cm.order_edit.recalculate_tax at level 2.
@@ -297,7 +297,9 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
     // The two store backup actions (db/0897) are level 1, owner-only, as the custom pixel actions are.
     // ARCHWAY-APP-V1 (db/0900): cm.app.install_source and cm.app.upgrade_source are level 1.
     // Config-as-code (db/0901): cm.config.apply is level 1.
-    assert.deepEqual(byLevel, { 1: 176, 2: 244 });
+    assert.deepEqual(byLevel, { 1: 177, 2: 244 });
+    assert.equal(DEFAULT_RULES["cm.payment.reconciliation_resolve"].level, 1);
+    assert.equal(ACTIONS["cm.payment.reconciliation_resolve"].movesMoney, true);
     assert.equal(DEFAULT_RULES["cm.finance.dispute_evidence.submit"].level, 1);
     assert.equal(DEFAULT_RULES["cm.payments.stripe_connect.verify"].level, 1);
     assert.equal(DEFAULT_RULES["cm.fraud.override_evaluation"].level, 1);
@@ -482,10 +484,14 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
       "DELETE /admin/v1/orgs/:x/functions/:x",
       "GET /",
       "GET /ready",
-      "GET /playground"]) {
+      "GET /playground",
+      "POST /checkout/:x/complete",
+      "POST /checkouts/cn/:x/complete",
+      "GET /admin/v1/orgs/:x/payments/reconciliation",
+      "POST /admin/v1/orgs/:x/payments/reconciliation/:x/resolve"]) {
       assert.ok(declared.has(route), route);
     }
-    assert.equal(declared.size, 839);
+    assert.equal(declared.size, 843);
     const missing = Object.entries(ACTION_ENTRIES).filter(([, e]) => {
       const path = actionPath(e.path).replace(/\{\w+\}/g, ":x");
       // A route parameter matches any one segment: the Admin GraphQL route is /admin/api/:version/graphql.json, its entries name 2026-10.

@@ -1,0 +1,1035 @@
+import type { BadgeTone } from "../../../../../components/ui.tsx";
+import { formatMoney } from "../../../../../lib/format.ts";
+import { interpretResponse, unknownOutcomeMessage, type SettingsWriteResult, type UserError } from "../../../../../lib/settings-write.ts";
+
+export type ReconciliationProvider = "paypal" | "braintree" | "stripe" | "adyen" | "nmi" | "authorizenet";
+export type ReconciliationKind =
+  | "confirm"
+  | "capture"
+  | "authorize"
+  | "void"
+  | "refund"
+  | "refund_poll"
+  | "external_refund"
+  | "createSession";
+export type ReconciliationState =
+  | "reconciling"
+  | "needs_manual_resolution"
+  | "unknown"
+  | "unsettled_confirmed"
+  | "settled";
+export type ReconciliationResolution = "confirm" | "refund_or_void" | "bind_candidate" | "mark_failed";
+
+export type ResolveReconciliationState =
+  | "confirmed"
+  | "refused"
+  | "reconciling"
+  | "needs_manual_resolution";
+
+export type ReconciliationResolutionStatus =
+  | "resolved"
+  | "ownership_bound_pending"
+  | "provider_pending"
+  | "provider_failed"
+  | "local_settlement_pending"
+  | "checkout_release_pending";
+
+export type SettlementStage =
+  | "unresolved_provider"
+  | "provider_confirmed_awaiting_order"
+  | "locally_settled";
+
+export type ReconciliationCandidate = {
+  id: string;
+  status: string;
+  amountMinor: string;
+  currency: string;
+  createdAt: string | null;
+  correlationTag?: string | null | undefined;
+};
+
+export type ReconciliationItem = {
+  operationId: string;
+  provider: ReconciliationProvider;
+  kind: ReconciliationKind | (string & {});
+  state: ReconciliationState;
+  reason: string;
+  orderId: string | null;
+  orderNumber: number | null;
+  checkoutId: string | null;
+  providerOperationId: string | null;
+  amountMinor: string | null;
+  currency: string | null;
+  candidates: ReconciliationCandidate[];
+  createdAt: string;
+  updatedAt: string;
+  settlementStatus?: SettlementStage | "awaiting_local_order" | "settled" | (string & {}) | null;
+  providerConfirmed?: boolean | null;
+  locallySettled?: boolean | null;
+  resolutionStatus?: ReconciliationResolutionStatus | null;
+  providerStatus?: string | null;
+  nextDueAt?: string | null;
+};
+
+export type ReconciliationCounts = {
+  total: number;
+  reconciling: number;
+  needsManualResolution: number;
+  unknown: number;
+  unsettledConfirmed?: number;
+};
+
+export type ReconciliationWorkerHealth = {
+  oldestUnresolvedAt?: string | null;
+  backlogCount?: number;
+  lastSuccessAt?: string | null;
+  status?: "healthy" | "degraded" | "stalled" | (string & {});
+};
+
+export type ReconciliationQueueResponse = {
+  items: ReconciliationItem[];
+  counts: ReconciliationCounts;
+  workerHealth?: ReconciliationWorkerHealth | null;
+  nextCursor?: string | null;
+};
+
+export type ResolveReconciliationRequest = {
+  resolution: ReconciliationResolution;
+  providerReferenceId?: string;
+  reason: string;
+};
+
+export type ResolveReconciliationResponse = {
+  ok: true;
+  operationId: string;
+  provider?: ReconciliationProvider;
+  resolution: ReconciliationResolution | (string & {});
+  state: ResolveReconciliationState;
+  resolutionStatus: ReconciliationResolutionStatus;
+  resolved: boolean;
+  providerStatus: string | null;
+  nextDueAt: string | null;
+  providerReferenceId?: string | null;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  checkoutReleased?: boolean;
+};
+
+export type ReconciliationFilters = {
+  provider: "all" | ReconciliationProvider;
+  state: "all" | ReconciliationState;
+  kind: "all" | ReconciliationKind;
+  query: string;
+};
+
+const VALID_RESOLUTIONS = new Set<ReconciliationResolution>([
+  "confirm",
+  "bind_candidate",
+  "refund_or_void",
+  "mark_failed",
+]);
+
+const RESOLVED_STATE_BY_RESOLUTION: Readonly<Record<ReconciliationResolution, "confirmed" | "refused">> = {
+  confirm: "confirmed",
+  bind_candidate: "confirmed",
+  refund_or_void: "refused",
+  mark_failed: "refused",
+};
+
+const VALID_RESOLVE_STATES = new Set<ResolveReconciliationState>([
+  "confirmed",
+  "refused",
+  "reconciling",
+  "needs_manual_resolution",
+]);
+
+const TERMINAL_RESOLVE_STATES = new Set<ResolveReconciliationState>([
+  "confirmed",
+  "refused",
+]);
+
+const NON_TERMINAL_PROVIDER_STATUSES = new Set<string>([
+  "pending",
+  "processing",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "pendingsettlement",
+  "capturedpendingsettlement",
+  "pending_settlement",
+  "pending_provider",
+  "created",
+  "saved",
+  "approved",
+  "payer_action_required",
+  "authorizing",
+  "action",
+  "open",
+  "requires_action",
+  "requires_capture",
+  "requires_confirmation",
+  "requires_payment_method",
+  "reconciling",
+  "queued",
+  "in_progress",
+  "unknown",
+]);
+
+const CONFIRMED_FAILED_PROVIDER_STATUSES = new Set<string>([
+  "failed",
+  "declined",
+  "denied",
+  "error",
+  "refused",
+  "rejected",
+  "expired",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "canceled",
+  "cancelled",
+]);
+
+const VALID_RESOLUTION_STATUSES = new Set<ReconciliationResolutionStatus>([
+  "resolved",
+  "ownership_bound_pending",
+  "provider_pending",
+  "provider_failed",
+  "local_settlement_pending",
+  "checkout_release_pending",
+]);
+
+export const PROVIDER_LABELS: Record<ReconciliationProvider, string> = {
+  paypal: "PayPal",
+  braintree: "Braintree",
+  stripe: "Stripe",
+  adyen: "Adyen",
+  nmi: "NMI",
+  authorizenet: "Authorize.Net",
+};
+
+export const KIND_LABELS: Record<ReconciliationKind, string> = {
+  confirm: "Payment confirmation",
+  capture: "Capture",
+  authorize: "Authorization",
+  void: "Void",
+  refund: "Refund",
+  refund_poll: "Refund poll",
+  external_refund: "External refund",
+  createSession: "Session creation",
+};
+
+export function providerLabel(provider: string): string {
+  return (PROVIDER_LABELS as Record<string, string | undefined>)[provider] ?? provider;
+}
+
+export function kindLabel(kind: string): string {
+  return (KIND_LABELS as Record<string, string | undefined>)[kind] ?? kind;
+}
+
+export function formatReconciliationAmount(amountMinor: string | null, currency: string | null): string {
+  if (amountMinor === null || amountMinor === "") return "—";
+  if (!currency || currency.trim().length !== 3) return `${amountMinor} minor units`;
+  return formatMoney(amountMinor, currency);
+}
+
+export const STATE_META: Record<ReconciliationState, { label: string; tone: BadgeTone }> = {
+  needs_manual_resolution: { label: "Needs manual resolution", tone: "danger" },
+  unknown: { label: "Outcome unknown", tone: "warning" },
+  reconciling: { label: "Reconciling", tone: "info" },
+  unsettled_confirmed: { label: "Provider confirmed · awaiting order", tone: "warning" },
+  settled: { label: "Locally settled", tone: "success" },
+};
+
+export const RESOLUTION_STATUS_META: Record<
+  ReconciliationResolutionStatus,
+  { label: string; tone: BadgeTone; message: string }
+> = {
+  resolved: {
+    label: "Resolved",
+    tone: "success",
+    message: "The operation is fully resolved and settled.",
+  },
+  ownership_bound_pending: {
+    label: "Ownership bound · settlement pending",
+    tone: "warning",
+    message: "Provider ownership was bound, but settlement has not completed yet. This operation remains in the queue until settled.",
+  },
+  provider_pending: {
+    label: "Provider settlement pending",
+    tone: "warning",
+    message: "The provider accepted the action, but settlement is still pending. This operation remains in the queue until confirmed.",
+  },
+  provider_failed: {
+    label: "Provider reported failure",
+    tone: "danger",
+    message: "The provider reported that the operation failed. This operation remains in the queue for manual review.",
+  },
+  local_settlement_pending: {
+    label: "Provider confirmed · local settlement pending",
+    tone: "warning",
+    message: "The provider confirmed funds, but local settlement is still pending. This operation remains in the queue until local settlement completes.",
+  },
+  checkout_release_pending: {
+    label: "Checkout release pending",
+    tone: "warning",
+    message: "The provider reversal succeeded, but checkout release is still pending. This operation remains in the queue until release completes.",
+  },
+};
+
+export const SETTLEMENT_STAGE_META: Record<
+  SettlementStage,
+  { label: string; shortLabel: string; tone: BadgeTone; description: string }
+> = {
+  unresolved_provider: {
+    label: "Unresolved at provider",
+    shortLabel: "Unresolved provider operation",
+    tone: "warning",
+    description: "Provider outcome is not yet confirmed.",
+  },
+  provider_confirmed_awaiting_order: {
+    label: "Provider confirmed · awaiting order",
+    shortLabel: "Awaiting local order settlement",
+    tone: "warning",
+    description: "The provider confirmed funds, but no local order has settled yet.",
+  },
+  locally_settled: {
+    label: "Locally settled order",
+    shortLabel: "Locally settled order",
+    tone: "success",
+    description: "The local order is committed and settled.",
+  },
+};
+
+/**
+ * Classifies a queue item into one of three merchant-facing settlement stages:
+ * `locally_settled` (the operation or order settled locally),
+ * `provider_confirmed_awaiting_order` (the provider confirmed funds, awaiting local order settlement),
+ * or `unresolved_provider` (the provider outcome is still unknown, reconciling, or needs manual resolution).
+ */
+export function settlementStageOf(item: ReconciliationItem): SettlementStage {
+  if (
+    item.state === "settled" ||
+    item.settlementStatus === "locally_settled" ||
+    item.settlementStatus === "settled" ||
+    item.locallySettled === true
+  ) {
+    return "locally_settled";
+  }
+
+  if (
+    item.resolutionStatus === "local_settlement_pending" ||
+    item.state === "unsettled_confirmed" ||
+    item.reason === "confirmed_checkout_unsettled" ||
+    item.settlementStatus === "provider_confirmed_awaiting_order" ||
+    item.settlementStatus === "awaiting_local_order" ||
+    (item.providerConfirmed === true && !item.orderId) ||
+    (item.orderId === null &&
+      item.providerOperationId !== null &&
+      (item.kind === "confirm" || item.kind === "capture") &&
+      /after_capture|confirmed|unsettled/i.test(item.reason))
+  ) {
+    return "provider_confirmed_awaiting_order";
+  }
+
+  return "unresolved_provider";
+}
+
+export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
+  return (
+    item.reason === "confirmed_checkout_unsettled" ||
+    item.resolutionStatus === "local_settlement_pending" ||
+    settlementStageOf(item) === "provider_confirmed_awaiting_order"
+  );
+}
+
+/**
+ * Returns a contradiction description when a reconciliation resolution response combines mutually
+ * incompatible fields (for example `resolved: true` with a non-terminal state, pending providerStatus,
+ * scheduled `nextDueAt`, or `checkoutReleased: false`), or null when coherent.
+ */
+export function reconciliationResponseContradiction(res: ResolveReconciliationResponse): string | null {
+  const normalizedResolution = typeof res.resolution === "string" ? res.resolution.trim() : "";
+  if (!VALID_RESOLUTIONS.has(normalizedResolution as ReconciliationResolution)) {
+    return `unknown resolution=${res.resolution}`;
+  }
+  const resolution = normalizedResolution as ReconciliationResolution;
+
+  if (!VALID_RESOLVE_STATES.has(res.state)) {
+    return `unknown state=${res.state}`;
+  }
+  if (!VALID_RESOLUTION_STATUSES.has(res.resolutionStatus)) {
+    return `unknown resolutionStatus=${res.resolutionStatus}`;
+  }
+
+  const normalizedProviderStatus = res.providerStatus?.trim().toLowerCase() || null;
+
+  if (res.resolved) {
+    if (res.resolutionStatus !== "resolved") {
+      return `resolved=true contradicts resolutionStatus=${res.resolutionStatus}`;
+    }
+    if (!TERMINAL_RESOLVE_STATES.has(res.state)) {
+      return `resolved=true contradicts non-terminal state=${res.state}`;
+    }
+    const expectedState = RESOLVED_STATE_BY_RESOLUTION[resolution];
+    if (res.state !== expectedState) {
+      return `resolved=true contradicts resolution=${resolution} with state=${res.state} (expected ${expectedState})`;
+    }
+    if (res.nextDueAt !== null) {
+      return `resolved=true contradicts scheduled nextDueAt=${res.nextDueAt}`;
+    }
+    if (res.checkoutReleased === false) {
+      return "resolved=true contradicts checkoutReleased=false";
+    }
+    if (normalizedProviderStatus === null) {
+      return "resolved=true requires non-empty providerStatus";
+    }
+    if (NON_TERMINAL_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
+      return `resolved=true contradicts non-terminal providerStatus=${res.providerStatus}`;
+    }
+    if (res.state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
+      return `state=confirmed contradicts failed providerStatus=${res.providerStatus}`;
+    }
+    return null;
+  }
+
+  if (res.resolutionStatus === "resolved") {
+    return "resolved=false contradicts resolutionStatus=resolved";
+  }
+  if (TERMINAL_RESOLVE_STATES.has(res.state)) {
+    return `resolved=false contradicts terminal state=${res.state}`;
+  }
+  switch (res.resolutionStatus) {
+    case "ownership_bound_pending":
+    case "provider_pending":
+      if (res.state !== "reconciling") {
+        return `resolutionStatus=${res.resolutionStatus} requires state=reconciling, got ${res.state}`;
+      }
+      if (res.nextDueAt === null) {
+        return `resolutionStatus=${res.resolutionStatus} requires non-null nextDueAt`;
+      }
+      break;
+    case "checkout_release_pending":
+      if (res.state !== "reconciling") {
+        return `resolutionStatus=checkout_release_pending requires state=reconciling, got ${res.state}`;
+      }
+      if (res.nextDueAt === null) {
+        return "resolutionStatus=checkout_release_pending requires non-null nextDueAt";
+      }
+      if (res.checkoutReleased !== false) {
+        return `resolutionStatus=checkout_release_pending requires checkoutReleased=false`;
+      }
+      break;
+    case "provider_failed":
+      if (res.state !== "needs_manual_resolution") {
+        return `resolutionStatus=provider_failed requires state=needs_manual_resolution, got ${res.state}`;
+      }
+      if (res.nextDueAt !== null) {
+        return `resolutionStatus=provider_failed requires nextDueAt=null, got ${res.nextDueAt}`;
+      }
+      break;
+    case "local_settlement_pending":
+      if (res.state !== "reconciling" && res.state !== "needs_manual_resolution") {
+        return `resolutionStatus=local_settlement_pending requires state=reconciling or needs_manual_resolution, got ${res.state}`;
+      }
+      if (res.state === "reconciling" && res.nextDueAt === null) {
+        return "resolutionStatus=local_settlement_pending with state=reconciling requires non-null nextDueAt";
+      }
+      if (res.state === "needs_manual_resolution" && res.nextDueAt !== null) {
+        return `resolutionStatus=local_settlement_pending with state=needs_manual_resolution requires nextDueAt=null, got ${res.nextDueAt}`;
+      }
+      break;
+  }
+  return null;
+}
+
+/**
+ * Strict wire-contract boundary parser for POST /payments/reconciliation/:operationId/resolve.
+ * Returns null on missing/malformed contract fields, `ok !== true`, or contradictory combinations so callers fail closed.
+ */
+export function parseResolveReconciliationResponse(
+  raw: unknown,
+  expectedOperationId?: string,
+): ResolveReconciliationResponse | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+
+  if (rec.ok !== true) return null;
+  if (typeof rec.operationId !== "string" || !rec.operationId.trim()) return null;
+  const operationId = rec.operationId.trim();
+  if (expectedOperationId && operationId !== expectedOperationId) return null;
+
+  if (
+    typeof rec.resolution !== "string" ||
+    !VALID_RESOLUTIONS.has(rec.resolution.trim() as ReconciliationResolution)
+  ) {
+    return null;
+  }
+  const resolution = rec.resolution.trim() as ReconciliationResolution;
+
+  if (typeof rec.state !== "string" || !VALID_RESOLVE_STATES.has(rec.state as ResolveReconciliationState)) {
+    return null;
+  }
+  const state = rec.state as ResolveReconciliationState;
+
+  if (
+    typeof rec.resolutionStatus !== "string" ||
+    !VALID_RESOLUTION_STATUSES.has(rec.resolutionStatus as ReconciliationResolutionStatus)
+  ) {
+    return null;
+  }
+  const resolutionStatus = rec.resolutionStatus as ReconciliationResolutionStatus;
+
+  if (typeof rec.resolved !== "boolean") return null;
+
+  if (rec.providerStatus !== null && (typeof rec.providerStatus !== "string" || !rec.providerStatus.trim())) {
+    return null;
+  }
+  const providerStatus = rec.providerStatus === null ? null : rec.providerStatus.trim();
+
+  if (rec.nextDueAt !== null && (typeof rec.nextDueAt !== "string" || !rec.nextDueAt.trim())) {
+    return null;
+  }
+  const nextDueAt = rec.nextDueAt === null ? null : rec.nextDueAt.trim();
+
+  if (rec.checkoutReleased !== undefined && typeof rec.checkoutReleased !== "boolean") {
+    return null;
+  }
+
+  const provider =
+    typeof rec.provider === "string" && rec.provider in PROVIDER_LABELS
+      ? (rec.provider as ReconciliationProvider)
+      : undefined;
+  const providerReferenceId =
+    rec.providerReferenceId === null
+      ? null
+      : typeof rec.providerReferenceId === "string" && rec.providerReferenceId.trim()
+        ? rec.providerReferenceId.trim()
+        : undefined;
+  const resolvedBy =
+    typeof rec.resolvedBy === "string" && rec.resolvedBy.trim() ? rec.resolvedBy.trim() : undefined;
+  const resolvedAt =
+    typeof rec.resolvedAt === "string" && rec.resolvedAt.trim() ? rec.resolvedAt.trim() : undefined;
+  const checkoutReleased = typeof rec.checkoutReleased === "boolean" ? rec.checkoutReleased : undefined;
+
+  const parsed: ResolveReconciliationResponse = {
+    ok: true,
+    operationId,
+    ...(provider !== undefined ? { provider } : {}),
+    resolution,
+    state,
+    resolutionStatus,
+    resolved: rec.resolved,
+    providerStatus,
+    nextDueAt,
+    ...(providerReferenceId !== undefined ? { providerReferenceId } : {}),
+    ...(resolvedBy !== undefined ? { resolvedBy } : {}),
+    ...(resolvedAt !== undefined ? { resolvedAt } : {}),
+    ...(checkoutReleased !== undefined ? { checkoutReleased } : {}),
+  };
+
+  if (reconciliationResponseContradiction(parsed) !== null) return null;
+  return parsed;
+}
+
+/** True ONLY when the shared wire contract proves the operation is completely resolved with no scheduled follow-up or contradictory fields. */
+export function isResolutionFullyResolved(res: ResolveReconciliationResponse): boolean {
+  return (
+    res.resolved === true &&
+    res.resolutionStatus === "resolved" &&
+    reconciliationResponseContradiction(res) === null
+  );
+}
+
+export function isResolutionStillPending(res: ResolveReconciliationResponse): boolean {
+  return !isResolutionFullyResolved(res);
+}
+
+export function applyPendingResolutionToItem(
+  item: ReconciliationItem,
+  res: ResolveReconciliationResponse,
+): ReconciliationItem {
+  const nextState: ReconciliationState =
+    res.resolutionStatus === "provider_failed" || res.state === "needs_manual_resolution"
+      ? "needs_manual_resolution"
+      : "reconciling";
+
+  const nextReason = (() => {
+    switch (res.resolutionStatus) {
+      case "checkout_release_pending":
+        return "checkout_release_pending";
+      case "local_settlement_pending":
+        return "confirmed_checkout_unsettled";
+      case "ownership_bound_pending":
+        return "ownership_bound_pending";
+      case "provider_failed":
+        return "reconciled_provider_failed";
+      case "provider_pending":
+        return "reconciled_provider_pending";
+      default:
+        return res.checkoutReleased === false ? "checkout_release_pending" : item.reason;
+    }
+  })();
+
+  return {
+    ...item,
+    state: nextState,
+    reason: nextReason,
+    resolutionStatus: res.resolutionStatus,
+    providerStatus: res.providerStatus,
+    nextDueAt: res.nextDueAt,
+    providerOperationId: res.providerReferenceId ?? item.providerOperationId,
+    updatedAt: res.resolvedAt || item.updatedAt,
+    ...(res.resolutionStatus === "local_settlement_pending"
+      ? {
+          providerConfirmed: true,
+          locallySettled: false,
+          settlementStatus: "provider_confirmed_awaiting_order" as const,
+        }
+      : {}),
+  };
+}
+
+export function workerHealthTone(status?: string | null): BadgeTone {
+  const normalized = (status ?? "").trim().toLowerCase();
+  if (normalized === "healthy" || normalized === "ok") return "success";
+  if (normalized === "degraded" || normalized === "lagging" || normalized === "warning") return "warning";
+  if (normalized === "stalled" || normalized === "error" || normalized === "unhealthy") return "danger";
+  return "neutral";
+}
+
+export type ResolutionOption = {
+  value: ReconciliationResolution;
+  label: string;
+  description: string;
+};
+
+export const RESOLUTION_OPTIONS: readonly ResolutionOption[] = [
+  {
+    value: "bind_candidate",
+    label: "Bind to provider candidate",
+    description: "Link this pending operation to a verified PayPal, Braintree, or Stripe transaction ID.",
+  },
+  {
+    value: "confirm",
+    label: "Confirm operation",
+    description: "Mark the operation confirmed after verifying settlement in the provider dashboard.",
+  },
+  {
+    value: "refund_or_void",
+    label: "Refund or void payment",
+    description: "Reverse an ambiguous capture or authorization (for example, after a shipping address mismatch).",
+  },
+  {
+    value: "mark_failed",
+    label: "Mark as failed",
+    description: "Close the operation as failed after verifying no funds moved at the provider.",
+  },
+];
+
+export function defaultResolutionFor(item: ReconciliationItem): ReconciliationResolution {
+  if (item.candidates.length > 0) return "bind_candidate";
+  if (!["refund", "refund_poll", "external_refund"].includes(item.kind) && /address.*mismatch/i.test(item.reason)) {
+    return "refund_or_void";
+  }
+  return "confirm";
+}
+
+export function filterReconciliationItems(
+  items: readonly ReconciliationItem[],
+  filters: ReconciliationFilters,
+): ReconciliationItem[] {
+  const needle = filters.query.trim().toLowerCase();
+  return items.filter((item) => {
+    if (filters.provider !== "all" && item.provider !== filters.provider) return false;
+    if (filters.state !== "all") {
+      if (filters.state === "unsettled_confirmed") {
+        if (!isUnsettledConfirmedItem(item)) {
+          return false;
+        }
+      } else if (item.state !== filters.state) {
+        return false;
+      }
+    }
+    if (filters.kind !== "all" && item.kind !== filters.kind) return false;
+    if (!needle) return true;
+    const haystacks = [
+      item.operationId,
+      item.reason,
+      item.orderId ?? "",
+      item.orderNumber !== null ? `#${item.orderNumber}` : "",
+      item.orderNumber !== null ? String(item.orderNumber) : "",
+      item.checkoutId ?? "",
+      item.providerOperationId ?? "",
+      item.providerStatus ?? "",
+      ...item.candidates.flatMap((c) => [c.id, c.correlationTag ?? ""]),
+    ];
+    return haystacks.some((value) => value.toLowerCase().includes(needle));
+  });
+}
+
+export function recomputeReconciliationCounts(items: readonly ReconciliationItem[]): ReconciliationCounts {
+  let reconciling = 0;
+  let needsManualResolution = 0;
+  let unknown = 0;
+  let unsettledConfirmed = 0;
+  for (const item of items) {
+    if (item.state === "reconciling") reconciling += 1;
+    else if (item.state === "needs_manual_resolution") needsManualResolution += 1;
+    else if (item.state === "unknown") unknown += 1;
+    if (isUnsettledConfirmedItem(item)) unsettledConfirmed += 1;
+  }
+  return {
+    total: items.length,
+    reconciling,
+    needsManualResolution,
+    unknown,
+    ...(unsettledConfirmed > 0 ? { unsettledConfirmed } : {}),
+  };
+}
+
+/**
+ * Ensures reported counts never under-count visible unresolved items (for example, when a freshly
+ * preserved pending settlement item is present in `items` or when server counts omit a category).
+ */
+export function normalizeReconciliationCounts(
+  items: readonly ReconciliationItem[],
+  rawCounts?: Partial<ReconciliationCounts> | null,
+): ReconciliationCounts {
+  const computed = recomputeReconciliationCounts(items);
+  if (!rawCounts || typeof rawCounts.total !== "number" || !Number.isFinite(rawCounts.total)) {
+    return computed;
+  }
+  const reconciling = Math.max(
+    typeof rawCounts.reconciling === "number" && Number.isFinite(rawCounts.reconciling) ? rawCounts.reconciling : 0,
+    computed.reconciling,
+  );
+  const needsManualResolution = Math.max(
+    typeof rawCounts.needsManualResolution === "number" && Number.isFinite(rawCounts.needsManualResolution)
+      ? rawCounts.needsManualResolution
+      : 0,
+    computed.needsManualResolution,
+  );
+  const unknown = Math.max(
+    typeof rawCounts.unknown === "number" && Number.isFinite(rawCounts.unknown) ? rawCounts.unknown : 0,
+    computed.unknown,
+  );
+  const total = Math.max(rawCounts.total, items.length, reconciling + needsManualResolution + unknown);
+  const unsettledConfirmed =
+    rawCounts.unsettledConfirmed !== undefined || computed.unsettledConfirmed !== undefined
+      ? Math.max(
+          typeof rawCounts.unsettledConfirmed === "number" && Number.isFinite(rawCounts.unsettledConfirmed)
+            ? rawCounts.unsettledConfirmed
+            : 0,
+          computed.unsettledConfirmed ?? 0,
+        )
+      : undefined;
+  return {
+    total,
+    reconciling,
+    needsManualResolution,
+    unknown,
+    ...(unsettledConfirmed !== undefined ? { unsettledConfirmed } : {}),
+  };
+}
+
+/**
+ * Merges a fresh server queue snapshot with any just-submitted pending settlement operation so reload/refresh
+ * preserves pending settlement items, retains resolution metadata, and keeps unresolved counts accurate.
+ */
+export function reconcileRefreshedQueue(
+  refreshed: ReconciliationQueueResponse,
+  pendingOp?: {
+    operationId: string;
+    resolution: ResolveReconciliationResponse;
+    fallbackItem: ReconciliationItem;
+  } | null,
+  knownPendingReceipts: readonly ResolveReconciliationResponse[] = [],
+): ReconciliationQueueResponse {
+  const receiptByOpId = new Map<string, ResolveReconciliationResponse>();
+  for (const r of knownPendingReceipts) {
+    if (!receiptByOpId.has(r.operationId)) receiptByOpId.set(r.operationId, r);
+  }
+  if (pendingOp) {
+    receiptByOpId.set(pendingOp.operationId, pendingOp.resolution);
+  }
+
+  const serverItems = refreshed.items.map((item) => {
+    const receipt = receiptByOpId.get(item.operationId);
+    if (!receipt) return item;
+    const receiptQueueState: ReconciliationState | null =
+      receipt.state === "reconciling" || receipt.state === "needs_manual_resolution"
+        ? receipt.state
+        : null;
+    if (!receiptQueueState || item.state !== receiptQueueState) return item;
+    return {
+      ...item,
+      resolutionStatus: item.resolutionStatus ?? receipt.resolutionStatus,
+      providerStatus: item.providerStatus ?? receipt.providerStatus,
+      nextDueAt: item.nextDueAt ?? receipt.nextDueAt,
+    };
+  });
+
+  const nextItems =
+    pendingOp && !serverItems.some((item) => item.operationId === pendingOp.operationId)
+      ? mergeReconciliationPages(serverItems, [pendingOp.fallbackItem])
+      : serverItems;
+
+  return {
+    ...refreshed,
+    items: nextItems,
+    counts: normalizeReconciliationCounts(nextItems, refreshed.counts),
+  };
+}
+
+export function decrementReconciliationCounts(
+  counts: ReconciliationCounts,
+  removed: ReconciliationItem | ReconciliationState,
+): ReconciliationCounts {
+  const removedState = typeof removed === "string" ? removed : removed.state;
+  const wasUnsettledConfirmed =
+    typeof removed === "string" ? removed === "unsettled_confirmed" : isUnsettledConfirmedItem(removed);
+  const next: ReconciliationCounts = {
+    total: Math.max(0, counts.total - 1),
+    reconciling: removedState === "reconciling" ? Math.max(0, counts.reconciling - 1) : counts.reconciling,
+    needsManualResolution:
+      removedState === "needs_manual_resolution"
+        ? Math.max(0, counts.needsManualResolution - 1)
+        : counts.needsManualResolution,
+    unknown: removedState === "unknown" ? Math.max(0, counts.unknown - 1) : counts.unknown,
+    ...(counts.unsettledConfirmed !== undefined
+      ? {
+          unsettledConfirmed: wasUnsettledConfirmed
+            ? Math.max(0, counts.unsettledConfirmed - 1)
+            : counts.unsettledConfirmed,
+        }
+      : {}),
+  };
+  return next;
+}
+
+export function transitionReconciliationCounts(
+  counts: ReconciliationCounts,
+  before: ReconciliationItem,
+  after: ReconciliationItem,
+): ReconciliationCounts {
+  const delta = (state: ReconciliationState) =>
+    (after.state === state ? 1 : 0) - (before.state === state ? 1 : 0);
+  const unsettledDelta =
+    (isUnsettledConfirmedItem(after) ? 1 : 0) - (isUnsettledConfirmedItem(before) ? 1 : 0);
+  return {
+    total: counts.total,
+    reconciling: Math.max(0, counts.reconciling + delta("reconciling")),
+    needsManualResolution: Math.max(0, counts.needsManualResolution + delta("needs_manual_resolution")),
+    unknown: Math.max(0, counts.unknown + delta("unknown")),
+    ...(counts.unsettledConfirmed !== undefined
+      ? { unsettledConfirmed: Math.max(0, counts.unsettledConfirmed + unsettledDelta) }
+      : {}),
+  };
+}
+
+const BACKEND_RECONCILIATION_STATES = new Set<string>([
+  "reconciling",
+  "needs_manual_resolution",
+  "unknown",
+]);
+
+export function mergeReconciliationPages(
+  existing: readonly ReconciliationItem[],
+  incoming: readonly ReconciliationItem[],
+): ReconciliationItem[] {
+  const byId = new Map<string, number>();
+  const merged: ReconciliationItem[] = [];
+  for (const item of existing) {
+    byId.set(item.operationId, merged.length);
+    merged.push(item);
+  }
+  for (const item of incoming) {
+    const idx = byId.get(item.operationId);
+    if (idx !== undefined) {
+      merged[idx] = item;
+    } else {
+      byId.set(item.operationId, merged.length);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export async function fetchReconciliationQueue(args: {
+  cursor?: string;
+  provider?: "all" | ReconciliationProvider;
+  state?: "all" | ReconciliationState;
+} = {}): Promise<{ ok: true; data: ReconciliationQueueResponse } | { ok: false; error: string }> {
+  const params = new URLSearchParams();
+  if (args.cursor) params.set("cursor", args.cursor);
+  if (args.provider && args.provider !== "all") params.set("provider", args.provider);
+  if (args.state && BACKEND_RECONCILIATION_STATES.has(args.state)) params.set("state", args.state);
+  const qs = params.toString();
+  const url = qs ? `/api/admin/payments/reconciliation?${qs}` : "/api/admin/payments/reconciliation";
+
+  let res: Response;
+  try {
+    res = await fetch(url, { method: "GET" });
+  } catch {
+    return { ok: false, error: "Could not load payment operations. Check your connection and try again." };
+  }
+
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok) {
+    const msg = typeof json?.error === "string" && json.error.trim()
+      ? json.error.trim()
+      : `Could not load payment operations (${res.status}).`;
+    return { ok: false, error: msg };
+  }
+  if (!json || !Array.isArray(json.items)) {
+    return { ok: false, error: "The server returned an unexpected reconciliation page response." };
+  }
+
+  const items = json.items as ReconciliationItem[];
+  const rawCounts = json.counts as ReconciliationCounts | undefined;
+  const counts = normalizeReconciliationCounts(items, rawCounts);
+  const nextCursor = typeof json.nextCursor === "string" && json.nextCursor.trim() ? json.nextCursor.trim() : null;
+  const workerHealth =
+    json.workerHealth && typeof json.workerHealth === "object" && !Array.isArray(json.workerHealth)
+      ? (json.workerHealth as ReconciliationWorkerHealth)
+      : undefined;
+
+  return {
+    ok: true,
+    data: {
+      items,
+      counts,
+      nextCursor,
+      ...(workerHealth !== undefined ? { workerHealth } : {}),
+    },
+  };
+}
+
+export async function fetchReconciliationPage(args: {
+  cursor: string;
+  provider?: "all" | ReconciliationProvider;
+  state?: "all" | ReconciliationState;
+}): Promise<{ ok: true; data: ReconciliationQueueResponse } | { ok: false; error: string }> {
+  return fetchReconciliationQueue(args);
+}
+
+function stableDigest(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(13, "0");
+}
+
+export function reconciliationIdempotencyKey(
+  operationId: string,
+  body: ResolveReconciliationRequest,
+): string {
+  const safeOp = operationId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  const digest = stableDigest(JSON.stringify([operationId, body.resolution, body.providerReferenceId ?? "", body.reason]));
+  return `recon-${safeOp}-${body.resolution}-${digest}`;
+}
+
+export type BuildResolutionResult =
+  | { ok: true; body: ResolveReconciliationRequest; idempotencyKey: string }
+  | { ok: false; error: string };
+
+export function buildResolutionPayload(
+  item: ReconciliationItem,
+  draft: {
+    resolution: ReconciliationResolution;
+    providerReferenceId?: string | null | undefined;
+    reason: string;
+  },
+): BuildResolutionResult {
+  const reason = (draft.reason ?? "").trim();
+  if (!reason) {
+    return { ok: false, error: "Enter an audit reason explaining how this operation was verified." };
+  }
+
+  const providerReferenceId = (draft.providerReferenceId ?? "").trim();
+  if (draft.resolution === "bind_candidate") {
+    if (!providerReferenceId) {
+      return {
+        ok: false,
+        error: item.candidates.length > 0
+          ? "Select a matching provider candidate before binding."
+          : "Enter the provider reference ID to bind to this operation.",
+      };
+    }
+  }
+
+  const body: ResolveReconciliationRequest = {
+    resolution: draft.resolution,
+    ...(providerReferenceId ? { providerReferenceId } : {}),
+    reason,
+  };
+  return {
+    ok: true,
+    body,
+    idempotencyKey: reconciliationIdempotencyKey(item.operationId, body),
+  };
+}
+
+export async function resolveReconciliationOperation(
+  operationId: string,
+  body: ResolveReconciliationRequest,
+  idempotencyKey: string,
+): Promise<SettingsWriteResult<ResolveReconciliationResponse>> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/admin/payments/reconciliation/${encodeURIComponent(operationId)}/resolve`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": idempotencyKey,
+      },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { kind: "error", message: unknownOutcomeMessage(true), userErrors: [] };
+  }
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (
+    !json ||
+    res.status >= 500 ||
+    res.status === 408 ||
+    (res.status === 409 && json.error === "in_progress") ||
+    (res.status === 202 && json.status !== "pending_approval")
+  ) {
+    return { kind: "error", message: unknownOutcomeMessage(true), userErrors: [] };
+  }
+
+  const interpreted = interpretResponse<Record<string, unknown>>(res.status, json);
+  if (interpreted.kind !== "ok") return interpreted;
+
+  if (json.ok === false) {
+    const userErrors = Array.isArray(json.userErrors) ? (json.userErrors as UserError[]) : [];
+    const msg =
+      userErrors[0]?.message ??
+      (typeof json.error === "string" && json.error.trim()
+        ? json.error.trim()
+        : typeof json.message === "string" && json.message.trim()
+          ? json.message.trim()
+          : "The reconciliation resolution was not accepted. The operation remains open.");
+    return { kind: "error", message: msg, userErrors };
+  }
+
+  const parsed = parseResolveReconciliationResponse(json, operationId);
+  if (!parsed) {
+    return {
+      kind: "error",
+      message: "The server returned an incomplete or contradictory reconciliation response. Refresh the queue to verify the operation state before retrying.",
+      userErrors: [],
+    };
+  }
+
+  return { kind: "ok", data: parsed };
+}

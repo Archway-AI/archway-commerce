@@ -83,8 +83,10 @@ describe("every route finds its shop in one place", () => {
     return [...seen.values()];
   };
 
-  test("tips and printable receipts require buyer capabilities", () => {
+  test("tips, zero-due checkout confirmations, and printable receipts require buyer capabilities", () => {
     assert.ok("capability" in classOf("POST", "/checkouts/cn/:token/tip")!);
+    assert.ok("capability" in classOf("POST", "/checkouts/cn/:token/complete")!);
+    assert.ok("capability" in classOf("POST", "/checkout/:token/complete")!);
     assert.ok("capability" in classOf("GET", "/orders/status/:orgId/:legacyId{[0-9]{1,18}}/receipt")!);
   });
 
@@ -112,7 +114,7 @@ describe("every route finds its shop in one place", () => {
   test("routing and acceptance resolve through the shop staff key", () => {
     const routes = declared().filter(r => r.path.startsWith("/admin/v1/orgs/:orgId/payments/"));
     const paths = routes.map(r => `${r.method} ${r.path.slice("/admin/v1/orgs/:orgId/payments/".length)}`).sort();
-    assert.deepEqual(paths, ["GET acceptance", "GET routing-rules", "POST paypal-connect/complete", "POST paypal-connect/disconnect", "POST paypal-connect/start", "POST paypal-connect/verify", "POST routing-rules", "POST routing-rules/:ruleId/retire", "POST stripe-connect/complete", "POST stripe-connect/disconnect", "POST stripe-connect/start", "POST stripe-connect/verify"]);
+    assert.deepEqual(paths, ["GET acceptance", "GET reconciliation", "GET routing-rules", "POST paypal-connect/complete", "POST paypal-connect/disconnect", "POST paypal-connect/start", "POST paypal-connect/verify", "POST reconciliation/:operationId/resolve", "POST routing-rules", "POST routing-rules/:ruleId/retire", "POST stripe-connect/complete", "POST stripe-connect/disconnect", "POST stripe-connect/start", "POST stripe-connect/verify"]);
     for (const { method, path } of routes) assert.deepEqual(classOf(method, path), { via: "staffKey" });
   });
 

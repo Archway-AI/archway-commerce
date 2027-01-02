@@ -44,7 +44,7 @@ import { lockCustomersOf } from "../customer/holders.ts";
 import type { CheckoutSession, StripeEvent } from "./stripe.ts";
 import type { SnapshotLine } from "./start.ts";
 import { attachContract } from "../subscriptions/contract-create.ts";
-import { requestedRecurringShipping, trialSignup } from "../subscriptions/checkout.ts";
+import { requestedRecurringShipping, SUBSCRIPTION_NET_ONETIME_KEY, trialSignup } from "../subscriptions/checkout.ts";
 import { mailingAddress, mailingAddressFromStripe } from "../orders/address.ts";
 import type { StripeAddressDetails } from "../orders/address.ts";
 import { queueOrderCreated, queueOrderPaid, type PaymentTiming } from "../orders/common.ts";
@@ -477,10 +477,13 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
     lines: new Map(items.flatMap((i) => (i.metadata?.cart_line_id ? [[i.metadata.cart_line_id, BigInt(i.amount_discount!)] as const] : []))),
     shipping: sumMinor(items.filter((i) => !i.metadata?.cart_line_id).map((i) => BigInt(i.amount_discount!))),
   } : null;
-  const trial = checkout.mode === "subscription" ? trialSignup(snapshot, shipping, requestedRecurringShipping(session.metadata) > 0n, receipt, signupTax) : null;
+  const netOneTimeLines = session.metadata?.[SUBSCRIPTION_NET_ONETIME_KEY] === "1";
+  const trial = checkout.mode === "subscription"
+    ? trialSignup(snapshot, shipping, requestedRecurringShipping(session.metadata) > 0n, receipt, signupTax, { netOneTimeLines })
+    : null;
   // Stripe's receipt could not be read: the lines would hold the documented split, which can differ from Stripe's by a cent. A fresh event is not
   // consumed (Stripe sends it again, for up to three days); one still failing after a day makes the order on that split, held for a person.
-  if (trial && !receipt && session.archway_line_items_lookup) {
+  if (trial && !netOneTimeLines && !receipt && session.archway_line_items_lookup) {
     if (Date.now() - ctx.now.getTime() < RECEIPT_RETRY_MS) throw new Error(`Stripe's receipt of the coupon of session ${session.id} could not be read: the event is kept for Stripe to send again`);
     flag("Stripe's receipt of the coupon could not be read: each line and the shipping hold the documented split of it, which can differ from Stripe's by a cent", true);
   }

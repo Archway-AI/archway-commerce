@@ -143,7 +143,18 @@ describe("Admin REST checkout sessions (POST /admin/v1/orgs/:orgId/checkout-sess
     assert.equal(sess.json.checkoutSession.subtotalMinor, "0");
 
     const url = new URL(sess.json.checkoutSession.checkoutUrl);
-    const res = await w.app.request(`${url.pathname}${url.search}`, { redirect: "manual" });
+    const review = await w.app.request(`${url.pathname}${url.search}`, { redirect: "manual" });
+    assert.equal(review.status, 200);
+    const html = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    assert.ok(action && confirmToken, "expected review confirmation form");
+    const res = await w.app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: url.origin },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      redirect: "manual",
+    });
     assert.equal(res.status, 303);
     assert.equal(res.headers.get("location"), "https://merchant.example/free-complete");
   });

@@ -9,12 +9,7 @@ updates:
       github-actions-minor-patch:
         update-types: [minor, patch]
   - package-ecosystem: npm
-    directories:
-      - "/"
-      - "/apps/admin"
-      - "/apps/operator"
-      - "/packages/mcp"
-      - "/scripts/verify-hydrogen"
+    directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

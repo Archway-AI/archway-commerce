@@ -1,6 +1,6 @@
 # Production Docker Compose stack for Archway Commerce (engine, merchant admin, and cron scheduler).
 #
-# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.6`, or `sha-<short>`)
+# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.13`, or `sha-<short>`)
 # built by `.github/workflows/docker-publish.yml`. Pin `COMMERCE_IMAGE_TAG` (or `ARCHWAY_IMAGE_TAG`, as in
 # `docker-compose.prebuilt.yml`). Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.
 # Pre-deploy migrations live in `deploy/production/docker-compose.migrate.yml` so runtime secret
@@ -178,11 +178,17 @@ services:
       COMMERCE_API_URL: http://app:4318
       CRON_SECRET: ${CRON_SECRET:?required printable CRON_SECRET}
       CRON_TIMEOUT_MS: ${CRON_TIMEOUT_MS:-55000}
+      CRON_HEALTH_FILE: ${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}
+      CRON_MAX_CONSECUTIVE_FAILURES: ${CRON_MAX_CONSECUTIVE_FAILURES:-3}
       ARCHWAY_OPS_ALERT_WEBHOOK_URL: ${ARCHWAY_OPS_ALERT_WEBHOOK_URL:-}
       ARCHWAY_OPS_SLACK_BOT_TOKEN: ${ARCHWAY_OPS_SLACK_BOT_TOKEN:-}
       ARCHWAY_OPS_SLACK_CHANNEL: ${ARCHWAY_OPS_SLACK_CHANNEL:-}
     healthcheck:
-      disable: true
+      test: ["CMD", "node", "scripts/docker-cron.ts", "--check-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
     networks:
       - commerce_internal
 

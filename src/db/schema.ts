@@ -1837,6 +1837,8 @@ export type RefundTaxLeg = {
   amountMinor: string;
   creditId?: string;
   needsReconciliation?: boolean;
+  providerBreakdownVerified?: boolean;
+  providerTaxMinor?: string;
   /** `ownTaxMinor`: the order's own tax of the units this leg gives back on the line, which `taxMinor` (what Stripe is told to take) may differ from. */
   lines?: { reference: string; amountMinor: number; taxMinor: number; ownTaxMinor?: number }[];
   reversalId?: string;
@@ -2244,7 +2246,7 @@ export const packingSlipTemplates = base.table(
 
 export type DraftLine = {
   variantId: string | null; productId: string | null; title: string; variantTitle: string; sku: string | null;
-  quantity: number; unitPriceMinor: string; discountMinor: string; taxMinor?: string; requiresShipping: boolean;
+  quantity: number; unitPriceMinor: string; discountMinor: string; taxMinor?: string; taxable?: boolean; requiresShipping: boolean;
   attributes?: Attribute[];
 };
 
@@ -2412,7 +2414,7 @@ export const orderEditTaxPayments = base.table("cm__order_edit_tax_payments", {
 /** A staged line of an order edit session (Shopify's CalculatedLineItem). Money is a string of minor units. */
 export type StagedLine = {
   id: string; orderLineId: string | null; kind: "existing" | "variant" | "custom"; variantId: string | null; productId: string | null;
-  title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number; requiresShipping: boolean; restock: boolean;
+  title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number; taxable?: boolean; requiresShipping: boolean; restock: boolean;
 };
 /** A discount staged on one line (orderEditAddLineItemDiscount): a percentage in basis points, or a fixed amount for the whole line. */
 export type StagedDiscount = { id: string; carried?: boolean; lineId: string; description: string; kind: "percent" | "fixed"; basisPoints?: number; amountMinor?: string };

@@ -489,7 +489,16 @@ describe("immediate inline webhook delivery on Stripe settlement and free checko
       },
     });
     assert.ok(cart);
-    const freeRes = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+    const review = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+    assert.equal(review.status, 200);
+    const reviewHtml = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const freeRes = await app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
     assert.equal(freeRes.status, 303);
     await settleWebhookDeliveries();
     assert.deepEqual(received.map((r) => r.topic).sort(), ["orders/create", "orders/paid"]);
@@ -575,7 +584,16 @@ describe("immediate inline webhook delivery on Stripe settlement and free checko
       },
     });
     assert.ok(cart1);
-    const freeRes1 = await adminApp.request(`/checkout/${cart1.credentials.token}?key=${cart1.credentials.key}`);
+    const review1 = await adminApp.request(`/checkout/${cart1.credentials.token}?key=${cart1.credentials.key}`);
+    assert.equal(review1.status, 200);
+    const html1 = await review1.text();
+    const action1 = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html1)?.[1] ?? "";
+    const token1 = /name="confirm_token" value="([^"]+)"/.exec(html1)?.[1] ?? "";
+    const freeRes1 = await adminApp.request(action1, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: token1 }).toString(),
+    });
     assert.equal(freeRes1.status, 303);
     await settleWebhookDeliveries();
     assert.deepEqual(received.map((r) => r.topic).sort(), ["orders/create", "orders/paid"], "shopB webhook must not be drained by shopA free checkout");
@@ -595,7 +613,16 @@ describe("immediate inline webhook delivery on Stripe settlement and free checko
       },
     });
     assert.ok(cart2);
-    const freeRes2 = await withOrg(shopA.orgId, () => rlsApp.request(`/checkout/${cart2.credentials.token}?key=${cart2.credentials.key}`));
+    const review2 = await withOrg(shopA.orgId, () => rlsApp.request(`/checkout/${cart2.credentials.token}?key=${cart2.credentials.key}`));
+    assert.equal(review2.status, 200);
+    const html2 = await review2.text();
+    const action2 = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html2)?.[1] ?? "";
+    const token2 = /name="confirm_token" value="([^"]+)"/.exec(html2)?.[1] ?? "";
+    const freeRes2 = await withOrg(shopA.orgId, () => rlsApp.request(action2, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: token2 }).toString(),
+    }));
     assert.equal(freeRes2.status, 303);
     await settleWebhookDeliveries();
     assert.deepEqual(received.map((r) => r.topic).sort(), ["orders/create", "orders/paid"]);

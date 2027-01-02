@@ -94,4 +94,84 @@ Use the returned `cmk_` staff key (`staffKey`) to sign in to admin. Keep the pla
 
 ## Run scheduled jobs
 
-Run one continuous background worker from the same engine image with `node scripts/docker-cron.ts`. Set `NODE_ENV=production`, `COMMERCE_API_URL` to the engine HTTPS origin and `CRON_SECRET` to the engine's generated value. The worker reads UTC schedules from [vercel.json](../../vercel.json). Add this worker separately after the health checks pass.
+Payment recovery, PayPal and Braintree pending-refund polling, checkout hold sweeps, tax sweeps, webhook delivery, email delivery, and outbox sweeps all depend on scheduled calls to the engine's `/internal/*` routes with `Authorization: Bearer $CRON_SECRET`. Do not run a production shop on Render without a scheduler.
+
+### Option 1. Render cron job (`archway-commerce-cron`)
+
+Add this Render cron job service under `services:` in your fork's [deploy/render/render.yaml](render.yaml) after `/health` passes on the engine. It uses the same engine image and runs `node scripts/docker-cron.ts --once`, which calls every route in [vercel.json](../../vercel.json) with `CRON_SECRET`, treats unconfigured optional delivery routes cleanly, and exits non-zero if any scheduled job fails.
+
+```yaml
+  - type: cron
+    name: archway-commerce-cron
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.13
+    plan: starter
+    schedule: "*/5 * * * *"
+    dockerCommand: "node scripts/docker-cron.ts --once"
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COMMERCE_API_URL
+        sync: false
+      - key: CRON_SECRET
+        fromService:
+          type: web
+          name: archway-commerce-engine
+          envVarKey: CRON_SECRET
+      - key: CRON_TIMEOUT_MS
+        value: "55000"
+```
+
+Set `COMMERCE_API_URL` to the engine's HTTPS origin (the same value as `ARCHWAY_PUBLIC_URL`), matching the image tag you deployed on `archway-commerce-engine`. Render syncs `CRON_SECRET` automatically from `archway-commerce-engine`.
+
+### Option 2. Continuous background worker for one-minute UTC schedules
+
+If you want one-minute webhook delivery, payment replay, and exact per-route UTC cadences from [vercel.json](../../vercel.json) instead of running every route together every five minutes, deploy a Render background worker instead of the cron job above.
+
+```yaml
+  - type: worker
+    name: archway-commerce-cron
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.13
+    plan: starter
+    dockerCommand: "node scripts/docker-cron.ts"
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COMMERCE_API_URL
+        sync: false
+      - key: CRON_SECRET
+        fromService:
+          type: web
+          name: archway-commerce-engine
+          envVarKey: CRON_SECRET
+```
+
+### Critical scheduled routes and smoke check
+
+Both options drive the full route list in [vercel.json](../../vercel.json), including these critical recovery and delivery routes.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /internal/cron/replay-stripe-events` | Replays failed Stripe webhooks, polls pending PayPal settlement and refund operations (`provider-replay-worker.ts`), and runs scheduled fraud and landed-cost sweeps. |
+| `POST /internal/cron/sweep-checkouts` | Releases expired checkout inventory holds, reconciles open Stripe sessions, and runs the scheduled Braintree transaction poller (`pollBraintreeTransactions` in `src/ops/cron.ts`), MIT cycles, and gateway batch sync. |
+| `POST /internal/cron/sweep-tax` | Retries pending tax commits and reversals. |
+| `POST /internal/cron/reconcile-stripe` | Reconciles Stripe sessions, charges, and refunds against local order records. |
+| `POST /internal/webhooks/deliver` | Fans out and delivers signed Shopify-compatible subscriber webhooks. |
+| `POST /internal/outbox/deliver` | Delivers storefront revalidation outbox events. |
+| `POST /internal/email/deliver` | Sends queued transactional and customer-invitation emails. |
+
+After the first scheduler deploy, verify bearer authentication and response codes from a private shell (never log `CRON_SECRET`).
+
+```sh
+curl -fsS -X POST "${COMMERCE_API_URL}/internal/cron/replay-stripe-events" \
+  -H "Authorization: Bearer ${CRON_SECRET}"
+curl -fsS -X POST "${COMMERCE_API_URL}/internal/cron/sweep-checkouts" \
+  -H "Authorization: Bearer ${CRON_SECRET}"
+curl -fsS -X POST "${COMMERCE_API_URL}/internal/webhooks/deliver" \
+  -H "Authorization: Bearer ${CRON_SECRET}"
+```
+
+Check Render logs for `archway-commerce-cron` and confirm JSON lines report `"ok":true` with zero `401` responses.

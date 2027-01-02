@@ -11,16 +11,30 @@ type MockMode =
   | "happy"
   | "depleted_empty"
   | "depleted_partial_503"
-  | "external_redirect_303"
+  | "checkout_503"
+  | "unexpected_get_303"
+  | "external_post_redirect_303"
+  | "discovery_2025"
   | "ready_404"
   | "ready_not_ok"
-  | "missing_order_name"
-  | "admin_order_mismatch"
-  | "checkout_200_html";
+  | "checkout_200_no_form"
+  | "receipt_missing_order_name"
+  | "admin_wrong_order"
+  | "admin_null_financial_status"
+  | "refund_mismatch"
+  | "refund_stays_paid";
 
 type MockServerHandle = {
   baseUrl: string;
-  requests: { method: string; path: string; authHeader?: string; storefrontToken?: string; operation?: string }[];
+  requests: {
+    method: string;
+    path: string;
+    authHeader?: string;
+    storefrontToken?: string;
+    origin?: string;
+    contentType?: string;
+    operation?: string;
+  }[];
   close: () => Promise<void>;
 };
 
@@ -38,16 +52,19 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 async function startMockEngine(
   mode: MockMode,
   expectedAdminKey = "cmk_test_secret_owner_key_999",
-  externalRedirectUrl = "https://checkout.stripe.com/c/pay/cs_test_123",
 ): Promise<MockServerHandle> {
   const requests: MockServerHandle["requests"] = [];
   let baseUrl = "";
   const cartToken = "c1-tour-token";
   const cartKey = "c1-tour-key";
+  const confirmToken = "signed_review_token_abc123";
   let discountApplied = false;
   let giftCardApplied = false;
   let buyerEmail: string | null = null;
   let orderPlaced = false;
+  let orderRefunded = false;
+
+  const receiptOrderName = mode === "admin_wrong_order" ? "#101" : "#1042";
 
   const makeCart = () => {
     const subtotal = 25;
@@ -55,7 +72,11 @@ async function startMockEngine(
     const totalWithShipping = afterDiscount + 5;
     let amountUsed = 0;
     let balance = 100;
-    let appliedGiftCards: { lastCharacters: string; amountUsed: { amount: string; currencyCode: string }; balance: { amount: string; currencyCode: string } }[] = [];
+    let appliedGiftCards: {
+      lastCharacters: string;
+      amountUsed: { amount: string; currencyCode: string };
+      balance: { amount: string; currencyCode: string };
+    }[] = [];
 
     if (giftCardApplied) {
       if (mode !== "depleted_empty" && mode !== "depleted_partial_503") {
@@ -100,7 +121,7 @@ async function startMockEngine(
       requests.push({ method, path });
       sendJson(res, 200, {
         service: "archway-commerce",
-        apiVersion: "2026-10",
+        apiVersion: mode === "discovery_2025" ? "2025-01" : "2026-10",
         endpoints: {
           health: "/health",
           ready: "/ready",
@@ -108,6 +129,35 @@ async function startMockEngine(
           adminGraphql: "/admin/api/2026-10/graphql.json",
         },
       });
+      return;
+    }
+
+    if (method === "GET" && path === "/admin/v1/me") {
+      const auth = String(req.headers.authorization ?? "");
+      requests.push({ method, path, authHeader: auth });
+      if (auth !== `Bearer ${expectedAdminKey}`) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      sendJson(res, 200, { orgId: "00000000-0000-4000-8000-000000000001" });
+      return;
+    }
+
+    if (method === "GET" && /^\/admin\/v1\/orgs\/00000000-0000-4000-8000-000000000001\/orders\/\d+$/.test(path)) {
+      const auth = String(req.headers.authorization ?? "");
+      requests.push({ method, path, authHeader: auth, operation: "adminRestOrder" });
+      if (auth !== `Bearer ${expectedAdminKey}`) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!orderPlaced) {
+        sendJson(res, 404, { error: "order not found" });
+        return;
+      }
+      const orderPayload = mode === "admin_wrong_order"
+        ? { id: "ord-500999", legacyId: "500999", name: "#999" }
+        : { id: "ord-500001", legacyId: "500001", name: receiptOrderName };
+      sendJson(res, 200, { order: orderPayload });
       return;
     }
 
@@ -172,6 +222,8 @@ async function startMockEngine(
         discountApplied = false;
         giftCardApplied = false;
         buyerEmail = null;
+        orderPlaced = false;
+        orderRefunded = false;
         requests.push({ method, path, storefrontToken: token, operation });
         sendJson(res, 200, { data: { cartCreate: { cart: makeCart(), userErrors: [] } } });
         return;
@@ -217,17 +269,17 @@ async function startMockEngine(
 
     if (method === "GET" && path === `/checkouts/cn/${cartToken}`) {
       requests.push({ method, path });
-      if (mode === "depleted_partial_503") {
+      if (mode === "checkout_503") {
         res.writeHead(503, { "content-type": "text/html; charset=utf-8" });
         res.end("<p>Checkout is not configured on this server.</p>");
         return;
       }
-      if (mode === "external_redirect_303") {
-        res.writeHead(303, { location: externalRedirectUrl });
+      if (mode === "unexpected_get_303") {
+        res.writeHead(303, { location: `${baseUrl}/orders/thanks?session_id=free_auto_placed_on_get` });
         res.end();
         return;
       }
-      if (mode === "checkout_200_html") {
+      if (mode === "checkout_200_no_form") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end("<!doctype html><html><body><p>Stripe Elements Checkout</p></body></html>");
         return;
@@ -237,7 +289,43 @@ async function startMockEngine(
         res.end("<p>Add your email to the cart to place it.</p>");
         return;
       }
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      });
+      res.end(`<!doctype html><html><body>
+        <h1>Review and place your order</h1>
+        <form method="post" action="/checkouts/cn/${cartToken}/complete?key=${cartKey}" id="zero-due-confirm-form">
+          <input type="hidden" name="confirm_token" value="${confirmToken}">
+          <button type="submit">Place order</button>
+        </form>
+      </body></html>`);
+      return;
+    }
+
+    if (method === "POST" && path === `/checkouts/cn/${cartToken}/complete`) {
+      const origin = String(req.headers.origin ?? "");
+      const contentType = String(req.headers["content-type"] ?? "");
+      const raw = await readBody(req);
+      requests.push({ method, path, origin, contentType });
+      if (origin !== baseUrl) {
+        res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
+        res.end("<p>Forbidden</p>");
+        return;
+      }
+      const params = new URLSearchParams(raw);
+      if (parsed.searchParams.get("key") !== cartKey || params.get("confirm_token") !== confirmToken) {
+        res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
+        res.end("<p>Invalid confirmation token</p>");
+        return;
+      }
       orderPlaced = true;
+      if (mode === "external_post_redirect_303") {
+        res.writeHead(303, { location: "https://checkout.stripe.com/c/pay/cs_test_123" });
+        res.end();
+        return;
+      }
       res.writeHead(303, { location: `${baseUrl}/orders/thanks?session_id=free_tour_checkout_1` });
       res.end();
       return;
@@ -247,42 +335,82 @@ async function startMockEngine(
       requests.push({ method, path });
       assert.equal(parsed.searchParams.get("session_id"), "free_tour_checkout_1");
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      if (mode === "missing_order_name") {
+      if (mode === "receipt_missing_order_name") {
         res.end("<!doctype html><html><body><h1>Thank you</h1><p>Confirmed.</p></body></html>");
         return;
       }
-      res.end(`<!doctype html><html><body><h1>Thank you</h1><p>Order <strong id="order-number">#1042</strong> confirmed.</p></body></html>`);
+      res.end(`<!doctype html><html><body><h1>Thank you</h1><p>Order <strong id="order-number">${receiptOrderName}</strong> confirmed.</p></body></html>`);
       return;
     }
 
     if (method === "GET" && path === "/orders/status") {
       requests.push({ method, path });
-      sendJson(res, 200, mode === "missing_order_name" ? {} : { orderNumber: 1042 });
+      sendJson(res, 200, mode === "receipt_missing_order_name" ? {} : { orderNumber: 1042 });
       return;
     }
 
     if (method === "POST" && path === "/admin/api/2026-10/graphql.json") {
       const key = String(req.headers["x-shopify-access-token"] ?? "");
-      requests.push({ method, path, authHeader: key, operation: "adminOrders" });
+      const body = JSON.parse(await readBody(req)) as { query: string; variables?: Record<string, unknown> };
       if (key !== expectedAdminKey) {
+        requests.push({ method, path, authHeader: key, operation: "adminUnauthorized" });
         sendJson(res, 401, { errors: "[API] Invalid API key or access token" });
         return;
       }
-      const orderName = mode === "admin_order_mismatch" ? "#1001" : "#1042";
-      sendJson(res, 200, {
-        data: {
-          orders: {
-            nodes: orderPlaced
-              ? [{
-                id: "gid://shopify/Order/500001",
-                legacyResourceId: "500001",
-                name: orderName,
-                displayFinancialStatus: "PAID",
-                totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
-              }]
-              : [],
+      if (body.query.includes("orders(")) {
+        sendJson(res, 400, { errors: [{ message: "bounded orders() list scan must not be used" }] });
+        return;
+      }
+      if (body.query.includes("refundCreate")) {
+        requests.push({ method, path, authHeader: key, operation: "adminRefund" });
+        if (mode !== "refund_stays_paid") orderRefunded = true;
+        const refundedMoney = mode === "refund_mismatch"
+          ? { amount: "0.01", currencyCode: "USD" }
+          : { amount: "27.50", currencyCode: "CAD" };
+        sendJson(res, 200, {
+          data: {
+            refundCreate: {
+              refund: { totalRefundedSet: { shopMoney: refundedMoney } },
+              userErrors: [],
+            },
           },
-        },
+        });
+        return;
+      }
+      requests.push({ method, path, authHeader: key, operation: "adminOrderById" });
+      const adminOrder = !orderPlaced
+        ? null
+        : mode === "admin_wrong_order"
+          ? {
+            id: "gid://shopify/Order/500999",
+            legacyResourceId: "500999",
+            name: "#999",
+            displayFinancialStatus: "PAID",
+            totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
+            totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+            lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+          }
+          : mode === "admin_null_financial_status"
+            ? {
+              id: "gid://shopify/Order/500001",
+              legacyResourceId: "500001",
+              name: receiptOrderName,
+              displayFinancialStatus: null,
+              totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
+              totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+              lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+            }
+            : {
+              id: "gid://shopify/Order/500001",
+              legacyResourceId: "500001",
+              name: receiptOrderName,
+              displayFinancialStatus: orderRefunded ? "REFUNDED" : "PAID",
+              totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
+              totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+              lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+            };
+      sendJson(res, 200, {
+        data: { order: adminOrder },
         extensions: {
           cost: {
             requestedQueryCost: 12,
@@ -347,7 +475,7 @@ function runScript(scriptPath: string, args: string[], envOverrides: Record<stri
 }
 
 describe("examples/tour.ts", () => {
-  test("completes Steps 1-4 without ARCHWAY_OWNER_KEY, prints Step 5 hint, exits 0, and leaks zero secrets", async () => {
+  test("completes Steps 1-4 via GET review + POST confirm without ARCHWAY_OWNER_KEY, exits 0, and leaks zero secrets", async () => {
     const storefrontToken = "sf_test_secret_token_never_print";
     const mock = await startMockEngine("happy");
     try {
@@ -364,19 +492,35 @@ describe("examples/tour.ts", () => {
       assert.match(run.stdout, /3\. Cart\s+1 item, WELCOME10 applied, gift card \.\.\.2026 \(-27\.50 CAD, 72\.50 CAD left\)/);
       assert.match(run.stdout, /4\. Checkout\s+\$0 order placed \(#1042\)/);
       assert.match(run.stdout, /Thank-you URL .*\/orders\/thanks\?session_id=free_tour_checkout_1/);
-      assert.match(run.stdout, /ARCHWAY_OWNER_KEY=<cmk_\.\.\.> node examples\/tour\.ts/);
+      assert.match(run.stdout, /ARCHWAY_OWNER_KEY='cmk_\.\.\.' node examples\/tour\.ts/);
+      assert.doesNotMatch(run.stdout, /ARCHWAY_OWNER_KEY=</, "must not print unquoted shell redirection placeholder");
       assert.equal(run.stdout.includes(storefrontToken), false, "must never print storefront token");
       assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes");
       assert.deepEqual(
-        mock.requests.map((r) => r.operation ?? r.path),
-        ["/", "/ready", "catalog", "cartCreate", "cartLinesAdd", "cartDiscountCodesUpdate", "cartGiftCardCodesUpdate", "cartBuyerIdentityUpdate", "/checkouts/cn/c1-tour-token", "/orders/thanks"],
+        mock.requests.map((r) => r.operation ?? `${r.method} ${r.path}`),
+        [
+          "GET /",
+          "GET /ready",
+          "catalog",
+          "cartCreate",
+          "cartLinesAdd",
+          "cartDiscountCodesUpdate",
+          "cartGiftCardCodesUpdate",
+          "cartBuyerIdentityUpdate",
+          "GET /checkouts/cn/c1-tour-token",
+          "POST /checkouts/cn/c1-tour-token/complete",
+          "GET /orders/thanks",
+        ],
       );
+      const postReq = mock.requests.find((r) => r.method === "POST" && r.path.endsWith("/complete"));
+      assert.equal(postReq?.origin, mock.baseUrl);
+      assert.match(postReq?.contentType ?? "", /^application\/x-www-form-urlencoded/);
     } finally {
       await mock.close();
     }
   });
 
-  test("runs Step 5 Admin GraphQL check when ARCHWAY_OWNER_KEY is set, prints cost and Merchant Admin link, and never prints key", async () => {
+  test("runs Step 5 Admin GraphQL check when ARCHWAY_OWNER_KEY is set, matches exact order and real PAID status, and never prints secrets", async () => {
     const ownerKey = "cmk_owner_live_secret_value_do_not_print";
     const storefrontToken = "sf_token_secret_do_not_print";
     const mock = await startMockEngine("happy", ownerKey);
@@ -394,7 +538,8 @@ describe("examples/tour.ts", () => {
       assert.equal(run.stdout.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY");
       assert.equal(run.stderr.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY to stderr");
       assert.equal(run.stdout.includes(storefrontToken), false, "must never print storefront token");
-      assert.ok(mock.requests.some((r) => r.operation === "adminOrders" && r.authHeader === ownerKey));
+      assert.ok(mock.requests.some((r) => r.operation === "adminRestOrder"));
+      assert.ok(mock.requests.some((r) => r.operation === "adminOrderById" && r.authHeader === ownerKey));
     } finally {
       await mock.close();
     }
@@ -417,88 +562,98 @@ describe("examples/tour.ts", () => {
     }
   });
 
-  test("handles depleted DEMO-GIFT-CARD-2026 gracefully (empty appliedGiftCards) with reset instructions and exit 0", async () => {
+  test("fails non-zero on HTTP 503 checkout", async () => {
+    const mock = await startMockEngine("checkout_503");
+    try {
+      const run = await runScript(TOUR_SCRIPT, [], {
+        ARCHWAY_API_URL: mock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+      });
+      assert.notEqual(run.code, 0, "must exit non-zero on HTTP 503");
+      assert.match(run.stderr, /503/);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("fails non-zero on unexpected 303 auto-placement during GET checkout", async () => {
+    const mock = await startMockEngine("unexpected_get_303");
+    try {
+      const run = await runScript(TOUR_SCRIPT, [], {
+        ARCHWAY_API_URL: mock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+      });
+      assert.notEqual(run.code, 0, "must exit non-zero on unexpected GET 303");
+      assert.match(run.stderr, /unexpectedly redirected \(HTTP 303/i);
+      assert.equal(mock.requests.some((r) => r.path === "/orders/thanks"), false);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("fails non-zero when DEMO-GIFT-CARD-2026 is depleted and balance remains due", async () => {
     const mock = await startMockEngine("depleted_empty");
     try {
       const run = await runScript(TOUR_SCRIPT, [], {
         ARCHWAY_API_URL: mock.baseUrl,
         ADMIN_BASE_URL: "http://127.0.0.1:3713",
       });
-      assert.equal(run.code, 0, run.stderr);
-      assert.equal(run.stderr, "");
-      assert.match(run.stdout, /DEMO-GIFT-CARD-2026 has no remaining balance/);
-      assert.match(run.stdout, /4\. Checkout\s+skipped/);
-      assert.match(run.stdout, /http:\/\/127\.0\.0\.1:3713\/gift-cards/);
-      assert.match(run.stdout, /docker compose down -v && \.\/scripts\/quickstart\.sh/);
+      assert.notEqual(run.code, 0, "must exit non-zero when gift card is depleted");
+      assert.match(run.stderr, /DEMO-GIFT-CARD-2026/);
+      assert.match(run.stderr, /ARCHWAY_OWNER_KEY='cmk_\.\.\.' node examples\/tour\.ts --refund/);
+      assert.doesNotMatch(run.stderr, /ARCHWAY_OWNER_KEY=</, "must not print unquoted shell redirection placeholder");
       assert.equal(mock.requests.some((r) => r.path.startsWith("/checkouts/")), false);
     } finally {
       await mock.close();
     }
   });
 
-  test("handles partially spent DEMO-GIFT-CARD-2026 (503 checkout fallback) gracefully with exit 0", async () => {
-    const mock = await startMockEngine("depleted_partial_503");
+  test("fails non-zero when thank-you receipt HTML has no concrete order name", async () => {
+    const mock = await startMockEngine("receipt_missing_order_name");
     try {
       const run = await runScript(TOUR_SCRIPT, [], {
         ARCHWAY_API_URL: mock.baseUrl,
         ADMIN_BASE_URL: "http://127.0.0.1:3713",
       });
-      assert.equal(run.code, 0, run.stderr);
-      assert.equal(run.stderr, "");
-      assert.match(run.stdout, /4\. Checkout\s+skipped.*only covered 10\.00 CAD/);
-      assert.match(run.stdout, /Settings -> Payments/);
+      assert.notEqual(run.code, 0, "must fail when receipt has no order number");
+      assert.match(run.stderr, /order number/i);
     } finally {
       await mock.close();
     }
   });
 
-  test("does not fetch an external 303 redirect (e.g. Stripe Hosted Checkout), skips order claim and Step 5, and exits 0", async () => {
-    const ownerKey = "cmk_owner_redirect_guard_secret";
-    const stripeMock = await startMockEngine("external_redirect_303", ownerKey, "https://checkout.stripe.com/c/pay/cs_test_123");
+  test("fails non-zero when Admin GraphQL returns unrelated #999 instead of receipt #101 (never falls back to nodes[0])", async () => {
+    const ownerKey = "cmk_owner_mismatch_secret";
+    const mock = await startMockEngine("admin_wrong_order", ownerKey);
     try {
       const run = await runScript(TOUR_SCRIPT, [], {
-        ARCHWAY_API_URL: stripeMock.baseUrl,
+        ARCHWAY_API_URL: mock.baseUrl,
         ADMIN_BASE_URL: "http://127.0.0.1:3713",
         ARCHWAY_OWNER_KEY: ownerKey,
       });
-      assert.equal(run.code, 0, run.stderr);
-      assert.equal(run.stderr, "");
-      assert.match(run.stdout, /4\. Checkout\s+hosted payment redirect \(HTTP 303; payment provider is configured on this server\)/);
-      assert.match(run.stdout, new RegExp(`Checkout URL\\s+${stripeMock.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/checkouts/cn/c1-tour-token`));
-      assert.doesNotMatch(run.stdout, /\$0 order placed/);
-      assert.doesNotMatch(run.stdout, /Thank-you URL/);
-      assert.doesNotMatch(run.stdout, /checkout\.stripe\.com/);
-      assert.doesNotMatch(run.stdout, /5\. Admin API\s+Order/);
-      assert.equal(stripeMock.requests.some((r) => r.path === "/orders/thanks"), false);
-      assert.equal(stripeMock.requests.some((r) => r.operation === "adminOrders"), false);
+      assert.notEqual(run.code, 0, "must exit non-zero when exact order #101 is missing");
+      assert.match(run.stderr, /#101/);
+      assert.match(run.stderr, /#999/);
+      assert.doesNotMatch(run.stdout, /5\. Admin API\s+Order #999/);
     } finally {
-      await stripeMock.close();
+      await mock.close();
     }
+  });
 
-    let trapHits = 0;
-    const trapServer = createServer((_req, res) => {
-      trapHits++;
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<strong id="order-number">#9999</strong>`);
-    });
-    await new Promise<void>((resolve) => trapServer.listen(0, "127.0.0.1", resolve));
-    const trapAddress = trapServer.address();
-    assert.ok(trapAddress && typeof trapAddress === "object");
-    const trapUrl = `http://127.0.0.1:${trapAddress.port}/orders/thanks?session_id=free_cross_origin_trap`;
-    const crossOriginMock = await startMockEngine("external_redirect_303", ownerKey, trapUrl);
+  test("fails non-zero when matching Admin order has displayFinancialStatus: null (never fabricates PAID)", async () => {
+    const ownerKey = "cmk_owner_null_status_secret";
+    const mock = await startMockEngine("admin_null_financial_status", ownerKey);
     try {
       const run = await runScript(TOUR_SCRIPT, [], {
-        ARCHWAY_API_URL: crossOriginMock.baseUrl,
+        ARCHWAY_API_URL: mock.baseUrl,
         ADMIN_BASE_URL: "http://127.0.0.1:3713",
+        ARCHWAY_OWNER_KEY: ownerKey,
       });
-      assert.equal(run.code, 0, run.stderr);
-      assert.equal(trapHits, 0, "must never fetch a cross-origin redirect target");
-      assert.doesNotMatch(run.stdout, /\$0 order placed/);
-      assert.match(run.stdout, /payment provider is configured on this server/);
+      assert.notEqual(run.code, 0, "must exit non-zero when displayFinancialStatus is null");
+      assert.match(run.stderr, /displayFinancialStatus=null/);
+      assert.doesNotMatch(run.stdout, /5\. Admin API\s+Order #1042.*PAID/);
     } finally {
-      await crossOriginMock.close();
-      trapServer.closeAllConnections();
-      await new Promise<void>((resolve, reject) => trapServer.close((err) => (err ? reject(err) : resolve())));
+      await mock.close();
     }
   });
 
@@ -529,18 +684,38 @@ describe("examples/tour.ts", () => {
     }
   });
 
-  test("strict mode fails closed on non-200 /ready, skipped checkout, missing order number, missing owner key, or Admin GraphQL order mismatch", async () => {
+  test("strict mode fails closed BEFORE creating any cart or order on missing/invalid owner key or wrong apiVersion, and on later mismatches", async () => {
     const ownerKey = "cmk_strict_fail_owner_key";
+    const preflightCases: { name: string; mode: MockMode; key?: string; expectedError: RegExp }[] = [
+      { name: "missing owner key before any request", mode: "happy", key: undefined, expectedError: /requires ARCHWAY_OWNER_KEY/ },
+      { name: "invalid owner key rejected at /admin/v1/me before cartCreate", mode: "happy", key: "cmk_wrong_owner_key", expectedError: /GET \/admin\/v1\/me answered HTTP 401/ },
+      { name: "discovery apiVersion 2025-01 before cartCreate", mode: "discovery_2025", key: ownerKey, expectedError: /apiVersion="2025-01", expected "2026-10"/ },
+      { name: "ready 404 before cartCreate", mode: "ready_404", key: ownerKey, expectedError: /GET \/ready answered HTTP 404/ },
+      { name: "ready missing ok=true before cartCreate", mode: "ready_not_ok", key: ownerKey, expectedError: /readiness check did not return ok=true/ },
+    ];
+    for (const c of preflightCases) {
+      const mock = await startMockEngine(c.mode, ownerKey);
+      try {
+        const run = await runScript(TOUR_SCRIPT, ["--strict"], {
+          ARCHWAY_API_URL: mock.baseUrl,
+          ADMIN_BASE_URL: "http://127.0.0.1:3713",
+          ...(c.key ? { ARCHWAY_OWNER_KEY: c.key } : {}),
+        });
+        assert.equal(run.code, 1, `${c.name}: expected exit 1, got ${run.code}`);
+        assert.match(run.stderr, c.expectedError, c.name);
+        assert.equal(mock.requests.some((r) => r.operation === "cartCreate" || r.path.startsWith("/checkouts/")), false, `${c.name}: must NOT create cart or place order`);
+      } finally {
+        await mock.close();
+      }
+    }
+
     const cases: { name: string; mode: MockMode; withOwnerKey: boolean; expectedError: RegExp; useEnv?: boolean }[] = [
-      { name: "ready 404", mode: "ready_404", withOwnerKey: true, expectedError: /GET \/ready answered HTTP 404/ },
-      { name: "ready missing ok=true", mode: "ready_not_ok", withOwnerKey: true, expectedError: /readiness check did not return ok=true/ },
-      { name: "depleted gift card skips checkout", mode: "depleted_empty", withOwnerKey: true, expectedError: /Strict mode requires \$0 checkout completion, but checkout was skipped/ },
-      { name: "503 partial gift card skips checkout", mode: "depleted_partial_503", withOwnerKey: true, expectedError: /hosted checkout answered HTTP 503/, useEnv: true },
-      { name: "external redirect instead of $0 order", mode: "external_redirect_303", withOwnerKey: true, expectedError: /redirect to \/orders\/thanks\?session_id=free_/ },
-      { name: "HTTP 200 hosted payment page instead of $0 order", mode: "checkout_200_html", withOwnerKey: true, expectedError: /rendered HTTP 200 instead of redirecting/ },
-      { name: "missing order number on thank-you and status", mode: "missing_order_name", withOwnerKey: true, expectedError: /requires an order number/ },
-      { name: "missing owner key skips Admin verification", mode: "happy", withOwnerKey: false, expectedError: /requires ARCHWAY_OWNER_KEY/ },
-      { name: "Admin GraphQL returns a different order (no fallback to nodes[0])", mode: "admin_order_mismatch", withOwnerKey: true, expectedError: /Admin GraphQL did not return order #1042 \(returned: #1001\)/ },
+      { name: "depleted gift card fails closed", mode: "depleted_empty", withOwnerKey: true, expectedError: /Checkout cannot complete with \$0 due/ },
+      { name: "partial gift card leaves balance due", mode: "depleted_partial_503", withOwnerKey: true, expectedError: /Checkout cannot complete with \$0 due/, useEnv: true },
+      { name: "external redirect on POST instead of $0 receipt", mode: "external_post_redirect_303", withOwnerKey: true, expectedError: /redirected to unexpected URL/ },
+      { name: "HTTP 200 page without confirm_token form", mode: "checkout_200_no_form", withOwnerKey: true, expectedError: /confirm_token/ },
+      { name: "missing order number on thank-you page", mode: "receipt_missing_order_name", withOwnerKey: true, expectedError: /concrete order number/ },
+      { name: "direct Admin lookup returns a different order", mode: "admin_wrong_order", withOwnerKey: true, expectedError: /did not return order #101 \(returned: #999\)/ },
     ];
     for (const c of cases) {
       const mock = await startMockEngine(c.mode, ownerKey);
@@ -561,6 +736,59 @@ describe("examples/tour.ts", () => {
       } finally {
         await mock.close();
       }
+    }
+  });
+
+  test("--refund and --cleanup refund the placed order cleanly and fail closed on refund mismatch or missing owner key", async () => {
+    const ownerKey = "cmk_cleanup_owner_key_secret";
+    for (const flag of ["--refund", "--cleanup"]) {
+      const mock = await startMockEngine("happy", ownerKey);
+      try {
+        const run = await runScript(TOUR_SCRIPT, [flag], {
+          ARCHWAY_API_URL: mock.baseUrl,
+          ADMIN_BASE_URL: "http://127.0.0.1:3713",
+          ARCHWAY_OWNER_KEY: ownerKey,
+        });
+        assert.equal(run.code, 0, `${flag}: ${run.stderr}`);
+        assert.match(run.stdout, /6\. Cleanup\s+Refunded 27\.50 CAD back to gift card \.\.\.2026/);
+        assert.ok(mock.requests.some((r) => r.operation === "adminRefund"));
+      } finally {
+        await mock.close();
+      }
+    }
+
+    const noKeyMock = await startMockEngine("happy", ownerKey);
+    try {
+      const noKey = await runScript(TOUR_SCRIPT, ["--cleanup"], { ARCHWAY_API_URL: noKeyMock.baseUrl });
+      assert.equal(noKey.code, 1);
+      assert.match(noKey.stderr, /requires ARCHWAY_OWNER_KEY/);
+      assert.equal(noKeyMock.requests.length, 0);
+    } finally {
+      await noKeyMock.close();
+    }
+
+    const mismatchMock = await startMockEngine("refund_mismatch", ownerKey);
+    try {
+      const mismatch = await runScript(TOUR_SCRIPT, ["--refund"], {
+        ARCHWAY_API_URL: mismatchMock.baseUrl,
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(mismatch.code, 1);
+      assert.match(mismatch.stderr, /Cleanup refund returned 0\.01 USD, expected 27\.50 CAD/);
+    } finally {
+      await mismatchMock.close();
+    }
+
+    const staysPaidMock = await startMockEngine("refund_stays_paid", ownerKey);
+    try {
+      const staysPaid = await runScript(TOUR_SCRIPT, ["--refund"], {
+        ARCHWAY_API_URL: staysPaidMock.baseUrl,
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(staysPaid.code, 1);
+      assert.match(staysPaid.stderr, /left displayFinancialStatus="PAID" \(expected "REFUNDED"\)/);
+    } finally {
+      await staysPaidMock.close();
     }
   });
 });

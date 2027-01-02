@@ -5,7 +5,7 @@ import { Agent as HttpAgent } from "node:http";
 import { Agent as HttpsAgent } from "node:https";
 import { isIP, type Socket } from "node:net";
 import type Stripe from "stripe";
-import { fromStripeAmount, minorAsNumber, negateMinor, numberAsMinor, sumMinor } from "../money/money.ts";
+import { fromStripeAmount, minorAsNumber, negateMinor, numberAsMinor, subtractMinor, sumMinor } from "../money/money.ts";
 
 let stripeModule: Promise<typeof import("stripe")["default"]> | undefined;
 /** Lazily loads `stripe` on first API call so engine cold start pays zero SDK import cost. */
@@ -79,6 +79,72 @@ export class TaxReconciliationError extends Error {}
 
 export type TaxReversalLine = { reference: string; amountMinor: number; taxMinor: number };
 
+export type TaxReversalResult = {
+  id: string;
+  /** Provider-returned reversed per-line net and tax amounts (positive minor units), when Stripe returned line_items. */
+  lines?: TaxReversalLine[];
+  /** Provider-returned reversed shipping tax (positive minor units), when Stripe returned shipping_cost. */
+  shippingTaxMinor?: number;
+  /** Provider-returned total tax reversed across returned lines and shipping (positive minor units). */
+  taxMinor?: number;
+  /** True only when the provider response supplied line_items and/or shipping_cost breakdown. */
+  providerBreakdownVerified?: boolean;
+};
+
+type StripeReversalItemLike = { reference: string; amount: number; amount_tax: number; tax_behavior?: string };
+
+/** Extracts positive minor-unit reversal totals and per-line amounts from a Stripe Tax reversal transaction response. */
+export function extractStripeReversalBreakdown(
+  reversed: {
+    id: string;
+    line_items?: { data?: StripeReversalItemLike[] } | null;
+    shipping_cost?: { amount?: number; amount_tax: number; tax_behavior?: string } | null;
+  },
+  pagedLines?: readonly StripeReversalItemLike[],
+): TaxReversalResult {
+  const rawItems = pagedLines ?? (Array.isArray(reversed.line_items?.data) ? reversed.line_items.data : undefined);
+  const hasShipping = Boolean(reversed.shipping_cost && typeof reversed.shipping_cost === "object");
+  if (!rawItems && !hasShipping) {
+    return { id: reversed.id, providerBreakdownVerified: false };
+  }
+  const byRef = new Map<string, { net: bigint; tax: bigint }>();
+  const lineTaxParts: bigint[] = [];
+  if (rawItems) {
+    for (const item of rawItems) {
+      if (!Number.isSafeInteger(item.amount) || !Number.isSafeInteger(item.amount_tax)) {
+        throw new TaxReconciliationError(`Stripe Tax reversal ${reversed.id} returned non-integer amounts for ${item.reference}`);
+      }
+      const tax = negateMinor(numberAsMinor(item.amount_tax));
+      const amount = negateMinor(numberAsMinor(item.amount));
+      const net = item.tax_behavior === "inclusive" ? subtractMinor(amount, tax) : amount;
+      lineTaxParts.push(tax);
+      const prev = byRef.get(item.reference);
+      byRef.set(item.reference, prev
+        ? { net: sumMinor([prev.net, net]), tax: sumMinor([prev.tax, tax]) }
+        : { net, tax });
+    }
+  }
+  let shippingTaxBig: bigint | undefined;
+  if (hasShipping) {
+    const rawShippingTax = reversed.shipping_cost!.amount_tax;
+    if (!Number.isSafeInteger(rawShippingTax)) {
+      throw new TaxReconciliationError(`Stripe Tax reversal ${reversed.id} returned non-integer shipping tax`);
+    }
+    shippingTaxBig = negateMinor(numberAsMinor(rawShippingTax));
+  }
+  const totalTax = sumMinor([...lineTaxParts, ...(shippingTaxBig !== undefined ? [shippingTaxBig] : [])]);
+  const lines = rawItems
+    ? [...byRef.entries()].map(([reference, { net, tax }]) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }))
+    : undefined;
+  return {
+    id: reversed.id,
+    ...(lines !== undefined ? { lines } : {}),
+    ...(shippingTaxBig !== undefined ? { shippingTaxMinor: minorAsNumber(shippingTaxBig) } : {}),
+    taxMinor: minorAsNumber(totalTax),
+    providerBreakdownVerified: true,
+  };
+}
+
 export type HistoricalTaxSource = { kind: "calculation" | "transaction" | "checkout"; id: string };
 export type HistoricalTaxLine = { reference: string; quantity: number; amount: number; tax: number; behavior: string };
 
@@ -136,7 +202,7 @@ export interface StripePort {
   }>;
   recordTax(calculation: string, reference: string, options: CallOptions): Promise<{ id: string }>;
   /** Takes `amountMinor` (tax included) of a recorded tax transaction back. `reference` must be unique across the account's tax transactions. */
-  reverseTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, lines?: TaxReversalLine[]): Promise<{ id: string }>;
+  reverseTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, lines?: TaxReversalLine[]): Promise<TaxReversalResult>;
   /** Puts `amountMinor` (tax included) of a recorded tax transaction back after a reversal of it was returned (the bank sent the refund back): a new sale for that amount, on the original's customer details. `reference` is unique across the account's tax transactions. */
   restoreTax(transaction: string, amountMinor: number, reference: string, idempotencyKey: string, options: CallOptions, reversalId: string): Promise<{ id: string }>;
   /**
@@ -432,7 +498,12 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
     recordTax: async (calculation, reference, options) => (await getStripe()).tax.transactions.createFromCalculation({ calculation, reference }, { idempotencyKey: `tax-sale-${reference}`, ...request(options) }),
     reverseTax: async (transaction, amountMinor, reference, idempotencyKey, options, lines) => {
       const stripe = await getStripe();
-      const params: Stripe.Tax.TransactionCreateReversalParams = { mode: "partial", original_transaction: transaction, reference };
+      const params: Stripe.Tax.TransactionCreateReversalParams = {
+        mode: "partial",
+        original_transaction: transaction,
+        reference,
+        expand: ["line_items"],
+      };
       if (lines?.length) {
         const originals = new Map<string, Stripe.Tax.TransactionLineItem>();
         for await (const item of stripe.tax.transactions.listLineItems(transaction, { limit: 100 }, request(options))) originals.set(item.reference, item);
@@ -440,13 +511,21 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         params.line_items = lines.map(line => {
           const item = originals.get(line.reference);
           if (!item) throw new TaxReconciliationError(`Tax transaction ${transaction} has no line for ${line.reference}`);
-          return { original_line_item: item.id, reference: line.reference, amount_tax: -line.taxMinor,
+          return { original_line_item: item.id, reference: line.reference, amount_tax: line.taxMinor ? -line.taxMinor : 0,
             amount: minorAsNumber(negateMinor(sumMinor([numberAsMinor(line.amountMinor), item.tax_behavior === "inclusive" ? numberAsMinor(line.taxMinor) : 0n]))) };
         });
       } else {
         params.flat_amount = -amountMinor;
       }
-      return stripe.tax.transactions.createReversal(params, { idempotencyKey, ...request(options) });
+      const reversed = await stripe.tax.transactions.createReversal(params, { idempotencyKey, ...request(options) });
+      let pagedLines: Stripe.Tax.TransactionLineItem[] | undefined;
+      if (reversed.line_items?.has_more && reversed.id) {
+        pagedLines = [];
+        for await (const item of stripe.tax.transactions.listLineItems(reversed.id, { limit: 100 }, request(options))) {
+          pagedLines.push(item);
+        }
+      }
+      return extractStripeReversalBreakdown(reversed, pagedLines);
     },
     restoreTax: async (transaction, amountMinor, reference, idempotencyKey, options, reversalId) => {
       const stripe = await getStripe();

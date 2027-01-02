@@ -43,7 +43,7 @@ export class FakeAvalara extends FakeTaxServer {
       assert.ok(typeof l.number === "string" && l.quantity > 0 && typeof l.taxIncluded === "boolean");
       const amount = toMinor(l.amount, currency);
       assert.ok(credit ? amount <= 0n && l.taxOverride.type === "TaxAmount" : amount >= 0n);
-      const tax = credit ? toMinor(l.taxOverride.taxAmount, currency) : fakeTax(amount, l.taxIncluded);
+      const tax = credit ? toMinor(l.taxOverride.taxAmount, currency) : l.taxCode === "NT" ? 0n : fakeTax(amount, l.taxIncluded);
       if (credit) {
         assert.match(l.taxOverride.taxDate, /^\d{4}-\d\d-\d\d$/);
         this.lastCredit = { date: String(model.date), taxDate: l.taxOverride.taxDate };

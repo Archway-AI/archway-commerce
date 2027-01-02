@@ -34,12 +34,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function stubPaymentsFetch(paymentsBody: unknown) {
+function stubPaymentsFetch(
+  paymentsBody: unknown,
+  reconciliationBody: unknown = { items: [], counts: { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 } },
+) {
   vi.stubGlobal("fetch", async (url: URL | string) => {
     const pathname = new URL(String(url)).pathname;
     if (pathname.endsWith("/payments")) return Response.json(paymentsBody);
     if (pathname.endsWith("/payments/routing-rules")) return Response.json({ rules: [], targets: [] });
     if (pathname.endsWith("/payments/acceptance")) return Response.json({ rows: [], nextOffset: null });
+    if (pathname.endsWith("/payments/reconciliation")) return Response.json(reconciliationBody);
+    if (pathname.endsWith("/tax")) return Response.json({ taxMode: "none" });
     throw new Error(`unexpected fetch: ${pathname}`);
   });
 }
@@ -108,4 +113,33 @@ it("omits the Phase 1 preview-adapters note when experimentalAdaptersEnabled is 
 
   const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
   expect(html).not.toContain('data-testid="payments-phase1-note"');
+  expect(html).toContain('href="/settings/payments/reconciliation"');
+  expect(html).toContain('data-testid="reconciliation-clear-status"');
+});
+
+it("highlights open reconciliation count on /settings/payments when unresolved operations exist", async () => {
+  stubPaymentsFetch(
+    {
+      provider: {
+        name: "Stripe",
+        connected: true,
+        mode: "test",
+        livePaymentsAllowed: false,
+        usable: true,
+        problems: [],
+      },
+      methods: [],
+      capture: { method: "automatic", options: ["automatic"], detail: "Capture payment at checkout." },
+    },
+    {
+      items: [],
+      counts: { total: 3, reconciling: 1, needsManualResolution: 2, unknown: 0 },
+    },
+  );
+
+  const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(html).toContain('data-testid="reconciliation-open-banner"');
+  expect(html).toContain("3 unresolved payment operations require review");
+  expect(html).toContain("Review queue (3)");
+  expect(html).toContain('href="/settings/payments/reconciliation"');
 });

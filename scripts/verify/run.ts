@@ -44,7 +44,7 @@ export type Context = {
   /** The database URL for this suite's database (or one of its extra parts), already checked by db-lifecycle. */
   db: (part?: string) => { name: string; url: string };
   port: () => Promise<number>;
-  options: { baseRef: string; chromium: string };
+  options: { baseRef: string; chromium: string; strictOracle?: boolean };
 };
 
 export type Suite = {

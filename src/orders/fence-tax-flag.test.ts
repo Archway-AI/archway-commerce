@@ -16,12 +16,18 @@ describe("the tax split flag", () => {
   after(async () => { await settleBackgroundEmails(); await w.done(); });
 
   /** A x1 (20.00) and B x1 (10.00); Stripe taxed each line as given (`perLine` by variant), per-line amounts as Stripe lists them. `itemized` false: Stripe gave only the total. */
-  async function taxedOrder(perLine: { A: number; B: number }, itemized = true) {
+  async function taxedOrder(perLine: { A: number; B: number; shipping?: number }, itemized = true) {
     await w.db.update(shops).set({ taxMode: "stripe_tax" }).where(eq(shops.orgId, w.shop.orgId));
-    const total = perLine.A + perLine.B;
+    const shippingTax = perLine.shipping ?? 0;
+    const total = perLine.A + perLine.B + shippingTax;
     w.stripe.taxAmount = total;
     const c = await beginCheckout(w.app, w.shop, w.stripe, [{ variant: w.shop.A, quantity: 1 }, { variant: w.shop.B, quantity: 1 }], [], `taxbuyer${++placed}@example.com`);
-    const session = sessionObject({ checkoutId: c.checkout.id, orgId: w.shop.orgId, sessionId: c.sessionId, amountTotal: Number(c.checkout.totalMinor) + total, paymentIntent: `pi_fencetax_${placed}`, tax: { amount: total } });
+    const session = sessionObject({
+      checkoutId: c.checkout.id, orgId: w.shop.orgId, sessionId: c.sessionId,
+      amountTotal: Number(c.checkout.totalMinor) + total, paymentIntent: `pi_fencetax_${placed}`,
+      tax: { amount: total },
+      ...(perLine.shipping !== undefined ? { shipping: { amount: Number(c.checkout.shippingMinor ?? 0n), tax: shippingTax } } : {}),
+    });
     const cartLines = c.checkout.lines as { lineId: string; unitMinor: string | number }[];
     // The checkout lists its lines in its own order: the dearer one is A.
     const amountOf = (l: { unitMinor: string | number }) => (Number(l.unitMinor) === 2000 ? perLine.A : perLine.B);
@@ -52,11 +58,21 @@ describe("the tax split flag", () => {
     assert.ok((await flagOf(order))?.includes(TAX_SPLIT_FLAG));
   });
 
-  test("one rate on every line: no flag, however the refund is split", async () => {
-    const order = await taxedOrder({ A: 260, B: 130 });
+  test("one rate on every line and shipping: no flag, however the refund is split", async () => {
+    const order = await taxedOrder({ A: 260, B: 130, shipping: 65 });
 
     assert.equal((await refundOne(order, w.shop.A.id)).status, 201);
     assert.equal(await flagOf(order), null);
+  });
+
+  test("exempt line or untaxed shipping beside taxed lines on Stripe-kept sale: flagged", async () => {
+    const exemptLine = await taxedOrder({ A: 260, B: 0, shipping: 65 });
+    assert.equal((await refundOne(exemptLine, w.shop.B.id)).status, 201);
+    assert.ok((await flagOf(exemptLine))?.split("; ").includes(TAX_SPLIT_FLAG), String(await flagOf(exemptLine)));
+
+    const untaxedShipping = await taxedOrder({ A: 260, B: 130, shipping: 0 });
+    assert.equal((await refundOne(untaxedShipping, w.shop.A.id)).status, 201);
+    assert.ok((await flagOf(untaxedShipping))?.split("; ").includes(TAX_SPLIT_FLAG), String(await flagOf(untaxedShipping)));
   });
 
   test("a refund by amount sets no flag; the flag is set once", async () => {

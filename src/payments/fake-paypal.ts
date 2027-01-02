@@ -8,13 +8,16 @@ type Payment = {
 };
 type Authorization = Payment & { expiration_time: string };
 type Capture = Payment & { final_capture: boolean };
+type Shipping = import("./paypal-client.ts").PayPalShipping;
 type Unit = {
   amount: Amount; custom_id?: string; invoice_id?: string; reference_id?: string;
+  shipping?: Shipping;
   payments?: { authorizations?: Authorization[]; captures?: Capture[]; refunds?: Payment[] };
 };
 type Order = {
   id: string; intent: "AUTHORIZE" | "CAPTURE"; status: "CREATED" | "APPROVED" | "COMPLETED";
   purchase_units: [Unit]; create_time: string; links: { href: string; rel: string; method: string }[];
+  shipping_preference?: string;
 };
 type Transaction = {
   transaction_id: string; transaction_event_code: string; transaction_status: string; transaction_amount: Amount;
@@ -25,7 +28,9 @@ type Evidence = { evidence_type: string; notes?: string; source?: string; eviden
 type Dispute = { dispute_id: string; status: string; evidences: Evidence[] };
 type MerchantStatus = Omit<import("./paypal-client.ts").Integration, "merchant_id">;
 type Body = {
-  intent?: Order["intent"]; purchase_units?: Unit[]; amount?: Amount; final_capture?: boolean; invoice_id?: string;
+  intent?: Order["intent"]; purchase_units?: Unit[]; amount?: Amount; final_capture?: boolean; custom_id?: string; invoice_id?: string;
+  application_context?: { shipping_preference?: string };
+  payment_source?: { paypal?: { experience_context?: { shipping_preference?: string } } };
   transmission_id?: string; transmission_time?: string; transmission_sig?: string; auth_algo?: string;
   cert_url?: string; webhook_id?: string; webhook_event?: object;
   tracking_id?: string; evidences?: Evidence[];
@@ -70,6 +75,8 @@ export class FakePayPal {
   readonly transactions: Transaction[] = [];
   readonly referrals = new Map<string, Body>();
   readonly merchants = new Map<string, MerchantStatus>();
+  nextRefundStatus?: "COMPLETED" | "PENDING" | "FAILED" | "CANCELLED";
+  nextCaptureStatus?: "COMPLETED" | "PENDING" | "DECLINED";
   readonly #now: () => number;
   readonly #tokens = new Map<string, { client: string; expires: number }>();
   readonly #owners = new Map<string, string>();
@@ -81,10 +88,21 @@ export class FakePayPal {
   #id(prefix: string) { return prefix + String(++this.#counter).padStart(16, "0"); }
   #date() { return new Date(this.#now()).toISOString(); }
   fault(kind: Fault, path = /.*/) { this.#faults.push({ kind, path }); }
-  approve(id: string) {
+  approve(id: string, opts?: { shipping?: Shipping }) {
     const order = this.orders.get(id);
     if (order?.status !== "CREATED") throw new Error("Order is not open");
+    if (opts?.shipping !== undefined) order.purchase_units[0].shipping = structuredClone(opts.shipping);
     order.status = "APPROVED";
+  }
+  setRefundStatus(id: string, status: "COMPLETED" | "PENDING" | "FAILED" | "CANCELLED") {
+    const refund = this.refunds.get(id);
+    if (!refund) throw new Error("Missing refund");
+    refund.status = status;
+  }
+  setCaptureStatus(id: string, status: "COMPLETED" | "PENDING" | "DECLINED") {
+    const capture = this.captures.get(id);
+    if (!capture) throw new Error("Missing capture");
+    capture.status = status;
   }
   expire(id: string) {
     const auth = this.authorizations.get(id);
@@ -232,6 +250,7 @@ export class FakePayPal {
       return auth ? json(auth) : missing();
     }
     if (path === "/v2/payments/captures/" + id && this.captures.has(id)) return json(this.captures.get(id));
+    if (path === "/v2/payments/refunds/" + id && this.refunds.has(id)) return json(this.refunds.get(id));
     return missing();
   }
 
@@ -263,8 +282,12 @@ export class FakePayPal {
       const unit = body.purchase_units?.[0];
       if (!unit || body.purchase_units?.length !== 1 || unit.payments || !valid(unit.amount) ||
         (body.intent !== "AUTHORIZE" && body.intent !== "CAPTURE")) return error("INVALID_ORDER");
+      const shippingPreference = body.payment_source?.paypal?.experience_context?.shipping_preference ?? body.application_context?.shipping_preference;
+      if (shippingPreference === "SET_PROVIDED_ADDRESS" && !unit.shipping?.address?.country_code) return error("SHIPPING_ADDRESS_INVALID");
+      if (shippingPreference === "NO_SHIPPING" && unit.shipping) return error("SHIPPING_NOT_ALLOWED");
       const id = this.#id("O");
       const order: Order = { id, intent: body.intent, status: "CREATED", create_time: this.#date(), purchase_units: [unit],
+        ...(shippingPreference ? { shipping_preference: shippingPreference } : {}),
         links: [{ rel: "approve", href: "https://www.sandbox.paypal.com/checkoutnow?token=" + id, method: "GET" }] };
       this.orders.set(id, order);
       this.#owners.set(id, owner);
@@ -313,16 +336,26 @@ export class FakePayPal {
       if (!capture) return missing();
       const order_id = capture.supplementary_data.related_ids.order_id;
       const payments = this.orders.get(order_id)!.purchase_units[0].payments!;
-      const prior = payments.refunds?.filter(r => r.supplementary_data.related_ids.capture_id === id) ?? [];
+      const prior = payments.refunds?.filter(r =>
+        r.supplementary_data.related_ids.capture_id === id && r.status !== "FAILED" && r.status !== "CANCELLED",
+      ) ?? [];
       const balance = subtractMinor(minor(capture.amount), ...prior.map(r => minor(r.amount)));
       const currency = capture.amount.currency_code;
       const amount = body.amount ?? wire(currency, balance);
       if (!valid(amount, currency) || minor(amount) > balance) return error("REFUND_AMOUNT_EXCEEDED");
-      const refund: Payment = { id: this.#id("R"), amount, status: "COMPLETED", create_time: this.#date(),
+      if (body.custom_id !== undefined && (typeof body.custom_id !== "string" || body.custom_id.length > 127)) {
+        return error("INVALID_PARAMETER_VALUE", 400);
+      }
+      const status = this.nextRefundStatus ?? "COMPLETED";
+      this.nextRefundStatus = undefined;
+      const refund: Payment = { id: this.#id("R"), amount, status, create_time: this.#date(),
+        ...(body.custom_id !== undefined ? { custom_id: body.custom_id } : {}),
         invoice_id: body.invoice_id, supplementary_data: { related_ids: { order_id, capture_id: id } } };
       this.refunds.set(refund.id, refund);
       (payments.refunds ??= []).push(refund);
-      capture.status = minor(amount) === balance ? "REFUNDED" : "PARTIALLY_REFUNDED";
+      if (status === "COMPLETED") {
+        capture.status = minor(amount) === balance ? "REFUNDED" : "PARTIALLY_REFUNDED";
+      }
       this.#record(refund, owner, id);
       return json(refund, 201);
     }
@@ -331,7 +364,9 @@ export class FakePayPal {
 
   #capture(order: Order, owner: string, amount: Amount, final_capture: boolean, authorization_id?: string, invoice?: string) {
     const unit = order.purchase_units[0];
-    const capture: Capture = { id: this.#id("C"), amount, final_capture, status: "COMPLETED", create_time: this.#date(),
+    const status = this.nextCaptureStatus ?? "COMPLETED";
+    this.nextCaptureStatus = undefined;
+    const capture: Capture = { id: this.#id("C"), amount, final_capture, status, create_time: this.#date(),
       custom_id: unit.custom_id, invoice_id: invoice ?? unit.invoice_id, supplementary_data: { related_ids: { order_id: order.id, authorization_id } } };
     this.captures.set(capture.id, capture);
     const payments = unit.payments ??= {};

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { after, before, describe, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -14,9 +15,10 @@ import { hostAllowed, urlPolicyFrom } from "../notifications/url-policy.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { createShopApp } from "../server.ts";
 import { API_VERSION } from "./api-version.ts";
-import { discoveryRoutes, isPlaygroundEnabled, PLAYGROUND_INTROSPECTION_QUERY, prefersHtml } from "./discovery.ts";
+import { discoveryRoutes, ENGINE_VERSION, isPlaygroundEnabled, PLAYGROUND_INTROSPECTION_QUERY, prefersHtml, readEngineVersion } from "./discovery.ts";
 
 const SERVER_PATH = fileURLToPath(new URL("../server.ts", import.meta.url));
+const PKG_VERSION = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const PROD_BASE_ENV = {
   NODE_ENV: "production",
   ARCHWAY_REQUIRE_TENANT_RLS: "0",
@@ -37,6 +39,28 @@ describe("Accept negotiation & playground gating", () => {
     assert.equal(prefersHtml("text/html"), true);
     assert.equal(prefersHtml("text/html, application/json"), true);
     assert.equal(prefersHtml("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"), true);
+  });
+
+  test("readEngineVersion reads package.json and falls back safely when unreadable", () => {
+    assert.equal(ENGINE_VERSION, PKG_VERSION);
+    assert.equal(readEngineVersion(new URL("./does-not-exist.json", import.meta.url)), "unknown");
+  });
+
+  test("discoveryRoutes exposes release version in GET / JSON and X-Archway-Version headers on / and /ready", async () => {
+    const stubDb = { execute: async () => ({ rows: [{ "?column?": 1 }] }) } as unknown as Db;
+    const app = discoveryRoutes(stubDb, { NODE_ENV: "development" });
+    const rootJson = await app.request("/", { headers: { accept: "application/json" } });
+    assert.equal(rootJson.status, 200);
+    assert.equal(rootJson.headers.get("x-archway-version"), ENGINE_VERSION);
+    const payload = await rootJson.json() as { version: string; apiVersion: string };
+    assert.equal(payload.version, ENGINE_VERSION);
+    assert.equal(payload.apiVersion, API_VERSION);
+    const rootHtml = await app.request("/", { headers: { accept: "text/html" } });
+    assert.equal(rootHtml.status, 200);
+    assert.equal(rootHtml.headers.get("x-archway-version"), ENGINE_VERSION);
+    const ready = await app.request("/ready");
+    assert.equal(ready.status, 200);
+    assert.equal(ready.headers.get("x-archway-version"), ENGINE_VERSION);
   });
 
   test("isPlaygroundEnabled enables outside production or when opted in", () => {
@@ -75,11 +99,13 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
       assert.match(res.headers.get("content-type") ?? "", /application\/json/);
       assert.equal(res.headers.get("cache-control"), "no-store");
       assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(res.headers.get("x-archway-version"), ENGINE_VERSION);
       assert.match(res.headers.get("vary") ?? "", /\bAccept\b/i);
       const raw = await res.text();
       assert.ok(!raw.includes(shopName), "must not leak tenant data");
       assert.deepEqual(JSON.parse(raw), {
         service: "archway-commerce",
+        version: ENGINE_VERSION,
         apiVersion: API_VERSION,
         endpoints: {
           health: "/health",
@@ -104,6 +130,7 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.match(res.headers.get("content-type") ?? "", /text\/html/);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("x-archway-version"), ENGINE_VERSION);
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
     const csp = res.headers.get("content-security-policy") ?? "";
     assert.match(csp, /default-src 'none'/);
@@ -138,7 +165,6 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     const app = discoveryRoutes(gatedDb, { NODE_ENV: "development" }, (spec) => makeLimiter({ ...spec, max: 6 }));
     const req = (ip = "198.51.100.10") => app.request("/ready", undefined, { incoming: { socket: { remoteAddress: ip } } });
 
-    // 4 concurrent requests coalesce into a single DB probe.
     const burst = Promise.all([req("198.51.100.1"), req("198.51.100.2"), req("198.51.100.3"), req("198.51.100.4")]);
     releaseProbe!();
     const responses = await burst;
@@ -148,18 +174,15 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     }
     assert.equal(calls, 1, "concurrent /ready probes must coalesce into 1 DB execution");
 
-    // Subsequent call within the 1500ms window reuses the cached healthy result.
     assert.equal((await req("198.51.100.5")).status, 200);
     assert.equal(calls, 1);
 
-    // Rate limit enforces per-client IP cap cleanly.
     const limitedIp = "198.51.100.77";
     for (let i = 0; i < 6; i++) assert.equal((await req(limitedIp)).status, 200);
     const blocked = await req(limitedIp);
     assert.equal(blocked.status, 429);
     assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
 
-    // Failed DB probes are never cached as healthy and recover immediately once DB returns.
     let failCalls = 0;
     let isUp = false;
     const flakyDb = {
@@ -184,6 +207,7 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers.get("cache-control"), "no-store");
     assert.equal(okRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(okRes.headers.get("x-archway-version"), ENGINE_VERSION);
     assert.deepEqual(await okRes.json(), { ok: true });
 
     const brokenDb = {
@@ -193,6 +217,7 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     const failRes = await brokenApp.request("/ready");
     assert.equal(failRes.status, 503);
     assert.equal(failRes.headers.get("cache-control"), "no-store");
+    assert.equal(failRes.headers.get("x-archway-version"), ENGINE_VERSION);
     const raw = await failRes.text();
     assert.deepEqual(JSON.parse(raw), { ok: false });
     assert.doesNotMatch(raw, /postgres|password|10\.0\.0\.1|FATAL/i);
@@ -205,6 +230,7 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.match(res.headers.get("content-type") ?? "", /text\/html/);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("x-archway-version"), ENGINE_VERSION);
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
     const csp = res.headers.get("content-security-policy") ?? "";
     const nonce = /script-src 'nonce-([A-Za-z0-9+/=]+)'/.exec(csp)?.[1];
@@ -240,7 +266,6 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.doesNotMatch(html, /https?:\/\//i, "playground must not load external CDNs");
     assert.doesNotMatch(html, /\sstyle="/i, "playground must not use inline style attributes blocked by nonce CSP");
 
-    // Verify the Admin preset query and Schema Explorer introspection query execute against live endpoints.
     const { rows: [shopRow] } = await t.pool.query<{ org_id: string }>("select org_id from base.cm__shops limit 1");
     const owner = await createKey(t.db, { orgId: shopRow.org_id, kind: "person", role: "owner", display: "Playground Owner" });
     const adminPresetRes = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
@@ -402,7 +427,6 @@ describe("startup diagnostics, checkout asset compression, webhook crypto, and u
       assert.equal(br.contentType, ASSETS[name].type);
       assert.equal(brotliDecompressSync(br.body).toString("utf8"), ASSETS[name].body);
 
-      // Second call reuses the cached pre-compressed buffer without re-compressing.
       const brCached = compressedAsset(file, "br");
       assert.equal(brCached?.body, br.body);
 
@@ -439,7 +463,6 @@ describe("startup diagnostics, checkout asset compression, webhook crypto, and u
     const event = verifyEvent(body, sig, secret);
     assert.equal(event.id, "evt_1");
     assert.equal(verifyEvent(Buffer.from(body, "utf8"), sig, secret).id, "evt_1");
-    // Multiple v1 signatures (key rotation)
     const rotated = `${sig.split(",")[0]},v1=${"0".repeat(64)},${sig.split(",")[1]}`;
     assert.equal(verifyEvent(body, rotated, secret).id, "evt_1");
     assert.throws(() => verifyEvent(`${body} `, sig, secret), /signature/i);

@@ -7,31 +7,320 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.13] - 2027-01-01
+
+### Fixed
+
+- Consolidated manual capture and void reconciliation (`order_capture`,
+  `capture`, `order_void`, `void`) behind `RECONCILIATION_OPERATION_SPECS` in
+  `src/payments/reconciliation-contract.ts` and `src/payments/reconciliation-api.ts`
+  so captures confirm only on provider `paid` (never `authorized`), voids
+  confirm only on provider `voided` (never `authorized` or `paid`), `mark_failed`
+  rejects `voided` on voids and `paid` on captures, attempt fences and live
+  leases are revalidated under `orders -> provider_operations` lock order,
+  paid-void `mark_failed` reconciles the captured payment locally before
+  retiring void operations, PayPal capture IDs and Adyen async modification
+  guards apply across all four manual operation kinds, and Stripe BYOK routes
+  resolve cleanly. (#61)
+- Required operation-specific correlation attribution (`custom_id` for PayPal
+  and distinct child `orderId` for Braintree) for unbound `external_refund`
+  reconciliation on both `confirm` and `mark_failed`, and rejected explicit
+  cross-refund correlation tags on `bind_candidate`. (#61)
+- Preserved confirmed operations with pending `next_due_at` (including Braintree
+  `submitted_for_settlement` and `settling` after order creation) across
+  reconciliation queue items, totals, and pagination, escalated Braintree
+  `settlement_declined` on booked orders atomically inside `orders FOR UPDATE`
+  in `src/payments/braintree-poller.ts`, and kept `nextDueAt` null on confirmed
+  NMI and Authorize.Net capture rows. (#61)
+- Exposed non-PII `refundPlans` on `GET /orders/:id` (excluding terminal failed,
+  rejected, expired, or closed governance requests), added order-scoped
+  `/approvals` filtering across UUID, order number, `#number`, legacy ID, and
+  short/long Shopify GIDs before the 200-row limit, removed the 16-leg cap in
+  Merchant Admin approval recovery, stopped injecting envelope `requestId` onto
+  explicit leg lists, gated settlement on missing expected rows and
+  `outcome.summary.refundLegCount`, and eliminated pagination/refresh queue
+  races and stale receipt metadata overlays. (#61)
+- Expanded `outcomeSummaryOf` in `src/governance/http.ts` to project real
+  `orderBrief` capture/void, multi-leg refund, `collect_balance`, error, and
+  reconciliation proof, preserved strictly sanitized `outcome.summary` through
+  `redactOutcome` in `src/governance/pii.ts` for non-PII agent reads, replaced
+  the shared MCP financial status bag with per-action classifiers, and aligned
+  Server, Merchant Admin, `@archway/commerce-cli`, and `@archway-ai/mcp` onto
+  one canonical reconciliation wire contract rejecting contradictory payloads.
+  (#61)
+- Added `src/tax/stripe-amount-bounds.test.ts` to `scripts/verify/suites/money.ts`,
+  aligned `conformance/COVERAGE.md`, `scripts/verify/suites/contract.ts`, and
+  `docs/verification-evidence.md` with `--strict-oracle` /
+  `--require-complete-corpus` and separated parity reporting, emitted published
+  OCI index digests alongside verified unwrapped `linux/amd64` and `linux/arm64`
+  platform child digests in `.github/workflows/docker-publish.yml`, and added
+  atomic multi-cadence health snapshots with `--check-health` to
+  `scripts/docker-cron.ts` and `deploy/production/docker-compose.production.yml`.
+  (#61)
+- Replaced shell-invalid `<cmk_...>` redirection placeholders in
+  `docs/architecture.md` and `examples/tour.ts` with interactive prompts and
+  quoted strings. (#62)
+
+### Changed
+
+- Updated `@types/node` to `26.6.12` (#51) and `nodemailer` to `11.4.1` (#49).
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.13`.
+
+## [0.1.0-beta.12] - 2027-01-01
+
+### Fixed
+
+- Enforced positive payment ownership verification and durable reversal claims
+  (`recon_claim_<key>`) under global lock order before any external refund or
+  void in `src/payments/reconciliation-api.ts`, required positive terminal
+  provider failure evidence (and unclaimed reference checks) in `mark_failed`,
+  prevented provider lookup errors from advancing reversal attempt counters or
+  failing pending reversals, recognized `v0.1.0-beta.10` legacy 8-hex reversal
+  retry keys across PayPal, Braintree, and reconciliation parsers with a
+  populated PG18 upgrade/restore recovery check in `scripts/verify/suites/db.ts`,
+  and aligned `POST .../payments/reconciliation/:operationId/resolve` onto an
+  authoritative wire contract (`resolutionStatus`, `resolved`, `providerStatus`,
+  `nextDueAt`) across API, Merchant Admin, `@archway/commerce-cli`, and
+  `@archway-ai/mcp`. (#59)
+- Returned complete multi-leg refund identities (`refundIds`, `legs`) from
+  `src/orders/refund.ts`, exposed `giftTransactionId` on `GET /orders/:id`
+  refund rows, projected a strictly allowlisted PII-free `outcome.summary` on
+  `GET /approvals/:id`, and updated Merchant Admin to recover interrupted
+  refunds and `pending_approval` legs from server state while tracking all
+  `refundIds` across reloads. (#59)
+- Tightened `@archway-ai/mcp` outcome classification to require positive
+  action-specific proof on financial writes, reject bare `{ ok: true }` on
+  financial writes and approval views, and classify resolved `state: "refused"`
+  reconciliation responses accurately; wired `--mode auto|repo|binary` and
+  `cwd` auto-detection into `@archway/commerce-cli` `mcp config` and added an
+  offline empty-project `npm install` test of the packed CLI tarball. (#59)
+- Hardened `scripts/release-smoke.ts` to reject duplicate gift-card sale debits
+  and verify the complete pre-purchase to post-refund balance round trip;
+  updated `scripts/docker-cron.ts` to fail on HTTP 200 JSON error counts
+  (`failed > 0`, `errors > 0`, `ok: false`); aligned direct `conformance/run.ts`
+  flags with `--strict-oracle` and `ARCHWAY_RELEASE_QUALIFICATION=1`; enforced
+  safe-integer minor-unit bounds in `src/checkout/tax-quote.ts` (lowering the
+  money-arithmetic baseline by 5 to 729); persisted provider-returned Stripe Tax
+  reversal breakdowns and required `providerBreakdownVerified === true` before
+  clearing `TAX_SPLIT_FLAG`. (#59)
+- Updated `scripts/generate-compatibility-matrix.ts` to probe `savedSearchId`
+  expansion through the assembled Admin GraphQL schema wrapper
+  (`src/admin-graphql/schema.ts`, `src/admin-graphql/saved-searches.ts`),
+  removed false `savedSearchId` rejections on supported query roots, regenerated
+  `docs/compatibility-matrix.md` (`437` implemented, `98` conditional, `49`
+  refused across `584` entries), and aligned `README.md`, `CHANGELOG.md`, and
+  `docs/verification-evidence.md` with executable behavior. (#59)
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.12`.
+
+## [0.1.0-beta.11] - 2027-01-01
+
+### Fixed
+
+- Hardened PayPal Complete Payments parent-capture validation via
+  `links[rel="up"]` when `supplementary_data` is omitted, crash-safe deferred
+  clearing of `next_due_at` until local settlement completes, failed reversal
+  retries and state-machine transitions, and numbered reversal attempt keys
+  (`_a2`, `_a3`, and higher) for PayPal and Braintree reversal retries. (#57)
+- Hardened the Payment Reconciliation Queue and Braintree settlement paths with
+  live-verified confirmation checks, non-refund settlement recovery, corrected
+  Braintree release ordering, late-credit-after-failed-refund protection, exact
+  queue counts beyond 200 rows, explicit opt-in legacy adoption, and a single
+  acyclic database lock order across payment, refund, and reconciliation
+  transactions. (#57)
+- Fixed Stripe Tax non-trial subscription targeted discount allocation,
+  verified tax-sale reversal preconditions, and honest reporting for unknown-tax
+  historical orders. (#57)
+- Fixed Merchant Admin coordinated multi-leg refunds so HTTP 201 `pending` and
+  `failed` legs never display as completed, keyed execution state by order
+  without leaking plaintext gift-card codes in `sessionStorage`, supported
+  multiple replacement receipts, and aligned the Reconciliation Queue UI with
+  the engine wire contract. (#57)
+- Compiled `@archway/commerce-cli` to standalone `dist/*.js` for npm packaging and
+  fixed `packages/cli/src/coverage.ts` imports; tightened MCP outcome
+  classification on null/nested `userErrors` and HTTP 409 `in_progress`;
+  hardened `scripts/release-smoke.ts` against gift-card currency/amount and
+  post-refund status false positives while accounting for checkout-added
+  shipping and tax; fixed `pnpm verify` default migration base resolution
+  without stale `origin/m1/v1` refs; updated the generated Shopify compatibility
+  matrix (`430` implemented, `105` conditional, `49` refused across `584`
+  entries); and removed the extra PaymentIntent from the Stripe example. (#57)
+
+### Changed
+
+- Upgraded `.github/workflows/docker-publish.yml` to verify unwrapped
+  per-platform candidate manifest digests on promotion and run anonymous
+  `verify-prebuilt` pulls on both `linux/amd64` and `linux/arm64`, with a
+  consolidated `publish-summary` digest gate. (#57)
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.11`.
+
+## [0.1.0-beta.10] - 2027-01-01
+
+### Fixed
+
+- Replaced `healthcheck: disable: true` on the `cron` service across
+  `docker-compose.yml`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, and
+  `deploy/production/docker-compose.production.yml` with a PID-1 process
+  healthcheck (`scripts/docker-cron.ts`) and a regression test in
+  `scripts/deploy-templates.test.ts`. Supersedes the `v0.1.0-beta.9` tag, whose
+  pre-promote `verify-candidate (arm64)` gate blocked GHCR publication after
+  catching Ubuntu 24.04 LTS `docker compose up -d --wait` failing on
+  `healthcheck: disable: true`.
+
+### Changed
+
+- Updated `docker-compose.prebuilt.yml`, `deploy/vps/docker-compose.caddy.yml`,
+  `deploy/render/render.yaml`, `deploy/render/README.md`,
+  `deploy/production/docker-compose.production.yml`, and
+  `deploy/production/README.md` to pin `0.1.0-beta.10`.
+- Updated `.github/workflows/docker-publish.yml` and `.github/workflows/docker.yml`
+  to fail CI if `archway doctor --demo --json` emits any `warn` or `fail` status.
+
+## [0.1.0-beta.9] - 2027-01-01
+
 ### Added
 
-- Added zero-key `$0` hosted checkout completion for 100% gift-card or store-credit
-  carts, a local-only setup hint on unconfigured checkout `503` responses, and the
-  zero-dependency 5-second `examples/tour.ts` (`pnpm demo:tour`) end-to-end tour. (#33)
+- Added the Payment Reconciliation Queue across the engine API
+  (`GET /admin/v1/orgs/:orgId/payments/reconciliation` and Level-1 governed
+  `POST /admin/v1/orgs/:orgId/payments/reconciliation/:operationId/resolve`),
+  Merchant Admin (`/settings/payments/reconciliation`), and CLI
+  (`archway payments reconciliation list|resolve`). (#54)
+- Added `db/0946_paypal_pending_refund_reconciliation.sql` with the partial index
+  `cm__refunds_paypal_pending_ix` and per-shop backfill so unscheduled historical
+  and externally originated PayPal pending refunds are polled to terminal state
+  without re-issuing refund writes. (#54)
+- Added unified mixed Return and Cancel partial-fulfillment refunds in Merchant
+  Admin with deterministic two-leg idempotency keys (`<baseKey>:return`,
+  `<baseKey>:cancel`), per-leg retry receipts, pending-dominant `RiskCard`
+  rendering (`assessmentState`), and pre-save incompatible payment combination
+  guards. (#54)
+- Added pre-promote native `linux/amd64` and `linux/arm64` candidate digest
+  verification (`verify-candidate`) and post-publish anonymous GHCR pull checks
+  (`docker logout ghcr.io`) in `.github/workflows/docker-publish.yml`, plus an
+  isolated `npm pack` test for standalone `@archway/commerce-cli` and a Render
+  scheduled job runbook in `deploy/render/README.md`. (#54)
+- Added `version` to `GET /` and `X-Archway-Version` headers on engine responses
+  so `archway doctor --demo` runs with zero warnings on fresh loopback quickstarts.
+  (#54)
+
+### Changed
+
+- Updated `docker-compose.prebuilt.yml`, `deploy/vps/docker-compose.caddy.yml`,
+  `deploy/render/render.yaml`, `deploy/render/README.md`,
+  `deploy/production/docker-compose.production.yml`, and
+  `deploy/production/README.md` to pin `0.1.0-beta.9`.
+- Updated `scripts/generate-compatibility-matrix.ts` to scan resolver argument
+  refusals (`81` conditionally supported root fields including
+  `fulfillmentOrderHold`), expanded `scripts/verify/provider-matrix-harness.ts` to
+  22 scenarios, hardened `scripts/release-smoke.ts` and `examples/tour.ts` against
+  false positives, and completed real loopback delivery and import examples in
+  `examples/`. (#54)
+- Returned explicit `outcome: "uncertain"` preserving `idempotencyKey` from
+  `@archway-ai/mcp` when an HTTP mutation drops mid-stream or returns malformed
+  2xx JSON. (#54)
+
+### Fixed
+
+- Preserved successful PayPal captures and authorizations when the provider omits
+  or alters a shipping address, persisting the remote ID under `state = "unknown"`
+  (`shipping_address_mismatch_reconciling`), guarding racing webhooks until
+  `getOrder` verifies shipping, and parking confirmed mismatches for audited
+  reconciliation instead of declining the shopper or releasing inventory. (#54)
+- Enforced strict correlation-tag matching on Braintree and PayPal refund recovery
+  with a bounded `-5 min` to `+15 min` window for legacy untagged lookups and
+  manual-review parking (`ambiguous_refund_manual_review`) on ambiguity. (#54)
+- Switched Stripe Checkout to Wasm per-line net amounts (`usesNetLinePricing`) for
+  Stripe Tax and targeted or mixed-taxability discounts, preserved reviewed tip
+  selections inside HMAC-sealed zero-balance confirmation tokens, marked locally
+  inferred mixed-tax splits as `estimated` when exempt lines or untaxed shipping
+  are present, removed mutable variant joins from `taxLiability` reports (adding
+  `unclassifiedSalesMinor` and `basisSource`), adjusted taxable principal on
+  zero-tax partial refunds, and fixed `FakeStripeHttp` to honor exempt
+  `txcd_00000000` lines and reversals. (#54)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.8` apply
+  `db/0946_paypal_pending_refund_reconciliation.sql` before deploying the new
+  application build.
+
+## [0.1.0-beta.8] - 2027-01-01
+
+### Changed
+
+- Switched `.github/workflows/docker-publish.yml` to build `linux/amd64` on
+  `ubuntu-latest` and `linux/arm64` natively on `ubuntu-24.04-arm`, merging both
+  digests with `docker buildx imagetools create` before running `verify-prebuilt`.
+  Supersedes the `v0.1.0-beta.7` tag, whose QEMU arm64 build failed under Node 26.15.1
+  before pushing GHCR images.
+- Updated prebuilt GHCR Compose, VPS Caddy, Render Blueprint, and production template
+  image tags to `0.1.0-beta.8`.
+
+## [0.1.0-beta.7] - 2027-01-01
+
+### Added
+
+- Added explicit review-before-place confirmation for zero-balance, 100% gift-card,
+  and 100% store-credit checkouts (`POST /checkout/:token/complete` and
+  `POST /checkouts/cn/:token/complete`) with HMAC-bound cart, price, shipping,
+  address, tax, and tender confirmation tokens, plus a local-only setup hint on
+  unconfigured checkout `503` responses. (#33, #46)
+- Added a machine-generated `docs/compatibility-matrix.md` backed by a CI drift gate
+  (`scripts/generate-compatibility-matrix.ts --check`), a public rights-cleared
+  conformance reference suite (`conformance/reference/run.ts`), a 21-scenario
+  provider verification runner (`scripts/verify/provider-matrix-harness.ts`), an
+  executable Stripe sandbox runner (`scripts/verify/stripe-sandbox-harness.ts`),
+  and `docs/verification-evidence.md`. (#44, #46)
+- Added a strict `scripts/release-smoke.ts` verifier (including repeatable
+  `--with-refund` balance restoration), strict financial verification in
+  `examples/tour.ts`, and a post-publish `verify-prebuilt` job in
+  `.github/workflows/docker-publish.yml` that pulls published GHCR release images
+  and runs `runtime-proof.ts`, `tour.ts --strict`, `release-smoke.ts`, and
+  `archway doctor --demo`. (#33, #46)
+- Added a Phase 1 Provider Capabilities matrix in `README.md`,
+  `docs/payments-release-runbook.md`, and Merchant Admin (`/settings/payments`), plus
+  separate cancellable and returnable quantity controls in Merchant Admin partial
+  fulfillment refunds and tender-aware order risk explanations. (#46)
 - Added live-captured retina product screenshots (`docs/assets/admin-orders.png`,
-  `admin-products.png`, `graphql-playground.png`, `checkout-receipt.png`),
-  `docs/comparison.md`, `docs/architecture.md`, `ROADMAP.md`, and validated self-hosted
-  deployment templates (`deploy/vps/` Caddy auto-HTTPS Compose and `deploy/render/`
-  Render Blueprint). (#33)
+  `admin-products.png`, `admin-payments-capabilities.png`, `checkout-review.png`,
+  `checkout-receipt.png`, `graphql-playground.png`), `docs/comparison.md`,
+  `docs/architecture.md`, `ROADMAP.md`, and validated self-hosted deployment
+  templates (`deploy/vps/` Caddy auto-HTTPS Compose and `deploy/render/` Render
+  Blueprint). (#33, #46)
 - Added engine discovery (`GET /`), database readiness (`GET /ready`), and the built-in
   GraphQL Playground (`GET /playground` with Schema Explorer and copy-as-curl). (#27, #30)
 - Added `./scripts/quickstart.sh --mcp` (minting a 30-day agent key and printing Claude
-  Code, Cursor, and Claude Desktop MCP configs), `archway doctor` (`pnpm doctor`),
-  `archway app inspect`, `archway mcp config`, and `@archway-ai/mcp --toolsets core`
-  (trimming about 360 tools below 45). (#27, #30)
+  Code, Cursor, and Claude Desktop MCP configs), `archway doctor` (`pnpm doctor`)
+  with engine and image version verification, `archway app inspect`, `archway mcp config`,
+  standalone CLI package dependencies, and `@archway-ai/mcp --toolsets core` with
+  deterministic operation keys across tool retries. (#27, #30, #46)
 - Added runnable Node 26 starters in `examples/` for Storefront GraphQL, Admin GraphQL,
-  unmodified `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs,
-  and the loyalty module. (#27, #30)
+  unmodified `@shopify/admin-api-client`, a signed webhook receiver, an app webhook
+  retry loop (`shopify-app-webhook-loop`), a storefront-to-refund lifecycle
+  (`storefront-to-refund`), a Shopify import rehearsal (`shopify-import-rehearsal`),
+  MCP client configs, and the loyalty module. (#27, #30, #46)
 - Embedded a starter themes preview image (`docs/assets/storefront-themes.png`)
   and measured Apple Silicon quickstart timing for `./scripts/quickstart.sh --prebuilt`
   in `README.md`. (#29)
 
 ### Changed
 
+- Required `@idempotent(key: $key)` on Admin GraphQL `refundCreate` mutations and
+  updated smoke tests and examples to pass matching idempotency keys. (#19, #46)
+- Updated prebuilt GHCR Compose, VPS Caddy, Render Blueprint, and production template
+  image tags to `0.1.0-beta.7`. (#36)
 - Switched Engine and Admin Dockerfiles to multi-stage `node:26-alpine` runtime images
   (`347 MB` / `81.7 MB` pull Engine; `308 MB` / `74.7 MB` pull Admin) and closed the
   88-module `bulk-operations -> admin-graphql/schema.ts` startup leak plus eager Wasm
@@ -43,11 +332,27 @@ and [Semantic Versioning](https://semver.org/).
   Admin pages, lazy-loaded heavy Admin dialogs, and accelerated warm repo guardrails
   below `400 ms`. (#30, #32)
 - Updated `README.md` and `docs/apps.md` to scaffold `archway.app.v1` apps directly
-  with `npx @archwayai/app-cli` from npm instead of cloning and building from source.
-  (#28)
+  with `npx @archwayai/app-cli` from npm instead of cloning and building from source,
+  and updated Rust Wasm and JS dependencies (`engine.wasm`, `host.wasm`,
+  `@babel/parser`, `eslint`, `lucide-react`, `actions/upload-artifact`). (#28, #34, #35, #39, #40, #41)
 
 ### Fixed
 
+- Propagated per-variant `taxable` flags through checkout snapshots, hosted and
+  embedded Stripe Checkout, explicit Stripe Tax calculations, gift-card and
+  store-credit tenders, agent checkout, order edits, and refund tax reversals, and
+  derived tax liability report taxable sales from persisted line-level tax treatment
+  and signed refund or edit adjustments. (#46)
+- Fixed PayPal asynchronous refund settlement tracking by separating immutable
+  provider snapshots from evolving settlement state, handling
+  `PAYMENT.REFUND.PENDING`, `FAILED`, `DENIED`, and `CANCELLED` webhooks, polling
+  pending settlements to terminal state, and enforcing PayPal shipping address
+  agreement (`SET_PROVIDED_ADDRESS` and `NO_SHIPPING`). (#46)
+- Fixed Braintree lost settled-refund recovery with deterministic correlation,
+  parent/child reconciliation, and audited manual resolution without ambiguous
+  amount-only matching. (#46)
+- Hardened shipping `SECURITY DEFINER` function `search_path` and `pg_temp` isolation
+  in `db/0945_harden_shipping_definer_search_path_and_temp.sql`. (#44)
 - Eliminated store-credit PostgreSQL lock-order deadlocks (`40P01`) and
   `provider_events -> customers` lock inversions across Stripe `receiveEvent()`,
   100% store-credit `placeFreeOrderInTx()`, `previewCheckout`, `releaseCheckout()`,
@@ -58,6 +363,12 @@ and [Semantic Versioning](https://semver.org/).
   REST `DELETE /webhooks/:id` representability and idempotent replay, Stripe
   reconciliation store-credit tender accounting, Thank-You committed store-credit
   display, and `./scripts/quickstart.sh --prebuilt` handling of `404 /ready`. (#25, #27, #30, #32)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.6` apply
+  `db/0945_harden_shipping_definer_search_path_and_temp.sql` before deploying the new
+  application build.
 
 ## [0.1.0-beta.6] - 2026-12-31
 
@@ -234,7 +545,13 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...HEAD
+[0.1.0-beta.12]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...v0.1.0-beta.12
+[0.1.0-beta.11]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...v0.1.0-beta.11
+[0.1.0-beta.10]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...v0.1.0-beta.10
+[0.1.0-beta.9]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...v0.1.0-beta.9
+[0.1.0-beta.8]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...v0.1.0-beta.8
+[0.1.0-beta.7]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...v0.1.0-beta.7
 [0.1.0-beta.6]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.3...v0.1.0-beta.4

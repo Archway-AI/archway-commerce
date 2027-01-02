@@ -1,0 +1,79 @@
+{
+  "name": "cart: an order discount code, then gift cards as tender after discount, shipping and tax",
+  "source": "Authored by Archway from public documentation shapes: shopify.dev Storefront API Cart (discountCodes, giftCardCodes, appliedGiftCards, cost.checkoutChargeAmount). Amounts are round numbers worked by hand; no recorded Shopify response.",
+  "needs": "none",
+  "steps": [
+    {
+      "op": "price",
+      "note": "6800 of items, 10% code = 680, shipping 500: total 6620. gc1 pays 2000, gc2 pays the rest, 4620, and keeps 5380. Nothing is left to pay.",
+      "input": {
+        "currency": "USD", "now": 1700000000,
+        "lines": [
+          { "id": "tee", "quantity": 2, "unitMinor": "2500", "requiresShipping": true },
+          { "id": "cap", "quantity": 1, "unitMinor": "1800", "requiresShipping": true }
+        ],
+        "discounts": [{ "id": "d1", "method": "code", "code": "SAVE10", "kind": "percentage", "class": "order", "basisPoints": 1000 }],
+        "codes": ["save10"],
+        "destination": { "country": "US" },
+        "shipping": { "zones": [{ "id": "us", "countries": ["US"], "rates": [{ "id": "flat", "name": "Standard", "kind": "flat", "amountMinor": "500" }] }] },
+        "giftCards": [{ "id": "gc1", "balanceMinor": "2000" }, { "id": "gc2", "balanceMinor": "10000" }]
+      },
+      "expect": {
+        "subtotalMinor": "6800", "discountMinor": "680", "shippingMinor": "500", "totalMinor": "6620",
+        "giftCardMinor": "6620", "payableMinor": "0",
+        "giftCards": [
+          { "id": "gc1", "appliedMinor": "2000", "balanceAfterMinor": "0" },
+          { "id": "gc2", "appliedMinor": "4620", "balanceAfterMinor": "5380" }
+        ],
+        "lines": [
+          { "id": "tee", "totalMinor": "4500", "allocations": [{ "discountId": "d1", "amountMinor": "500" }] },
+          { "id": "cap", "totalMinor": "1620", "allocations": [{ "discountId": "d1", "amountMinor": "180" }] }
+        ],
+        "discounts": [{ "code": "save10", "applicable": true, "amountMinor": "680" }]
+      }
+    },
+    {
+      "op": "price",
+      "note": "One card of 3000 covers part of 6620: 3620 is left to pay by card.",
+      "input": {
+        "currency": "USD", "now": 1700000000,
+        "lines": [
+          { "id": "tee", "quantity": 2, "unitMinor": "2500", "requiresShipping": true },
+          { "id": "cap", "quantity": 1, "unitMinor": "1800", "requiresShipping": true }
+        ],
+        "discounts": [{ "id": "d1", "method": "code", "code": "SAVE10", "kind": "percentage", "class": "order", "basisPoints": 1000 }],
+        "codes": ["save10"],
+        "destination": { "country": "US" },
+        "shipping": { "zones": [{ "id": "us", "countries": ["US"], "rates": [{ "id": "flat", "name": "Standard", "kind": "flat", "amountMinor": "500" }] }] },
+        "giftCards": [{ "id": "gc1", "balanceMinor": "3000" }]
+      },
+      "expect": {
+        "totalMinor": "6620", "giftCardMinor": "3000", "payableMinor": "3620",
+        "giftCards": [{ "id": "gc1", "appliedMinor": "3000", "balanceAfterMinor": "0" }]
+      }
+    },
+    {
+      "op": "price",
+      "note": "A gift card that is itself for sale is neither discounted nor paid for by a gift card: 5000 stays payable however large the balance.",
+      "input": {
+        "currency": "USD", "now": 1700000000,
+        "lines": [
+          { "id": "tee", "quantity": 2, "unitMinor": "2500", "requiresShipping": true },
+          { "id": "cap", "quantity": 1, "unitMinor": "1800", "requiresShipping": true },
+          { "id": "card", "quantity": 1, "unitMinor": "5000", "giftCard": true, "requiresShipping": false }
+        ],
+        "discounts": [{ "id": "d1", "method": "code", "code": "SAVE10", "kind": "percentage", "class": "order", "basisPoints": 1000 }],
+        "codes": ["save10"],
+        "destination": { "country": "US" },
+        "shipping": { "zones": [{ "id": "us", "countries": ["US"], "rates": [{ "id": "flat", "name": "Standard", "kind": "flat", "amountMinor": "500" }] }] },
+        "giftCards": [{ "id": "gc1", "balanceMinor": "20000" }]
+      },
+      "expect": {
+        "subtotalMinor": "11800", "discountMinor": "680", "totalMinor": "11620",
+        "giftCardMinor": "6620", "payableMinor": "5000",
+        "giftCards": [{ "id": "gc1", "appliedMinor": "6620", "balanceAfterMinor": "13380" }],
+        "lines": [{ "id": "tee", "totalMinor": "4500" }, { "id": "cap", "totalMinor": "1620" }, { "id": "card", "totalMinor": "5000" }]
+      }
+    }
+  ]
+}

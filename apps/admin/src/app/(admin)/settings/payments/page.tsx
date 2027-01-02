@@ -4,11 +4,14 @@ import { LoadError, settingsSession } from "../../../../components/settings-gate
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
 import { Pill, SectionCard, SettingsFrame, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
+import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { PaymentsView } from "../../../../lib/settings-types.ts";
 import { PayPalConnect } from "./paypal-connect.tsx";
 import { StripeConnect } from "./stripe-connect.tsx";
 import { CaptureSettings } from "./capture-settings.tsx";
 import { Acceptance } from "./acceptance.tsx";
+import { ProviderCapabilities } from "./capabilities.tsx";
+import type { ReconciliationQueueResponse } from "./reconciliation/reconciliation.ts";
 import { RoutingRules } from "./routing-rules.tsx";
 import { pageSize, type AcceptancePage, type RoutingSettings } from "./routing.ts";
 import { PaymentMethodsRow } from "./payment-rows.tsx";
@@ -22,10 +25,14 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
   if (gate.denied) return gate.denied;
   const requested = Number((await searchParams).offset);
   const offset = Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
-  const [res, routing, acceptance] = await Promise.all([
+  const [res, routing, acceptance, tax, reconciliation] = await Promise.all([
     engineOrgFetch<PaymentsView>(gate.session, "/payments"),
     engineOrgFetch<RoutingSettings>(gate.session, "/payments/routing-rules"),
     engineOrgFetch<AcceptancePage>(gate.session, `/payments/acceptance?limit=${pageSize}&offset=${offset}`),
+    gate.session.principal.role === "agent"
+      ? Promise.resolve(null)
+      : engineOrgFetch<TaxModeResponse>(gate.session, "/tax"),
+    engineOrgFetch<ReconciliationQueueResponse>(gate.session, "/payments/reconciliation"),
   ]);
   if (!res.ok) return <SettingsFrame title="Payments"><LoadError what="Payment settings" /></SettingsFrame>;
   const { provider, methods } = res.data;
@@ -38,6 +45,8 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
       problem !== res.data.connect?.banner &&
       problem !== res.data.paypalConnect?.banner,
   );
+  const taxMode = tax?.ok ? tax.data.taxMode : null;
+  const reconCounts = reconciliation.ok ? reconciliation.data.counts : null;
 
   return (
     <SettingsFrame title="Payments">
@@ -63,7 +72,39 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
         </SummaryList>
       </SectionCard>
 
-      {gate.session.principal.role === "owner" && <PayPalConnect summary={res.data.paypalConnect} orgId={gate.session.principal.orgId} />}
+      <SectionCard
+        id="payment-reconciliation"
+        title="Payment reconciliation"
+        description="Review unresolved PayPal, Braintree, and Stripe operations, post-capture mismatches, and ambiguous refunds."
+        actions={
+          <Link href="/settings/payments/reconciliation" className={secondaryButton}>
+            {reconCounts && reconCounts.total > 0 ? `Review queue (${reconCounts.total})` : "Open queue"}
+          </Link>
+        }
+      >
+        {reconCounts && reconCounts.total > 0 ? (
+          <div role="status" data-testid="reconciliation-open-banner" className="banner banner-warn flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-fg">
+                {reconCounts.total} unresolved payment {reconCounts.total === 1 ? "operation requires" : "operations require"} review
+              </p>
+              <p className="text-xs text-fg tabular-nums">
+                {reconCounts.needsManualResolution} needs manual resolution · {reconCounts.reconciling} reconciling · {reconCounts.unknown} unknown
+              </p>
+            </div>
+            <Pill tone="warning">{`${reconCounts.total} open`}</Pill>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted" data-testid="reconciliation-clear-status">
+            <Pill tone="success">All clear</Pill>
+            <span>No unresolved provider captures, authorizations, or refunds are waiting for manual resolution.</span>
+          </div>
+        )}
+      </SectionCard>
+
+      {gate.session.principal.role === "owner" && (
+        <PayPalConnect summary={res.data.paypalConnect} orgId={gate.session.principal.orgId} taxMode={taxMode} />
+      )}
       {res.data.connect && <StripeConnect summary={res.data.connect} orgId={gate.session.principal.orgId} />}
 
       <SectionCard title="Manual payment methods" description="Accept payments outside your online store, like bank deposits or cash on delivery">
@@ -74,7 +115,13 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
 
       <CaptureSettings capture={res.data.capture} />
 
-      {routing.ok ? <RoutingRules {...routing.data} /> : <LoadError what="Payment routing rules" />}
+      <ProviderCapabilities
+        payments={res.data}
+        routingTargets={routing.ok ? routing.data.targets : []}
+        taxMode={taxMode}
+      />
+
+      {routing.ok ? <RoutingRules {...routing.data} taxMode={taxMode} /> : <LoadError what="Payment routing rules" />}
       {acceptance.ok ? <Acceptance {...acceptance.data} offset={offset} /> : <LoadError what="Acceptance telemetry" />}
     </SettingsFrame>
   );

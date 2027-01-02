@@ -18,7 +18,7 @@ import type { GovRuntime } from "../governance/run.ts";
 import { HoldError, orderRefMatch, parseHoldBody } from "./holds.ts";
 import { orderRefKey, orderRefKeys } from "./order-ref.ts";
 import { countOpenUnfulfilledOrders, getOrder, listOrders, orderListFilters, OrderQueryError, parseLimit, parseWhen, summarizeOrders } from "./queries.ts";
-import { buildRefundParams, checkRefund, parseRefundBody, parseStoredRefundParams, parseSuggestBody, parseSuggestQuery, RefundError, refuseReplacementCard, suggestRefund } from "./refund.ts";
+import { buildRefundParams, checkRefund, parseRefundBody, parseStoredRefundParams, parseSuggestBody, parseSuggestQuery, RefundError, refundPlansForOrder, refuseReplacementCard, suggestRefund } from "./refund.ts";
 
 export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
   const app = new Hono();
@@ -82,7 +82,11 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
     try {
       const orgId = orgOf(c.req.param("orgId"));
       const ref = c.req.param("idOrNumber");
-      return c.json(await withReadOnlyOrgTx(db, orgId, () => getOrder(db, orgId, ref, { includeLineImages: true })));
+      return c.json(await withReadOnlyOrgTx(db, orgId, async () => {
+        const detail = await getOrder(db, orgId, ref, { includeLineImages: true });
+        const refundPlans = await refundPlansForOrder(db, orgId, detail.order.id);
+        return { ...detail, refundPlans };
+      }));
     } catch (error) {
       const refused = respondError(c, error);
       if (refused) return refused;

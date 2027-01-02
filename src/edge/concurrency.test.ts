@@ -69,6 +69,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.shop.secret_set": "needs an encryption keyring; replay across rotation is tested in shop/persistence.test.ts",
   "cm.shop.rotate_storefront_token": "returns a one-time storefront token (never stored); replay omits token by design, proven in shop/storefront-token.test.ts",
   "cm.payment.refund": "needs a Stripe port the admin app is built without (503); replay proven in governance/http.test.ts and returns/returns.test.ts",
+  "cm.payment.reconciliation_resolve": "needs an unresolved provider operation and gateway registry; replay and audited resolution are proven in payments/reconciliation-api.test.ts",
   "cm.checkout.recover": "reads Stripe sessions; replay proven in ops/recovery.test.ts",
   "cm.reconcile.dismiss": "needs a Payments check finding, which only a run over Stripe's lists makes; the same request id replays to the same answer and one dismissal, proven in reconcile/payments-check.test.ts",
   "cm.reconcile.run": "reads Stripe, which the admin app is built without (503); the same request id replays to the same run, proven in reconcile/payments-check.test.ts",

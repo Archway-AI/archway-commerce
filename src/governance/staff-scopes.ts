@@ -49,6 +49,7 @@ const PERSON_ACTIONS: Readonly<Record<string, readonly Scope[]>> = {
   "cm.approval.release_refund_reservation": ["write_orders"],
   "cm.customers.data_request": ["write_customers"],
   "cm.gift_card.import": ["write_discounts"],
+  "cm.payment.reconciliation_resolve": ["write_settings"],
 };
 const PERSON_AREAS: Readonly<Record<string, readonly Scope[]>> = {
   saved_search: ["write_settings"],

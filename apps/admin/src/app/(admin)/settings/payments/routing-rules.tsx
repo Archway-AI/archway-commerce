@@ -1,20 +1,43 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { dangerButton, inputClass, NoticeBanner, Pill, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
+import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
+import { validatePaymentConfiguration } from "./capabilities.ts";
+import { CompatibilityIssueList } from "./capabilities.tsx";
 import { checkoutConditions, conditions, routingRequest, type RoutingSettings } from "./routing.ts";
 
-function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
+type DraftRoutes = {
+  primary: string;
+  first: string;
+  second: string;
+  shippingCountry: string;
+};
+
+function RuleFields({
+  targets,
+  draft,
+  onDraftChange,
+}: Pick<RoutingSettings, "targets"> & {
+  draft: DraftRoutes;
+  onDraftChange: (patch: Partial<DraftRoutes>) => void;
+}) {
   return (
     <div className="grid gap-3 text-xs sm:grid-cols-2">
       <label>Rule name<input className={inputClass} name="name" required maxLength={255} pattern=".*\S.*" /></label>
       <label>Priority (1–1000)<input className={inputClass} name="priority" required type="number" min={1} max={1000} /></label>
-      {["primary", "first", "second"].map((key, i) => (
+      {(["primary", "first", "second"] as const).map((key, i) => (
         <label key={key}>
           {["Primary merchant account", "First fallback", "Second fallback"][i]}
-          <select className={inputClass} name={key} required={i === 0} defaultValue="">
+          <select
+            className={inputClass}
+            name={key}
+            required={i === 0}
+            value={draft[key]}
+            onChange={(e) => onDraftChange({ [key]: e.target.value })}
+          >
             <option value="">{i === 0 ? "Choose account" : "None"}</option>
             {targets.map((t) => (
               <option key={t.merchantAccountId} value={t.merchantAccountId}>{t.live ? "Live" : "Test"} · {t.paymentProvider} · {t.name} · {t.merchantAccountId}</option>
@@ -35,6 +58,15 @@ function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
             <input className={inputClass} name={key} inputMode="numeric" pattern="[0-9]+" maxLength={19} />
           ) : key === "productTag" ? (
             <input className={inputClass} name={key} maxLength={64} />
+          ) : key === "shippingCountry" ? (
+            <input
+              className={inputClass}
+              name={key}
+              placeholder="US"
+              pattern="[A-Za-z]{2}"
+              value={draft.shippingCountry}
+              onChange={(e) => onDraftChange({ shippingCountry: e.target.value })}
+            />
           ) : (
             <input className={inputClass} name={key} placeholder={key === "currency" ? "USD" : "US"} pattern={key === "currency" ? "[A-Za-z]{3}" : "[A-Za-z]{2}"} />
           )}
@@ -44,18 +76,53 @@ function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
   );
 }
 
-export function RoutingRules({ rules, targets }: RoutingSettings) {
+const EMPTY_DRAFT: DraftRoutes = { primary: "", first: "", second: "", shippingCountry: "" };
+
+export function RoutingRules({
+  rules,
+  targets,
+  taxMode = null,
+}: RoutingSettings & { taxMode?: TaxModeResponse["taxMode"] | null }) {
   const retry = useRef<SettingsRetry["current"]>(null);
   const { run, busy, notice, setNotice } = useSettingsWrite(retry);
   const [creating, setCreating] = useState(false);
   const [retiring, setRetiring] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DraftRoutes>(EMPTY_DRAFT);
+  const [acknowledged, setAcknowledged] = useState(false);
   const full = rules.filter((r) => !r.retiredAt).length >= 50;
+
+  const draftValidation = useMemo(() => {
+    const selectedIds = [draft.primary, draft.first, draft.second].filter(Boolean);
+    const providers = selectedIds
+      .map((id) => targets.find((t) => t.merchantAccountId === id)?.paymentProvider ?? "")
+      .filter(Boolean);
+    if (providers.length === 0) {
+      return validatePaymentConfiguration({ taxMode });
+    }
+    return validatePaymentConfiguration({
+      primaryProvider: providers[0],
+      routingProviders: providers,
+      taxMode,
+      shippingCountry: draft.shippingCountry || null,
+    });
+  }, [draft, targets, taxMode]);
+
+  const updateDraft = (patch: Partial<DraftRoutes>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setAcknowledged(false);
+    setNotice(null);
+  };
+
+  const saveBlocked =
+    draftValidation.hasBlockingConflicts ||
+    (draftValidation.requiresAcknowledgment && !acknowledged);
+
   return (
     <SectionCard
       title="Smart payment routing rules"
       description="Checkout uses the first matching rule, starting at the lowest priority number. Fallbacks apply only before a session starts. Subscription renewals stay on their original account."
       actions={!creating && targets.length > 0 && !full && (
-        <button className={secondaryButton} disabled={busy} onClick={() => { setCreating(true); setRetiring(null); setNotice(null); }}>Create rule</button>
+        <button className={secondaryButton} disabled={busy} onClick={() => { setCreating(true); setRetiring(null); setDraft(EMPTY_DRAFT); setAcknowledged(false); setNotice(null); }}>Create rule</button>
       )}
     >
       {!targets.length && <p className="text-sm">Activate a merchant account to create a rule.</p>}
@@ -65,13 +132,47 @@ export function RoutingRules({ rules, targets }: RoutingSettings) {
           event.preventDefault();
           const request = routingRequest(new FormData(event.currentTarget), targets);
           if ("error" in request) return setNotice({ kind: "error", message: request.error });
+          const providers = [
+            request.body.paymentProvider,
+            ...request.body.fallbacks.map((fb) => fb.paymentProvider),
+          ].filter((provider): provider is string => typeof provider === "string" && provider.length > 0);
+          const rawShippingCountry = (request.body as Record<string, unknown>).shippingCountry;
+          const check = validatePaymentConfiguration({
+            primaryProvider: providers[0],
+            routingProviders: providers,
+            taxMode,
+            shippingCountry: typeof rawShippingCountry === "string" ? rawShippingCountry : null,
+          });
+          if (check.hasBlockingConflicts) {
+            return setNotice({ kind: "error", message: check.issues.find((i) => i.severity === "block")?.message ?? "Incompatible payment routing combination." });
+          }
+          if (check.requiresAcknowledgment && !acknowledged) {
+            return setNotice({ kind: "error", message: "Acknowledge the provider limitations before saving this routing rule." });
+          }
           const result = await run("/payments/routing-rules", { body: request.body }, "Rule created.");
-          if (result.kind === "ok" || result.kind === "pending") setCreating(false);
+          if (result.kind === "ok" || result.kind === "pending") {
+            setCreating(false);
+            setDraft(EMPTY_DRAFT);
+            setAcknowledged(false);
+          }
         }}>
-          <fieldset disabled={busy}><RuleFields targets={targets} /></fieldset>
+          <fieldset disabled={busy}><RuleFields targets={targets} draft={draft} onDraftChange={updateDraft} /></fieldset>
+          <CompatibilityIssueList issues={draftValidation.issues} testId="routing-compatibility-alerts" />
+          {draftValidation.requiresAcknowledgment && (
+            <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2 text-xs text-fg">
+              <input
+                type="checkbox"
+                checked={acknowledged}
+                data-testid="routing-compatibility-ack"
+                onChange={(e) => setAcknowledged(e.target.checked)}
+                className="mt-0.5 size-4"
+              />
+              <span>I understand these checkout limitations and want to save this routing rule.</span>
+            </label>
+          )}
           <div className="flex justify-end gap-2">
-            <button type="button" disabled={busy} className={secondaryButton} onClick={() => { setCreating(false); setNotice(null); }}>Cancel</button>
-            <button disabled={busy} className={primaryButton}>Save rule</button>
+            <button type="button" disabled={busy} className={secondaryButton} onClick={() => { setCreating(false); setDraft(EMPTY_DRAFT); setAcknowledged(false); setNotice(null); }}>Cancel</button>
+            <button disabled={busy || saveBlocked} className={primaryButton}>Save rule</button>
           </div>
         </form>
       )}

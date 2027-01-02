@@ -1,6 +1,6 @@
 # Provenance of conformance/
 
-Written by `node scripts/conformance-provenance.ts` from git history and file contents (offline). 111 files. Each file takes the first group, in the order below, that matches it; the script fails on a file no group matches.
+Written by `node scripts/conformance-provenance.ts` from git history and file contents (offline). 119 files. Each file takes the first group, in the order below, that matches it; the script fails on a file no group matches.
 
 A commit alone is not evidence here. Each group names the script that writes it, the `source` the files carry, or the content that shows where they came from. "Reproduced" means the generator, rerun in a temp folder, writes the identical bytes.
 
@@ -8,8 +8,8 @@ A commit alone is not evidence here. Each group names the script that writes it,
 
 | Origin | Files |
 | --- | ---: |
-| ours: code or doc | 39 |
-| ours: hand-written | 41 |
+| ours: code or doc | 44 |
+| ours: hand-written | 44 |
 | third-party: MIT | 1 |
 | ours: script | 30 |
 | derived: mock.shop | 0 |
@@ -25,7 +25,7 @@ A commit alone is not evidence here. Each group names the script that writes it,
 - Depends on it: none
 - Public export: keep
 
-### G2 runners, libs, docs (38 files): ours: code or doc
+### G2 runners, libs, docs (43 files): ours: code or doc
 
 - Evidence: Source code, SQL and docs of this repository. Some embed third-party query text: `conformance/events/documents.ts` has Hydrogen's `HydrogenCartFragment` (MIT); `conformance/customer-account/build-fixtures.py` embeds query documents copied from vercel/shop and Shopify/hydrogen (see G7).
 - Depends on it: the runners are the dependents of the fixture groups
@@ -59,6 +59,12 @@ A commit alone is not evidence here. Each group names the script that writes it,
 
 - Evidence: Each file's `source` names the public ucp.dev 2026-08-25 or shopify.dev agents page it follows; bodies are subset matchers with `example.com` and `.test` values. Added in a430ed01, 3bf323b6, 9d369b87, b333b23e, 14aa365b.
 - Depends on it: `pnpm conformance:ucp`, `src/ucp/ucp.test.ts`
+- Public export: keep
+
+### G6b reference cases (3 files): ours: hand-written
+
+- Evidence: Each file's `source` says it was authored by Archway from public documentation shapes (shopify.dev Storefront, Admin and Webhooks pages); amounts are worked by hand and the HMAC values were computed with openssl from a made-up secret. No recorded Shopify response, id or domain.
+- Depends on it: `node conformance/reference/run.ts`, `scripts/verify/suites/contract.ts`
 - Public export: keep
 
 ### G7 customer-account fixtures (23 files): ours: script
@@ -195,12 +201,20 @@ Commit is the one that added the file (short hash, date). Markers are what the c
 | `fulfillment/departures.json` | G15 | 0f2feaf6 2026-12-06 |  |
 | `lib/country.ts` | G2 | d028764e 2026-12-07 |  |
 | `lib/diff.ts` | G2 | 9829e9b4 2026-12-05 |  |
+| `lib/evidence.test.ts` | G2 | 78f31249 2026-12-31 |  |
+| `lib/evidence.ts` | G2 | 78f31249 2026-12-31 |  |
 | `lib/image-urls.ts` | G2 | cd9190d4 2026-12-05 |  |
 | `lib/oracle.ts` | G2 | f28433ab 2026-12-20 |  |
 | `lib/policy-allowance.test.ts` | G2 | 7309bf67 2026-12-11 |  |
 | `lib/policy-allowance.ts` | G2 | 7309bf67 2026-12-11 |  |
 | `lib/storefront-documents.ts` | G2 | f93e4871 2026-12-05 |  |
 | `record.ts` | G2 | f93e4871 2026-12-05 | mock.shop text |
+| `reference/cases/cart-discount-gift-card-tender.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/cases/partial-fulfillment-refund-quantities.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/cases/webhook-envelope-hmac.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/run.test.ts` | G2 | 78f31249 2026-12-31 |  |
+| `reference/run.ts` | G2 | 78f31249 2026-12-31 |  |
+| `run.test.ts` | G2 | ccc641e3 2027-01-01 |  |
 | `run.ts` | G2 | 9829e9b4 2026-12-05 | mock.shop text |
 | `storefront-queries.json` | G3b | f28433ab 2026-12-20 | path 2026-07 |
 | `subscriptions.ts` | G2 | b14999a7 2026-12-06 | mock.shop text |

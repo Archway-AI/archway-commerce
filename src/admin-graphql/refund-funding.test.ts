@@ -202,7 +202,16 @@ test("store credit replay returns the requested credit and preserves the balance
   } });
   assert.ok(cart);
   await db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, orgId), eq(carts.id, cart.cart.id)));
-  const result = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  const review = await app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+  assert.equal(review.status, 200);
+  const reviewHtml = await review.text();
+  const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+  const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+  const result = await app.request(action, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+    body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+  });
   assert.equal(result.status, 303);
   const [order] = await db.select({ legacyId: orders.legacyId }).from(orders)
     .innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))
