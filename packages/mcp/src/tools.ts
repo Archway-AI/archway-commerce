@@ -256,10 +256,59 @@ const RECON_CHECKOUT_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
   "refunded",
 ]);
 
+const KNOWN_RECONCILIATION_PROVIDERS: ReadonlySet<string> = new Set([
+  "stripe",
+  "braintree",
+  "adyen",
+  "nmi",
+  "authorizenet",
+  "paypal",
+]);
+
 const RECON_BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
   "paypal",
   "braintree",
 ]);
+
+const EMPTY_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([]);
+const CONFIRM_AND_FAIL_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "mark_failed"]);
+const CHECKOUT_CONFIRM_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
+const BINDABLE_REFUND_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const MARK_FAILED_ONLY_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
+
+function allowedResolutionsForReconciliation(provider: string, operation: string): readonly ReconciliationResolution[] {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const normalizedOperation = operation.trim();
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider) || !normalizedOperation) {
+    return EMPTY_RECON_RESOLUTIONS;
+  }
+  if (normalizedOperation === "external_refund") {
+    return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+      ? CONFIRM_AND_FAIL_RECON_RESOLUTIONS
+      : EMPTY_RECON_RESOLUTIONS;
+  }
+  switch (normalizedOperation) {
+    case "confirm":
+      return CHECKOUT_CONFIRM_RECON_RESOLUTIONS;
+    case "refund":
+      return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+        ? BINDABLE_REFUND_RECON_RESOLUTIONS
+        : MARK_FAILED_ONLY_RECON_RESOLUTIONS;
+    case "refund_poll":
+    case "credit":
+      return MARK_FAILED_ONLY_RECON_RESOLUTIONS;
+    case "capture":
+    case "order_capture":
+    case "void":
+    case "order_void":
+    case "authorize":
+    case "chargeMit":
+    case "payment":
+      return CONFIRM_AND_FAIL_RECON_RESOLUTIONS;
+    default:
+      return EMPTY_RECON_RESOLUTIONS;
+  }
+}
 const RECON_CAPTURE_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
   [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_CAPTURE_CONFIRM_STATUSES.has(status)),
 );
@@ -307,13 +356,9 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
     mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
   }),
   refund_poll: Object.freeze({
-    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
-    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
     mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
   }),
   credit: Object.freeze({
-    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
-    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
     mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
   }),
   external_refund: Object.freeze({
@@ -327,17 +372,14 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
   }),
   payment: Object.freeze({
     confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
   }),
   authorize: Object.freeze({
     confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
   }),
   chargeMit: Object.freeze({
     confirm: RECON_CAPTURE_CONFIRM_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
   }),
 });
@@ -654,23 +696,31 @@ function reconciliationContradictions(fields: {
   const { resolved, resolutionStatus, resolution, operation, provider, state, providerStatus, nextDueAt, checkoutReleased } = fields;
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
+  const normalizedProvider =
+    provider === undefined || provider === null ? null : provider.trim().toLowerCase();
+  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+    contradictions.push(`unknown provider=${provider}`);
+  }
   if (
-    provider !== undefined && provider !== null
-    && resolution === "bind_candidate"
-    && !RECON_BIND_CANDIDATE_PROVIDERS.has(provider.trim().toLowerCase())
+    resolution === "bind_candidate"
+    && (normalizedProvider === null || !RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))
   ) {
-    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider})`);
+    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider ?? "missing"})`);
   }
   if (operation !== undefined && operation !== null) {
     const op = operation.trim();
     if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
       contradictions.push(`unknown operation=${op}`);
-    } else if (
-      resolution !== null
-      && isReconciliationResolution(resolution)
-      && !RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution]
-    ) {
-      contradictions.push(`resolution=${resolution} is not allowed for operation=${op}`);
+    } else if (resolution !== null && isReconciliationResolution(resolution)) {
+      if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution]) {
+        contradictions.push(`resolution=${resolution} is not allowed for operation=${op}`);
+      } else if (
+        normalizedProvider !== null
+        && KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)
+        && !allowedResolutionsForReconciliation(normalizedProvider, op).includes(resolution)
+      ) {
+        contradictions.push(`resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${op}`);
+      }
     }
   }
   if (resolved === true) {
@@ -768,16 +818,16 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   const missingOrInvalid: string[] = [];
   if (target.ok !== true) missingOrInvalid.push("ok=true");
   if (!nonEmptyString(target.operationId)) missingOrInvalid.push("operationId");
-  const resolution = lowerString(target.resolution);
+  const resolution = nonEmptyString(target.resolution);
   if (!resolution || !isReconciliationResolution(resolution)) {
     missingOrInvalid.push(`resolution=${resolution ?? "missing"}`);
   }
-  const state = lowerString(target.state);
+  const state = nonEmptyString(target.state);
   const nonTerminalResolvedState = target.resolved === true && state !== null && RECONCILIATION_NON_TERMINAL_STATES.has(state);
   if (!nonTerminalResolvedState && (!state || !RECONCILIATION_RESULT_STATES.has(state))) {
     missingOrInvalid.push(`state=${state ?? "missing"}`);
   }
-  const resolutionStatus = lowerString(target.resolutionStatus);
+  const resolutionStatus = nonEmptyString(target.resolutionStatus);
   if (!resolutionStatus || !RECONCILIATION_RESOLUTION_STATUSES.has(resolutionStatus)) {
     missingOrInvalid.push(`resolutionStatus=${resolutionStatus ?? "missing"}`);
   }
@@ -863,6 +913,17 @@ function refundLegIntegrityProblem(body: Record<string, unknown>): string | null
   };
 
   for (const c of containers) {
+    if (isPlainObject(c.refund)) {
+      const topStatus = lowerString(c.status);
+      const refundStatus = lowerString(c.refund.status);
+      if (topStatus && refundStatus && topStatus !== refundStatus) {
+        const isTerminalFailure = (st: string) =>
+          FAILED_STATUSES.has(st) || CANCELLED_STATUSES.has(st) || DECLINED_STATUSES.has(st);
+        if (!isTerminalFailure(topStatus) && !isTerminalFailure(refundStatus)) {
+          return `contradictory status "${topStatus}" vs refund.status "${refundStatus}"`;
+        }
+      }
+    }
     for (const key of ["legs", "refunds"] as const) {
       if (!(key in c)) continue;
       const err = inspectList(key, c[key]);
@@ -902,6 +963,7 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
     for (let i = 0; i < rawIds.length; i++) {
       const id = nonEmptyString(rawIds[i]);
       if (!id) return `${path}[${i}] is empty or invalid`;
+      if (perSource.has(id)) return `duplicate refundId "${id}" in ${path}`;
       perSource.add(id);
       declaredIds.add(id);
     }
@@ -985,6 +1047,11 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
         for (const declaredId of declaredIds) {
           if (!ids.has(declaredId)) {
             return `missing declared refundId "${declaredId}" in ${path}`;
+          }
+        }
+        for (const id of ids) {
+          if (!declaredIds.has(id)) {
+            return `unexpected refundId "${id}" in ${path} not declared in refundIds`;
           }
         }
       }

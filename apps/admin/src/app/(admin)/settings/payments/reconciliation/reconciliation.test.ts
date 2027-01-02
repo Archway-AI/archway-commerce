@@ -724,7 +724,7 @@ describe("payment reconciliation helpers", () => {
     for (const validRefused of [
       { ...baseResolved, resolution: "refund_or_void", state: "refused", providerStatus: "voided", checkoutReleased: true },
       { ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: "declined" },
-      { ...baseResolved, resolution: "bind_candidate", state: "confirmed", providerStatus: "succeeded" },
+      { ...baseResolved, provider: "paypal" as const, resolution: "bind_candidate", state: "confirmed", providerStatus: "succeeded" },
     ]) {
       const parsed = parseResolveReconciliationResponse(validRefused, "op-canon-1");
       expect(parsed, JSON.stringify(validRefused)).not.toBeNull();
@@ -880,6 +880,7 @@ describe("payment reconciliation helpers", () => {
       {
         ok: true,
         operationId: "op-canon-1",
+        provider: "paypal",
         resolution: "bind_candidate",
         state: "reconciling",
         resolutionStatus: "ownership_bound_pending",
@@ -911,6 +912,7 @@ describe("payment reconciliation helpers", () => {
       {
         ok: true,
         operationId: "op-canon-1",
+        provider: "braintree",
         resolution: "bind_candidate",
         state: "needs_manual_resolution",
         resolutionStatus: "provider_failed",
@@ -1105,28 +1107,44 @@ describe("payment reconciliation helpers", () => {
     }
 
     // Operation-family narrowing: refund / refund_poll / credit / external_refund
-    for (const op of ["refund", "refund_poll", "credit", "external_refund"]) {
+    for (const op of ["refund", "external_refund"] as const) {
       const resolutions = op === "external_refund" ? (["confirm"] as const) : (["confirm", "bind_candidate"] as const);
       for (const res of resolutions) {
         for (const okStatus of ["succeeded", "completed", "refunded", "settled"]) {
-          expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: res, providerStatus: okStatus }, "op-allow-1"), `${op}:${res}:${okStatus}`).not.toBeNull();
+          expect(
+            parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: res, providerStatus: okStatus }, "op-allow-1"),
+            `${op}:${res}:${okStatus}`,
+          ).not.toBeNull();
         }
         for (const badStatus of ["paid", "authorized", "voided", "captured", "failed", "requires_review"]) {
-          expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: res, providerStatus: badStatus }, "op-allow-1"), `${op}:${res}:${badStatus}`).toBeNull();
+          expect(
+            parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: res, providerStatus: badStatus }, "op-allow-1"),
+            `${op}:${res}:${badStatus}`,
+          ).toBeNull();
         }
       }
       if (op === "external_refund") {
         expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: "bind_candidate", providerStatus: "refunded" }, "op-allow-1"), "external_refund forbids bind_candidate").toBeNull();
       }
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"]) {
-        expect(parseResolveReconciliationResponse({ ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }, "op-allow-1", op), `${op}:mark_failed:${badMarkFailed}`).toBeNull();
+        expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }, "op-allow-1", op), `${op}:mark_failed:${badMarkFailed}`).toBeNull();
       }
-      expect(parseResolveReconciliationResponse({ ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: "absent" }, "op-allow-1", op)).not.toBeNull();
-      expect(parseResolveReconciliationResponse({ ...baseResolved, resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "op-allow-1", op)).toBeNull();
+      expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", resolution: "mark_failed", state: "refused", providerStatus: "absent" }, "op-allow-1", op)).not.toBeNull();
+      expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "op-allow-1", op)).toBeNull();
+    }
+
+    // Medium #9 & #10: refund_poll and credit allow mark_failed ONLY (reject confirm and bind_candidate).
+    for (const op of ["refund_poll", "credit"] as const) {
+      expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: "confirm", providerStatus: "refunded" }, "op-allow-1"), `${op} forbids confirm`).toBeNull();
+      expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: "bind_candidate", providerStatus: "refunded" }, "op-allow-1"), `${op} forbids bind_candidate`).toBeNull();
+      expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: "mark_failed", state: "refused", providerStatus: "failed" }, "op-allow-1"), `${op} allows mark_failed`).not.toBeNull();
+      for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"]) {
+        expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }, "op-allow-1", op), `${op}:mark_failed:${badMarkFailed}`).toBeNull();
+      }
     }
 
     // Operation-family narrowing: confirm / payment / authorize / chargeMit
-    for (const op of ["confirm", "payment", "authorize", "chargeMit"]) {
+    for (const op of ["confirm", "payment", "authorize", "chargeMit"] as const) {
       for (const okStatus of ["paid", "settled", "captured", "completed", "succeeded"]) {
         expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, providerStatus: okStatus }, "op-allow-1"), `${op}:confirm:${okStatus}`).not.toBeNull();
       }
@@ -1138,7 +1156,12 @@ describe("payment reconciliation helpers", () => {
       }
       expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, providerStatus: "voided" }, "op-allow-1")).toBeNull();
       for (const okRev of ["refunded", "voided", "succeeded", "completed", "settled"]) {
-        expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: "refund_or_void", state: "refused", providerStatus: okRev }, "op-allow-1"), `${op}:rev:${okRev}`).not.toBeNull();
+        const revParsed = parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: "refund_or_void", state: "refused", providerStatus: okRev }, "op-allow-1");
+        if (op === "confirm") {
+          expect(revParsed, `${op}:rev:${okRev}`).not.toBeNull();
+        } else {
+          expect(revParsed, `${op} forbids refund_or_void`).toBeNull();
+        }
       }
       expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: "refund_or_void", state: "refused", providerStatus: "paid" }, "op-allow-1")).toBeNull();
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "settled", "captured", "refunded"]) {
@@ -1147,6 +1170,35 @@ describe("payment reconciliation helpers", () => {
       for (const okMarkFailed of ["failed", "declined", "voided", "expired", "authorization_expired", "payment_failed", "not_found"]) {
         expect(parseResolveReconciliationResponse({ ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: okMarkFailed }, "op-allow-1", op), `${op}:mark_failed:${okMarkFailed}`).not.toBeNull();
       }
+    }
+
+    // Medium #9, #10 & Low #11: provider validation, missing provider on bind_candidate, (provider, operation) enforcement for resolved=true/false, and exact case.
+    for (const badPayload of [
+      // Unknown provider rejected for both resolved=true and resolved=false
+      { ...baseResolved, provider: "mystery" },
+      { ...baseResolved, provider: "unknown" },
+      { ok: true, operationId: "op-allow-1", provider: "mystery", resolution: "confirm", state: "reconciling", resolutionStatus: "provider_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-12-20T18:00:00.000Z" },
+      // bind_candidate requires paypal/braintree even when provider is omitted
+      { ...baseResolved, resolution: "bind_candidate", providerStatus: "refunded" },
+      { ...baseResolved, provider: "stripe", resolution: "bind_candidate", providerStatus: "refunded" },
+      { ok: true, operationId: "op-allow-1", resolution: "bind_candidate", state: "reconciling", resolutionStatus: "ownership_bound_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-12-20T18:00:00.000Z" },
+      // (provider, operation) enforcement for both resolved=true and resolved=false
+      { ...baseResolved, provider: "stripe", operation: "refund", resolution: "confirm", providerStatus: "refunded" },
+      { ...baseResolved, provider: "adyen", operation: "refund", resolution: "confirm", providerStatus: "refunded" },
+      { ok: true, operationId: "op-allow-1", provider: "stripe", operation: "refund", resolution: "confirm", state: "reconciling", resolutionStatus: "provider_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-12-20T18:00:00.000Z" },
+      { ...baseResolved, provider: "stripe", operation: "external_refund", resolution: "confirm", providerStatus: "refunded" },
+      { ...baseResolved, provider: "stripe", operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "failed" },
+      { ok: true, operationId: "op-allow-1", provider: "stripe", operation: "external_refund", resolution: "mark_failed", state: "needs_manual_resolution", resolutionStatus: "provider_failed", resolved: false, providerStatus: "failed", nextDueAt: null },
+      // Exact-case enforcement
+      { ...baseResolved, resolution: "CONFIRM" },
+      { ...baseResolved, state: "CONFIRMED" },
+      { ...baseResolved, resolutionStatus: "RESOLVED" },
+    ]) {
+      expect(parseResolveReconciliationResponse(badPayload, "op-allow-1"), JSON.stringify(badPayload)).toBeNull();
+      expect(
+        reconciliationResponseContradiction(badPayload as unknown as ResolveReconciliationResponse),
+        JSON.stringify(badPayload),
+      ).not.toBeNull();
     }
 
     // Mismatched response.operation vs expectedOperation is rejected:

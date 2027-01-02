@@ -266,8 +266,10 @@ function classifyRefundStatusValue(
 
   const legById = new Map(legs.map((leg) => [leg.refundId, leg]));
   const missingDeclaredIds =
-    integrity.legsProvided && integrity.declaredIds.length > 0
-      ? integrity.declaredIds.filter((id) => !legById.has(id))
+    integrity.declaredIds.length > 0
+      ? integrity.legsProvided
+        ? integrity.declaredIds.filter((id) => !legById.has(id))
+        : integrity.declaredIds.filter((id) => id !== refundId)
       : [];
   const extraLegIds =
     integrity.declaredIds.length > 0

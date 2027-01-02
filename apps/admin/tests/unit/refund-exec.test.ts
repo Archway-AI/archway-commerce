@@ -2000,4 +2000,185 @@ describe("P1-7 & P1-8: two-consecutive-check leg count preservation and strict l
       expect(check3.receipts[1]?.status).toBe("succeeded");
     },
   );
+
+  it("High #4: routes direct (non-approval) pending_provider receipts with requestId through resolveApprovalRefundSettlement when refundPlans is absent", () => {
+    const requestId = "req-direct-split-1";
+    const derivedLeg2 = derivedRefundLegId(requestId, 1);
+    const requests = buildTwoLegRequests("direct-split");
+    const directPendingIntent = {
+      version: 1 as const,
+      orderId: "ord-direct-split",
+      baseKey: "direct-split",
+      fingerprint: "fp-direct-split",
+      requests,
+      outcome: {
+        status: "pending_provider" as const,
+        baseKey: "direct-split",
+        receipts: [
+          {
+            legId: "return" as const,
+            label: "Step 1: Return fulfilled items",
+            idempotencyKey: "direct-split:return",
+            status: "pending_provider" as const,
+            providerStatus: "pending",
+            refundId: "re_direct_leg_1",
+            requestId,
+            amountMinor: 2500,
+            error: "Pending at provider",
+            replacementCard: null,
+          },
+          {
+            legId: "cancel" as const,
+            label: "Step 2: Cancel unfulfilled items",
+            idempotencyKey: "direct-split:cancel",
+            status: "pending" as const,
+            providerStatus: null,
+            refundId: null,
+            requestId: null,
+            amountMinor: 5000,
+            error: null,
+            replacementCard: null,
+          },
+        ],
+      },
+      savedAt: Date.now(),
+    };
+
+    // Leg 1 succeeded, derived split Leg 2 is still pending, NO refundPlans, NO approvalStatus: MUST stay pending_provider!
+    const stillPending = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "pending", amountMinor: "1000" },
+      ],
+    });
+    expect(stillPending.outcome.status).toBe("pending_provider");
+    expect(stillPending.outcome.receipts[0]?.status).toBe("pending_provider");
+    expect(stillPending.outcome.receipts[0]?.approvalStatus).toBeUndefined();
+    expect(stillPending.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "re_direct_leg_2"]);
+    expect(stillPending.outcome.receipts[0]?.expectedLegCount).toBe(2);
+
+    // Split-tender gift card leg matched via refundTransactions (still pending) ALSO blocks premature promotion!
+    const giftPending = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: "rf_gc_split", giftTransactionId: "tx_gc_split", status: "pending", amountMinor: "1000" },
+      ],
+      refundTransactions: [
+        { id: "tx_gc_split", provider: "gift_card", kind: "refund", status: "pending", amountMinor: "1000", providerEventId: requestId },
+      ],
+    });
+    expect(giftPending.outcome.status).toBe("pending_provider");
+    expect(giftPending.outcome.receipts[0]?.status).toBe("pending_provider");
+    expect(giftPending.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "rf_gc_split"]);
+
+    // If derived split Leg 2 fails -> promotes accurately to failed.
+    const failed = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "failed", amountMinor: "1000" },
+      ],
+    });
+    expect(failed.outcome.status).toBe("stopped_at_first_leg");
+    expect(failed.outcome.receipts[0]?.status).toBe("failed");
+
+    // Once ALL legs settle -> promotes cleanly to succeeded without fabricating approvalStatus.
+    const settled = reconcileIntentWithServerState(directPendingIntent, {
+      refunds: [
+        { id: requestId, stripeRefundId: "re_direct_leg_1", status: "succeeded", amountMinor: "1500" },
+        { id: derivedLeg2, stripeRefundId: "re_direct_leg_2", status: "succeeded", amountMinor: "1000" },
+      ],
+    });
+    expect(settled.outcome.status).toBe("partial_failure");
+    expect(settled.outcome.receipts[0]?.status).toBe("succeeded");
+    expect(settled.outcome.receipts[0]?.approvalStatus).toBeUndefined();
+    expect(settled.outcome.receipts[0]?.refundIds).toEqual(["re_direct_leg_1", "re_direct_leg_2"]);
+  });
+
+  it("Medium #5: holds resolveApprovalRefundSettlement as pending_provider when refundPlans is absent and outcomeSummary status is unknown or pending without refundLegCount", () => {
+    const receiptBase = {
+      legId: "return" as const,
+      label: "Step 1: Return fulfilled items",
+      idempotencyKey: "med5:return",
+      status: "pending_approval" as const,
+      providerStatus: "pending_approval",
+      refundId: null,
+      requestId: "apr-med5-unknown",
+      approvalStatus: "pending" as const,
+      approvalTerminal: false,
+      amountMinor: 2500,
+      error: "Waiting for approval",
+      replacementCard: null,
+    };
+
+    // Case 1: outcomeSummary.status === "unknown" with 1 visible succeeded row and NO refundPlan -> MUST stay pending_provider!
+    const unknownApproval: OrderApprovalRef = {
+      id: "apr-med5-unknown",
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Malformed leg summary",
+      params: { idOrNumber: "ord-med5", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "unknown",
+          refundLegCount: 1,
+          pendingLegCount: 0,
+          failedLegCount: 0,
+        },
+      },
+    };
+    const oneRow = [{ id: "apr-med5-unknown", stripeRefundId: "re_med5_1", status: "succeeded", amountMinor: "1500" }];
+    expect(reconcileApprovalReceipt(receiptBase, unknownApproval, oneRow).status).toBe("pending_provider");
+    const srvUnknown = deriveServerRefundRecovery({
+      orderId: "ord-med5",
+      orderNumber: 5501,
+      refunds: oneRow,
+      approvals: [unknownApproval],
+      trackedApprovalIds: new Set(["apr-med5-unknown"]),
+    });
+    expect(srvUnknown).toHaveLength(1);
+    expect(srvUnknown[0]?.kind).toBe("pending_provider");
+
+    // Case 2: outcomeSummary.status === "pending" WITHOUT refundLegCount and NO refundPlan -> MUST stay pending_provider!
+    const pendingNoCountApproval: OrderApprovalRef = {
+      id: "apr-med5-pending-nocount",
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Pending without count",
+      params: { idOrNumber: "ord-med5", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+        },
+      },
+    };
+    const oneRowPending = [{ id: "apr-med5-pending-nocount", stripeRefundId: "re_med5_p1", status: "succeeded", amountMinor: "1500" }];
+    expect(
+      reconcileApprovalReceipt({ ...receiptBase, requestId: "apr-med5-pending-nocount" }, pendingNoCountApproval, oneRowPending).status,
+    ).toBe("pending_provider");
+    const srvPendingNoCount = deriveServerRefundRecovery({
+      orderId: "ord-med5",
+      orderNumber: 5501,
+      refunds: oneRowPending,
+      approvals: [pendingNoCountApproval],
+      trackedApprovalIds: new Set(["apr-med5-pending-nocount"]),
+    });
+    expect(srvPendingNoCount).toHaveLength(1);
+    expect(srvPendingNoCount[0]?.kind).toBe("pending_provider");
+
+    // Case 3: Once an authoritative refundPlan proves all expected legs settled -> settles cleanly!
+    const authoritativePlan = {
+      requestId: "apr-med5-unknown",
+      refundIds: ["re_med5_1"],
+      legs: [{ refundId: "re_med5_1", provider: "stripe", status: "succeeded", amountMinor: "1500" }],
+    };
+    expect(reconcileApprovalReceipt(receiptBase, unknownApproval, oneRow, [], [authoritativePlan]).status).toBe("succeeded");
+  });
 });

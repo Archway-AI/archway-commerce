@@ -39,8 +39,9 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         ["bind_candidate", "confirmed"],
         ["refund_or_void", "refused"],
       ] as const) {
+        const provider = resolution === "bind_candidate" ? "paypal" : "stripe";
         assert.throws(
-          () => parseReconciliationResolveResponse(resolvedPayload({ resolution, state, providerStatus }), 200),
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider, resolution, state, providerStatus }), 200),
           /contradictory reconciliation response/,
           `${resolution} must reject ${providerStatus}`,
         );
@@ -89,9 +90,10 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
     ];
 
     for (const [resolution, state, statuses] of rejectedByResolution) {
+      const provider = resolution === "bind_candidate" ? "paypal" : "stripe";
       for (const providerStatus of statuses) {
         assert.throws(
-          () => parseReconciliationResolveResponse(resolvedPayload({ resolution, state, providerStatus }), 200),
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider, resolution, state, providerStatus }), 200),
           /contradictory reconciliation response/,
           `${resolution} rejects ${providerStatus}`,
         );
@@ -158,11 +160,11 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
       }
     }
 
-    // refund / refund_poll / credit / external_refund
-    for (const operation of ["refund", "refund_poll", "credit", "external_refund"] as const) {
+    // refund / external_refund (paypal/braintree allow confirm/mark_failed, refund also allows bind_candidate)
+    for (const operation of ["refund", "external_refund"] as const) {
       const resolutions = operation === "external_refund" ? (["confirm"] as const) : (["confirm", "bind_candidate"] as const);
       for (const resolution of resolutions) {
-        const provider = resolution === "bind_candidate" ? "braintree" : "stripe";
+        const provider = "braintree";
         for (const okStatus of ["succeeded", "completed", "refunded", "settled"] as const) {
           assert.equal(
             "resolved" in parseReconciliationResolveResponse(resolvedPayload({ provider, operation, resolution, state: "confirmed", providerStatus: okStatus }), 200),
@@ -187,19 +189,42 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
       }
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"] as const) {
         assert.throws(
-          () => parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }), 200),
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider: "paypal", operation, resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }), 200),
           /contradictory reconciliation response/,
           `${operation} mark_failed rejects ${badMarkFailed}`,
         );
       }
       assert.equal(
-        "resolved" in parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }), 200),
+        "resolved" in parseReconciliationResolveResponse(resolvedPayload({ provider: "paypal", operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }), 200),
         true,
         `${operation} mark_failed accepts failed`,
       );
     }
 
-    // confirm / payment / authorize / chargeMit
+    // Medium #9 & #10: refund_poll and credit allow mark_failed ONLY (forbid confirm and bind_candidate).
+    for (const operation of ["refund_poll", "credit"] as const) {
+      for (const forbiddenRes of ["confirm", "bind_candidate"] as const) {
+        assert.throws(
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider: "paypal", operation, resolution: forbiddenRes, state: "confirmed", providerStatus: "refunded" }), 200),
+          /contradictory reconciliation response/,
+          `${operation} forbids ${forbiddenRes}`,
+        );
+      }
+      for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"] as const) {
+        assert.throws(
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider: "stripe", operation, resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }), 200),
+          /contradictory reconciliation response/,
+          `${operation} mark_failed rejects ${badMarkFailed}`,
+        );
+      }
+      assert.equal(
+        "resolved" in parseReconciliationResolveResponse(resolvedPayload({ provider: "stripe", operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }), 200),
+        true,
+        `${operation} mark_failed accepts failed`,
+      );
+    }
+
+    // confirm / payment / authorize / chargeMit (ONLY confirm allows refund_or_void)
     for (const operation of ["confirm", "payment", "authorize", "chargeMit"] as const) {
       for (const okStatus of ["paid", "settled", "captured", "completed", "succeeded"] as const) {
         assert.equal(
@@ -229,11 +254,19 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         );
       }
       for (const okReversal of ["refunded", "voided", "succeeded", "completed", "settled"] as const) {
-        assert.equal(
-          "resolved" in parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "refund_or_void", state: "refused", providerStatus: okReversal }), 200),
-          true,
-          `${operation} refund_or_void accepts ${okReversal}`,
-        );
+        if (operation === "confirm") {
+          assert.equal(
+            "resolved" in parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "refund_or_void", state: "refused", providerStatus: okReversal }), 200),
+            true,
+            `${operation} refund_or_void accepts ${okReversal}`,
+          );
+        } else {
+          assert.throws(
+            () => parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "refund_or_void", state: "refused", providerStatus: okReversal }), 200),
+            /contradictory reconciliation response/,
+            `${operation} forbids refund_or_void`,
+          );
+        }
       }
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "settled", "captured", "refunded"] as const) {
         assert.throws(
@@ -246,6 +279,80 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         "resolved" in parseReconciliationResolveResponse(resolvedPayload({ operation, resolution: "mark_failed", state: "refused", providerStatus: "authorization_expired" }), 200),
         true,
         `${operation} mark_failed accepts authorization_expired`,
+      );
+    }
+  });
+
+  test("Medium #9, #10 & Low #11: enforces provider allowlist, bind_candidate provider requirement, (provider, operation) matrix on resolved=true/false, and exact case", () => {
+    const withoutProvider = (overrides: Record<string, unknown>) => {
+      const payload = resolvedPayload(overrides) as Record<string, unknown>;
+      delete payload.provider;
+      return payload;
+    };
+
+    const invalidCases: [string, Record<string, unknown>][] = [
+      ["unknown provider on resolved=true", resolvedPayload({ provider: "mystery" })],
+      ["unknown provider literal 'unknown'", resolvedPayload({ provider: "unknown" })],
+      ["unknown provider on resolved=false", {
+        ok: true,
+        operationId: "op_1",
+        provider: "mystery",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["bind_candidate without provider (resolved=true)", withoutProvider({ resolution: "bind_candidate", state: "confirmed", providerStatus: "refunded" })],
+      ["bind_candidate without provider (resolved=false)", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "bind_candidate",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["stripe refund confirm (resolved=true)", resolvedPayload({ provider: "stripe", operation: "refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" })],
+      ["adyen refund confirm (resolved=true)", resolvedPayload({ provider: "adyen", operation: "refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" })],
+      ["stripe refund confirm (resolved=false)", {
+        ok: true,
+        operationId: "op_1",
+        provider: "stripe",
+        operation: "refund",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["stripe external_refund confirm (resolved=true)", resolvedPayload({ provider: "stripe", operation: "external_refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" })],
+      ["stripe external_refund mark_failed (resolved=true)", resolvedPayload({ provider: "stripe", operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "failed" })],
+      ["stripe external_refund mark_failed (resolved=false)", {
+        ok: true,
+        operationId: "op_1",
+        provider: "stripe",
+        operation: "external_refund",
+        resolution: "mark_failed",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: null,
+      }],
+      ["uppercase resolution CONFIRM", resolvedPayload({ resolution: "CONFIRM" })],
+      ["uppercase state CONFIRMED", resolvedPayload({ state: "CONFIRMED" })],
+      ["uppercase resolutionStatus RESOLVED", resolvedPayload({ resolutionStatus: "RESOLVED" })],
+    ];
+
+    for (const [label, payload] of invalidCases) {
+      assert.throws(
+        () => parseReconciliationResolveResponse(payload, 200),
+        Error,
+        label,
       );
     }
   });

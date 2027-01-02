@@ -1245,10 +1245,16 @@ function resolveApprovalRefundSettlement(args: {
     outcomeSummary.pendingLegCount > 0 &&
     (!allExpectedProvenSettled || verifiedSucceededLegIds.size < outcomeSummary.pendingLegCount);
 
+  const summaryStatusUnproven =
+    planIds.length === 0 &&
+    (outcomeSummary.status === "unknown" ||
+      (outcomeSummary.status === "pending" && outcomeSummary.refundLegCount === null));
+
   if (
     missingCount > 0 ||
     matchedRows.some((row) => classifySingleStatus(row.status) === "pending_provider") ||
-    summaryPendingUnproven
+    summaryPendingUnproven ||
+    summaryStatusUnproven
   ) {
     return { matchedRows, missingIds, missingCount, expectedLegCount: effectiveExpectedLegCount, ids, legs, aggregate: "pending_provider" };
   }
@@ -1410,22 +1416,23 @@ export function reconcileIntentWithServerState(
   if (orderRefunds.length === 0 && orderApprovals.length === 0 && refundPlans.length === 0) return intent;
 
   let changed = false;
+  const receiptChanged = (prev: RefundLegReceipt, next: RefundLegReceipt): boolean =>
+    next.status !== prev.status ||
+    next.providerStatus !== prev.providerStatus ||
+    next.refundId !== prev.refundId ||
+    next.expectedLegCount !== prev.expectedLegCount ||
+    next.error !== prev.error ||
+    next.approvalStatus !== prev.approvalStatus ||
+    next.approvalTerminal !== prev.approvalTerminal ||
+    JSON.stringify(next.refundIds ?? []) !== JSON.stringify(prev.refundIds ?? []) ||
+    JSON.stringify(next.settlementLegs ?? []) !== JSON.stringify(prev.settlementLegs ?? []);
+
   const receipts = intent.outcome.receipts.map((receipt) => {
     if (receipt.status === "pending_approval" && receipt.requestId) {
       const approval = orderApprovals.find((a) => a.id === receipt.requestId);
       if (!approval) return receipt;
       const next = reconcileApprovalReceipt(receipt, approval, orderRefunds, refundTxs, refundPlans);
-      if (
-        next.status !== receipt.status ||
-        next.providerStatus !== receipt.providerStatus ||
-        next.refundId !== receipt.refundId ||
-        next.expectedLegCount !== receipt.expectedLegCount ||
-        next.error !== receipt.error ||
-        next.approvalStatus !== receipt.approvalStatus ||
-        next.approvalTerminal !== receipt.approvalTerminal ||
-        JSON.stringify(next.refundIds ?? []) !== JSON.stringify(receipt.refundIds ?? []) ||
-        JSON.stringify(next.settlementLegs ?? []) !== JSON.stringify(receipt.settlementLegs ?? [])
-      ) {
+      if (receiptChanged(receipt, next)) {
         changed = true;
         return next;
       }
@@ -1434,31 +1441,69 @@ export function reconcileIntentWithServerState(
 
     if (receipt.status === "pending_provider") {
       const plan = findRefundPlanForRequest(refundPlans, receipt.requestId);
-      if (receipt.requestId && (receipt.approvalStatus === "executed" || plan)) {
-        const approval = orderApprovals.find((a) => a.id === receipt.requestId) ?? {
-          id: receipt.requestId,
-          action: "cm.payment.refund",
-          status: "executed" as const,
-          reason: receipt.error ?? "",
-          params: {},
+      if (receipt.requestId) {
+        const approval = orderApprovals.find((a) => a.id === receipt.requestId) ?? null;
+        if (approval || receipt.approvalStatus === "executed") {
+          const effectiveApproval = approval ?? {
+            id: receipt.requestId,
+            action: "cm.payment.refund",
+            status: "executed" as const,
+            reason: receipt.error ?? "",
+            params: {},
+          };
+          const next = reconcileApprovalReceipt(receipt, effectiveApproval, orderRefunds, refundTxs, refundPlans);
+          if (receiptChanged(receipt, next)) {
+            changed = true;
+            return next;
+          }
+          return receipt;
+        }
+
+        const resolved = resolveApprovalRefundSettlement({
+          requestId: receipt.requestId,
+          orderRefunds,
+          orderRefundTransactions: refundTxs,
+          knownRefundIds: receiptRefundIds(receipt),
+          ...(receipt.settlementLegs ? { knownLegs: receipt.settlementLegs } : {}),
+          ...(receipt.expectedLegCount !== undefined ? { expectedLegCount: receipt.expectedLegCount } : {}),
+          refundPlan: plan,
+        });
+        if (resolved.aggregate === null) return receipt;
+        const { matchedRows, missingCount, expectedLegCount, ids, legs, aggregate } = resolved;
+        const primaryId = ids[0] ?? receipt.refundId;
+        const shared = {
+          ...receipt,
+          refundId: primaryId,
+          ...(ids.length > 0 ? { refundIds: ids } : {}),
+          ...(legs.length > 0 ? { settlementLegs: legs } : {}),
+          ...(expectedLegCount > 0 ? { expectedLegCount } : {}),
         };
-        const next = reconcileApprovalReceipt(receipt, approval, orderRefunds, refundTxs, refundPlans);
-        if (
-          next.status !== receipt.status ||
-          next.providerStatus !== receipt.providerStatus ||
-          next.refundId !== receipt.refundId ||
-          next.expectedLegCount !== receipt.expectedLegCount ||
-          next.error !== receipt.error ||
-          JSON.stringify(next.refundIds ?? []) !== JSON.stringify(receipt.refundIds ?? []) ||
-          JSON.stringify(next.settlementLegs ?? []) !== JSON.stringify(receipt.settlementLegs ?? [])
-        ) {
+        let next: RefundLegReceipt;
+        if (aggregate === "settled") {
+          next = { ...shared, status: "succeeded", providerStatus: "succeeded", error: null };
+        } else if (aggregate === "failed") {
+          const failedRow = matchedRows.find((row) => classifySingleStatus(row.status) === "failed");
+          const failedLeg = legs.find((leg) => classifySingleStatus(leg.status) === "failed");
+          const failedStatus = failedRow?.status.trim().toLowerCase() ?? failedLeg?.status.trim().toLowerCase() ?? "failed";
+          next = { ...shared, status: "failed", providerStatus: failedStatus, error: refundFailureMessage(failedStatus) };
+        } else {
+          const pendingRow = matchedRows.find((row) => classifySingleStatus(row.status) === "pending_provider");
+          const pendingStatus =
+            pendingRow?.status.trim().toLowerCase() || (missingCount > 0 ? "awaiting_order_record" : "pending");
+          next = {
+            ...shared,
+            status: "pending_provider",
+            providerStatus: matchedRows.length > 0 ? pendingStatus : (receipt.providerStatus ?? pendingStatus),
+            error: matchedRows.length > 0 ? providerPendingMessage(pendingStatus, primaryId, ids) : receipt.error,
+          };
+        }
+        if (receiptChanged(receipt, next)) {
           changed = true;
           return next;
         }
         return receipt;
       }
-      const ids = receiptRefundIds(receipt);
-      const effectiveIds = ids.length > 0 ? ids : receipt.requestId ? [receipt.requestId] : [];
+      const effectiveIds = receiptRefundIds(receipt);
       if (effectiveIds.length === 0 || orderRefunds.length === 0) return receipt;
 
       const persistedExpected =

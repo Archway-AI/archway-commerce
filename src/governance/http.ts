@@ -93,6 +93,7 @@ const SUMMARY_FINANCIAL_STATUSES: ReadonlySet<string> = new Set([
   "pending",
   "expired",
   "unpaid",
+  "unknown",
 ]);
 
 const SUMMARY_SCHEDULE_STATUSES: ReadonlySet<string> = new Set([
@@ -136,13 +137,14 @@ const SUMMARY_STATUSES: ReadonlySet<string> = new Set([
   "unknown",
 ]);
 
-const SUMMARY_PROVIDERS: ReadonlySet<string> = new Set<PaymentProviderId>([
+const SUMMARY_PROVIDERS: ReadonlySet<string> = new Set<PaymentProviderId | "unknown">([
   "stripe",
   "braintree",
   "adyen",
   "nmi",
   "authorizenet",
   "paypal",
+  "unknown",
 ]);
 
 const SUMMARY_RECONCILIATION_RESOLUTIONS: ReadonlySet<string> = new Set([
@@ -165,6 +167,7 @@ const SUMMARY_RECONCILIATION_OPERATIONS: ReadonlySet<string> = new Set([
   "refund_poll",
   "credit",
   "external_refund",
+  "unknown",
 ]);
 
 const SUMMARY_RECONCILIATION_STATES: ReadonlySet<string> = new Set([
@@ -296,7 +299,7 @@ export type OutcomeSummary = {
   pendingLegCount?: number;
   failedLegCount?: number;
   operation?: string;
-  provider?: PaymentProviderId;
+  provider?: PaymentProviderId | "unknown";
   resolution?: string;
   state?: string;
   resolutionStatus?: string;
@@ -382,7 +385,7 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   }
   const provider = normalizedAllowlisted(value.provider, SUMMARY_PROVIDERS);
   if (provider !== undefined) {
-    summary.provider = provider as PaymentProviderId;
+    summary.provider = provider as PaymentProviderId | "unknown";
   }
   const resolution = normalizedAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
   if (resolution !== undefined) {
@@ -513,6 +516,9 @@ function analyzeRefundLegs(body: Record<string, unknown>, refund: Record<string,
         continue;
       }
       const trimmed = item.trim();
+      if (perSource.has(trimmed)) {
+        hasMalformedLegs = true;
+      }
       perSource.add(trimmed);
       declaredIds.add(trimmed);
     }
@@ -615,6 +621,13 @@ function analyzeRefundLegs(body: Record<string, unknown>, refund: Record<string,
           missingDeclaredCount++;
         }
       }
+      for (const ids of perListIds) {
+        for (const id of ids) {
+          if (!declaredIds.has(id)) {
+            hasMalformedLegs = true;
+          }
+        }
+      }
     } else {
       const topRefundId = refund ? refundEntityIdOf(refund) : null;
       for (const id of declaredIds) {
@@ -693,21 +706,30 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.hasResourceId = order !== undefined && hasAnyId(order, ["id"]);
     }
 
-    const financialStatus = normalizedAllowlisted(order?.financialStatus ?? body.financialStatus, SUMMARY_FINANCIAL_STATUSES);
-    if (financialStatus !== undefined) {
-      summary.financialStatus = financialStatus;
+    const rawFinancialStatus = order?.financialStatus ?? body.financialStatus;
+    if (isNonEmptyString(rawFinancialStatus)) {
+      summary.financialStatus = normalizedAllowlisted(rawFinancialStatus, SUMMARY_FINANCIAL_STATUSES) ?? "unknown";
     }
 
     const forcedFailed = body.ok === false || body.success === false || body.applied === false || hasBodyError(body);
     if (forcedFailed) {
       summary.status = "failed";
     } else {
-      const status = normalizedAllowlisted(
-        refund?.status ?? payment?.status ?? body.status ?? body.state ?? body.outcome,
-        SUMMARY_STATUSES,
-      );
-      if (status !== undefined) {
-        summary.status = status;
+      const refundStatusRaw = isNonEmptyString(refund?.status) ? refund.status.trim().toLowerCase() : undefined;
+      const bodyStatusRaw = isNonEmptyString(body.status) ? body.status.trim().toLowerCase() : undefined;
+      if (refundStatusRaw !== undefined && bodyStatusRaw !== undefined && refundStatusRaw !== bodyStatusRaw) {
+        summary.status =
+          SUMMARY_FAILED_LEG_STATUSES.has(refundStatusRaw) || SUMMARY_FAILED_LEG_STATUSES.has(bodyStatusRaw)
+            ? "failed"
+            : "unknown";
+      } else {
+        const status = normalizedAllowlisted(
+          refund?.status ?? payment?.status ?? body.status ?? body.state ?? body.outcome,
+          SUMMARY_STATUSES,
+        );
+        if (status !== undefined) {
+          summary.status = status;
+        }
       }
     }
 
@@ -735,10 +757,12 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
     }
 
     if (isReconciliation) {
-      const operation = normalizedAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS);
-      if (operation !== undefined) summary.operation = operation;
-      const provider = normalizedAllowlisted(body.provider, SUMMARY_PROVIDERS);
-      if (provider !== undefined) summary.provider = provider as PaymentProviderId;
+      if (isNonEmptyString(body.operation)) {
+        summary.operation = normalizedAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS) ?? "unknown";
+      }
+      if (isNonEmptyString(body.provider)) {
+        summary.provider = (normalizedAllowlisted(body.provider, SUMMARY_PROVIDERS) ?? "unknown") as PaymentProviderId | "unknown";
+      }
       const resolution = normalizedAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
       if (resolution !== undefined) summary.resolution = resolution;
       const state = normalizedAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);
