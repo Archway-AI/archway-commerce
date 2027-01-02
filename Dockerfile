@@ -33,10 +33,11 @@ COPY vercel.json ./
 COPY src/ ./src/
 COPY db/ ./db/
 COPY examples/loyalty/ ./examples/loyalty/
+COPY examples/demo-storefront/ ./examples/demo-storefront/
 COPY examples/tour.ts ./examples/tour.ts
 COPY packages/pixel/src/ ./packages/pixel/src/
 COPY packages/sdk/ ./packages/sdk/
-COPY scripts/check-invariants.sql scripts/check-invariants.ts scripts/db-bootstrap-runtime.ts scripts/db-migrate-remote.ts scripts/docker-cron.ts scripts/export-tenant.ts scripts/gov-keys.ts scripts/health-poll.ts scripts/runtime-proof.ts scripts/seed-mockshop.ts ./scripts/
+COPY scripts/check-invariants.sql scripts/check-invariants.ts scripts/create-shop.ts scripts/db-bootstrap-runtime.ts scripts/db-migrate-remote.ts scripts/docker-cron.ts scripts/export-tenant.ts scripts/gov-keys.ts scripts/health-poll.ts scripts/runtime-proof.ts scripts/seed-mockshop.ts ./scripts/
 COPY scripts/lib/cloudinary-map.ts scripts/lib/commerce-migrations.ts scripts/lib/database-url.ts scripts/lib/migrate.ts scripts/lib/migration-replay-revisions.ts scripts/lib/mockshop.ts scripts/lib/obsolete-lane-revisions.ts ./scripts/lib/
 COPY conformance/lib/oracle.ts ./conformance/lib/
 COPY conformance/fixtures/ ./conformance/fixtures/

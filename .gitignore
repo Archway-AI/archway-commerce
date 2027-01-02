@@ -1,6 +1,7 @@
 node_modules
 .env*
 !.env.example
+!.env.providers.example
 .vercel
 .pnpm-store/
 .state/
