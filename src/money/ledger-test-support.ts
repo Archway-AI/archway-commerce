@@ -7,7 +7,7 @@ import type { Snap } from "./ledger-cases.ts";
 type Pool = pg.Pool | pg.PoolClient;
 let counter = 0;
 
-export type OrderOptions = { lines: string[]; currency?: string; taxesIncluded?: boolean; shopCurrency?: string | null; shopTotal?: bigint; orgId?: string };
+export type OrderOptions = { lines: string[]; currency?: string; taxesIncluded?: boolean; shopCurrency?: string | null; shopTotal?: bigint; exchangeRate?: string | null; orgId?: string };
 
 /** An org, an order and one order line per id in `lines` (ids are uuids; quantities and prices are placeholders the ledger never reads). */
 export async function insertOrder(db: Pool, o: OrderOptions) {
@@ -16,12 +16,13 @@ export async function insertOrder(db: Pool, o: OrderOptions) {
   if (!o.orgId) await db.query("insert into base.orgs (id, name) values ($1, 'ledger test')", [orgId]);
   const n = ++counter + Math.floor(Math.random() * 1e9);
   const shop = o.shopCurrency ? [o.shopCurrency, (o.shopTotal ?? 0n).toString()] : [null, null];
+  const rate = o.exchangeRate ?? "1";
   await db.query(`
     insert into base.cm__orders (org_id, id, legacy_id, number, currency, subtotal_minor, total_minor, stripe_amount_total_minor, financial_status,
-      stripe_checkout_session_id, placed_at, taxes_included, shop_currency, shop_subtotal_minor, shop_discount_minor, shop_shipping_minor, shop_tax_minor, shop_total_minor)
-    values ($1, $2, $3::bigint, $3::int, $4, 0, 0, 0, 'paid', $5, now(), $6, $7::char(3), $8::bigint, case when $7::text is null then null else 0 end,
+      stripe_checkout_session_id, placed_at, taxes_included, shop_currency, exchange_rate, shop_subtotal_minor, shop_discount_minor, shop_shipping_minor, shop_tax_minor, shop_total_minor)
+    values ($1, $2, $3::bigint, $3::int, $4, 0, 0, 0, 'paid', $5, now(), $6, $7::char(3), $9::numeric, $8::bigint, case when $7::text is null then null else 0 end,
       case when $7::text is null then null else 0 end, case when $7::text is null then null else 0 end, $8::bigint)`,
-    [orgId, orderId, n, o.currency ?? "EUR", `cs_ledger_${orderId}`, o.taxesIncluded ?? false, shop[0], shop[1]]);
+    [orgId, orderId, n, o.currency ?? "EUR", `cs_ledger_${orderId}`, o.taxesIncluded ?? false, shop[0], shop[1], rate]);
   const lines = o.lines.map(() => randomUUID());
   for (const id of lines)
     await db.query(`insert into base.cm__order_lines (org_id, id, order_id, product_title, variant_title, quantity, unit_price_minor)

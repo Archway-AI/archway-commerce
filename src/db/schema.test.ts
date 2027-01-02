@@ -230,10 +230,11 @@ describe("Drizzle models match the migrated catalog", () => {
       if (file === "0716_finance.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0868_staff_resource_scopes.sql", MIGRATIONS), "utf8"));
       }
-      // 0863 and then 0895 (partially_paid) patch the status rule 0723 replaces.
+      // 0863, 0895 (partially_paid) and 0947 (step 2A rules) patch or replace the rule function 0723 installs.
       if (file === "0723_order_money_ledger.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0863_manual_payment_capture.sql", MIGRATIONS), "utf8"));
         await runMigrationFile(fresh, readFileSync(new URL("0895_preorder_deposits.sql", MIGRATIONS), "utf8"));
+        await runMigrationFile(fresh, readFileSync(new URL("0947_money_ledger_step2_prep.sql", MIGRATIONS), "utf8"));
       }
       if (file === "0835_payment_routing_and_accounts.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0862_stripe_connect_standard.sql", MIGRATIONS), "utf8"));

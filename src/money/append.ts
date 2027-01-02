@@ -65,7 +65,7 @@ export async function readEntries(tx: Sql, orgId: string, orderId: string): Prom
  * an import source (cm__orders.source, 0015) keeps its stored financial status, as derive does for an imported header. */
 export async function readHeader(tx: Sql, orgId: string, orderId: string, entries: Entry[]): Promise<Header> {
   const { rows: [o] } = await tx.query(
-    `select currency, taxes_included, shop_currency, shop_total_minor::text as shop_total, status, source, financial_status,
+    `select currency, taxes_included, shop_currency, shop_total_minor::text as shop_total, exchange_rate::text as exchange_rate, status, source, financial_status,
             authorized_minor::text as authorized_minor,
             exists (select 1 from base.cm__order_payment_schedules s where s.org_id = $1 and s.order_id = $2 and s.status in ('pending', 'overdue')) as deferred_balance
      from base.cm__orders where org_id = $1 and id = $2`,
@@ -73,12 +73,29 @@ export async function readHeader(tx: Sql, orgId: string, orderId: string, entrie
   const sales = entries.filter((e) => e.kind === "sale");
   const placed = sales.length > 0 || (await tx.query(
     "select 1 from base.cm__money_commands where org_id = $1 and order_id = $2 and command = 'place'", [orgId, orderId])).rows.length > 0;
+  const total = placed ? sales.reduce((s, e) => s + e.amount_minor, 0n) : undefined;
+  const shopCurrency = (o.shop_currency as string | null) ?? null;
+  let exchangeRate = shopCurrency != null ? ((o.exchange_rate as string | null) ?? null) : null;
+  let shopRateFromCommand = false;
+  let shopAnchor: Header["shopAnchor"];
+  if (shopCurrency != null && (total === 0n || total === undefined)) {
+    const { rows: conv } = await tx.query(
+      `select shop_exchange_rate::text as rate, shop_anchor_total_minor::text as total, shop_anchor_shop_minor::text as shop
+       from base.cm__money_commands
+       where org_id = $1 and order_id = $2
+         and (shop_exchange_rate is not null or shop_anchor_total_minor is not null)`,
+      [orgId, orderId]);
+    const anchorRow = conv.find((r) => r.total != null);
+    if (anchorRow) shopAnchor = { total: BigInt(anchorRow.total as string), shopTotal: BigInt(anchorRow.shop as string) };
+    const rateRow = conv.find((r) => r.rate != null);
+    if (rateRow) { exchangeRate = rateRow.rate as string; shopRateFromCommand = true; }
+  }
   return {
-    orderId, currency: o.currency as string, taxesIncluded: o.taxes_included as boolean, shopCurrency: (o.shop_currency as string | null) ?? null,
-    shopTotal: o.shop_total == null ? undefined : BigInt(o.shop_total as string), cancelled: o.status === "cancelled",
+    orderId, currency: o.currency as string, taxesIncluded: o.taxes_included as boolean, shopCurrency,
+    shopTotal: o.shop_total == null ? undefined : BigInt(o.shop_total as string), exchangeRate, shopRateFromCommand, shopAnchor, cancelled: o.status === "cancelled",
     authorizedMinor: BigInt(o.authorized_minor as string),
     imported: o.source != null, importedStatus: o.financial_status as string, deferredBalance: o.deferred_balance as boolean,
-    total: placed ? sales.reduce((s, e) => s + e.amount_minor, 0n) : undefined,
+    total,
   };
 }
 
@@ -88,6 +105,29 @@ async function orgNotBound(tx: Sql, orgId: string): Promise<string | null> {
   const { rows: [r] } = await tx.query(
     "select row_security_active('base.cm__orders'::regclass) as rls, nullif(current_setting('app.org_id', true), '') as bound");
   return r.rls && (r.bound == null || uuid(r.bound as string) !== uuid(orgId)) ? `no org bound: row-level security is on for base.cm__orders and app.org_id is ${r.bound ?? "unset"}, not ${orgId}` : null;
+}
+
+/** First-touch placement helper (step 2A entry condition 2): locks the order and appends a placement marked origin = 'first_touch'
+ * only if the order has neither a prior 'place' command nor any 'sale' entry. Idempotent under retries; returns null when already placed. */
+export async function ensurePlaced(
+  tx: Sql,
+  orgId: string,
+  orderId: string,
+  buildPlacement: () => Command | Promise<Command>,
+): Promise<AppendResult | null> {
+  const unbound = await orgNotBound(tx, orgId);
+  if (unbound) return { refused: { code: "no_org_bound", message: unbound } };
+  await lockOrderMoney(tx, orgId, orderId);
+  const { rows: [existing] } = await tx.query(
+    `select exists (select 1 from base.cm__money_commands where org_id = $1 and order_id = $2 and command = 'place')
+         or exists (select 1 from base.cm__order_money_entries where org_id = $1 and order_id = $2 and kind = 'sale') as placed`,
+    [orgId, orderId]);
+  if (existing?.placed) return null;
+  const cmd = await buildPlacement();
+  if (cmd == null || typeof cmd !== "object" || cmd.type !== "place") {
+    return { refused: { code: "bad_command", message: "ensurePlaced requires a place command" } };
+  }
+  return append(tx, orgId, orderId, { ...cmd, origin: cmd.origin ?? "first_touch" });
 }
 
 export async function append(tx: Sql, orgId: string, orderId: string, cmd: Command): Promise<AppendResult> {
@@ -109,6 +149,7 @@ export async function append(tx: Sql, orgId: string, orderId: string, cmd: Comma
     "select rule, opened_seq, closed_seq, resolution from base.cm__money_flags where org_id = $1 and order_id = $2", [orgId, orderId]);
   const p = plan(cmd, header, prior, flagRows as FlagRow[]);
   if ("refused" in p && p.refused) return { refused: p.refused };
+  if (p.header) Object.assign(header, p.header);
   if (cmd.type === "place") header.total = p.entries.filter((e) => e.kind === "sale").reduce((s, e) => s + e.amount_minor, 0n);
   const fresh = shopAmounts(header, prior, p.entries.map((e) => ({ ...e, command_hash: hash })));
   for (const e of fresh) {
@@ -131,9 +172,14 @@ export async function append(tx: Sql, orgId: string, orderId: string, cmd: Comma
          where org_id = $1 and order_id = $2 and rule = $3 and closed_at is null`, [orgId, orderId, f.rule, lastSeq, f.resolution]);
   }
   // The command row (1.4), in the same transaction as the group; a second row for the key fails on the primary key.
+  const persistedRate = p.header?.shopRateFromCommand ? (p.header.exchangeRate ?? null) : null;
+  const persistedAnchor = p.header?.shopAnchor ?? null;
   await tx.query(
-    "insert into base.cm__money_commands (org_id, order_id, group_key, command_hash, command, first_seq) values ($1, $2, $3, decode($4, 'hex'), $5, $6)",
-    [orgId, orderId, cmd.key, hash, cmd.type, fresh.length ? fresh[0].group_seq : null]);
+    `insert into base.cm__money_commands
+       (org_id, order_id, group_key, command_hash, command, first_seq, shop_exchange_rate, shop_anchor_total_minor, shop_anchor_shop_minor)
+     values ($1, $2, $3, decode($4, 'hex'), $5, $6, $7::numeric, $8::bigint, $9::bigint)`,
+    [orgId, orderId, cmd.key, hash, cmd.type, fresh.length ? fresh[0].group_seq : null,
+      persistedRate, persistedAnchor ? persistedAnchor.total.toString() : null, persistedAnchor ? persistedAnchor.shopTotal.toString() : null]);
   await tx.query("update base.cm__orders set financial_status = $3 where org_id = $1 and id = $2",
     [orgId, orderId, derive(header, [...prior, ...fresh]).status]);
   return { replayed: false, entries: fresh, issued: p.issued, cap: p.cap };

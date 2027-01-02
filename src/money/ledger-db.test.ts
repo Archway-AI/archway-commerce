@@ -2,10 +2,11 @@
 // with src/money/append.ts; at every group boundary the database holds the planner's entries and the SQL rules of db/0723 return no row.
 // Every faulty input, written as its final state, gives the row of the rule named for it (or, for a constraint, is refused by it).
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { testDatabase } from "../checkout/test-support.ts";
-import { append, lockOrdersMoney, readEntries, ReplayConflict, type Sql } from "./append.ts";
+import { append, ensurePlaced, lockOrdersMoney, readEntries, ReplayConflict, type Sql } from "./append.ts";
 import { append as appendModel, derive, newOrder, plan, type Command, type Entry } from "./ledger.ts";
 import { CORRECT, driftCase, FAULTY, type Ctx } from "./ledger-cases.ts";
 import { insertOrder, insertRequest, mapCommand, namedEntry, Names, ruleRows, writeToday } from "./ledger-test-support.ts";
@@ -47,7 +48,8 @@ async function orderFor(pool: pg.Pool, c: Ctx) {
   const h = c.o.header;
   const { lines, requests } = namesOf(c);
   const o = await insertOrder(pool, { lines, currency: h.currency as string, taxesIncluded: !!h.taxesIncluded,
-    shopCurrency: (h.shopCurrency as string | null) ?? null, shopTotal: h.shopTotal as bigint | undefined });
+    shopCurrency: (h.shopCurrency as string | null) ?? null, shopTotal: h.shopTotal as bigint | undefined,
+    exchangeRate: h.exchangeRate ?? undefined });
   const names = new Names({ ...o.lineIds, [h.orderId as string]: o.orderId }); // the model's order id names the sale entries' source
   for (const r of requests) await insertRequest(pool, o.orgId, names.id(r));
   return { ...o, names };
@@ -378,24 +380,267 @@ describe("model cases through the database: faulty inputs", () => {
   }
 });
 
-// LEDGERFIX2 G (Codex append.ts:65): a placement with no line writes a command row and no sale. The appender then read an undefined total,
-// and the next append threw a TypeError; the in-memory planner keeps the total at 0. The shop amount of 0 that follows is a known Step 2
-// entry condition (docs/money-ledger-step1.md), not checked here.
-describe("an empty zero-total placement through the database", () => {
+// Step 2A condition 1: an empty zero-total placement on a foreign-currency market order uses the order's frozen exchange_rate
+// (or an explicit shopTotal anchor on the first non-zero edit) rather than booking shop amount 0.
+describe("an empty zero-total placement through the database (step 2A condition 1)", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
   before(async () => { t = await testDatabase("money_empty"); });
   after(async () => { await t?.drop(); });
-  test("an edit adding a line worth 100 after it is appended as the planner plans it", async () => {
-    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n });
-    const cmds: Command[] = [{ type: "place", key: "place", lines: [] }, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }];
-    const model = newOrder(orderId, { shopCurrency: "USD", shopTotal: 0n });
+  test("an edit adding a line worth 100 converts at the order's frozen exchange rate, matching the planner", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    const cmds: Command[] = [
+      { type: "place", key: "place", lines: [] },
+      { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] },
+      { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n },
+    ];
+    const model = newOrder(orderId, { shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
     for (const cmd of cmds) {
       const r = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, cmd));
       const m = appendModel(model, cmd);
       assert.ok(!("refused" in r) && !m.refused, json([r, m]));
     }
     const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 100n, 74n]]);
     assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), model.entries.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]));
+  });
+  test("an explicit shopTotal anchor on the first non-zero edit persists across transactions even when it matches rounded exchange_rate", async () => {
+    // At exchange_rate 1.35, 100 rounds to 74, yet an explicit 74/100 anchor must persist so 10000 books 7400 (not 7407).
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }], shopTotal: 74n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7400n]]);
+  });
+  test("a rate-derived edit retains frozen exchange_rate across transactions (10000 books 7407)", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7407n]]);
+  });
+  test("a command-supplied exchangeRate on an empty placement persists across transactions", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1" });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [], exchangeRate: "1.35" }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 10000n, 7407n]]);
+  });
+  test("target-only zero-value return refunds cannot overclaim the same returned unit", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["Z"] });
+    const retId = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [{ line: lineIds.Z, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "return_receive", key: "recv", returnId: retId, gen: 0, lines: [{ line: lineIds.Z, qty: 1n }] }));
+    const first = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, {
+      type: "refund", key: "r1", refundId: randomUUID(), targets: [{ target: "line", line: lineIds.Z, amount: 0n, qty: 1n, returnId: retId }], legs: [], G: 0n,
+    }));
+    assert.ok(!("refused" in first), json(first));
+    const second = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), targets: [{ target: "line", line: lineIds.Z, amount: 0n, qty: 1n, returnId: retId }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in second && second.refused.code === "P4_return_units", json(second));
+
+    // Duplicate target replay identities are refused cleanly before insert rather than colliding on cm_ome_replay.
+    const o2 = await insertOrder(t.pool, { lines: ["Z"] });
+    const ret2 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, { type: "place", key: "place", lines: [{ line: o2.lineIds.Z, qty: 2n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, { type: "return_receive", key: "recv", returnId: ret2, gen: 0, lines: [{ line: o2.lineIds.Z, qty: 2n }] }));
+    const dup = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, {
+      type: "refund", key: "r-dup", refundId: randomUUID(),
+      targets: [
+        { target: "line", line: o2.lineIds.Z, amount: 0n, qty: 1n, returnId: ret2 },
+        { target: "line", line: o2.lineIds.Z, amount: 0n, qty: 1n, returnId: ret2 },
+      ],
+      legs: [], G: 0n,
+    }));
+    assert.ok("refused" in dup && dup.refused.code === "bad_command", json(dup));
+
+    // Explicit cash targets omitting a zero-value returned line still book its return-unit cell so a second claim is refused.
+    const o3 = await insertOrder(t.pool, { lines: ["F", "B"] });
+    const ret3 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "place", key: "place", lines: [{ line: o3.lineIds.F, qty: 1n, amount: 0n }, { line: o3.lineIds.B, qty: 2n, amount: 200n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "return_receive", key: "recv", returnId: ret3, gen: 0, lines: [{ line: o3.lineIds.F, qty: 1n }] }));
+    const keep1 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, {
+      type: "refund", key: "r1", refundId: randomUUID(),
+      lines: [{ line: o3.lineIds.F, qty: 1n }, { line: o3.lineIds.B, qty: 1n }],
+      targets: [{ target: "line", line: o3.lineIds.B, amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n,
+    }));
+    assert.ok(!("refused" in keep1), json(keep1));
+    assert.ok(keep1.entries.some((e) => e.kind === "refund" && e.line_id === o3.lineIds.F && e.return_id === ret3 && e.quantity === -1n && e.amount_minor === 0n));
+    const keep2 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(),
+      lines: [{ line: o3.lineIds.F, qty: 1n }, { line: o3.lineIds.B, qty: 1n }],
+      targets: [{ target: "line", line: o3.lineIds.B, amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n,
+    }));
+    assert.ok("refused" in keep2 && keep2.refused.code === "P4_line", json(keep2));
+
+    // Mixed gift card (300) + Stripe (700) on 1 returned unit: releasing failed Stripe leg retains the return-unit claim with zero SQL rule rows.
+    const o4 = await insertOrder(t.pool, { lines: ["B"] });
+    const ret4 = randomUUID();
+    const ref4 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "place", key: "place", lines: [{ line: o4.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, { type: "return_receive", key: "recv", returnId: ret4, gen: 0, lines: [{ line: o4.lineIds.B, qty: 1n }] }));
+    const m1 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "refund", key: "r1", refundId: ref4, lines: [{ line: o4.lineIds.B, qty: 1n }],
+      legs: [{ tender: "gift_card", ref: "gc_1", amount: 300n }, { tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in m1), json(m1));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "release", key: "r1:fail", scope: m1.entries[0].group_seq, ref: "pi_1", failedLeg: true,
+    }));
+    const m2 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o4.orgId, o4.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o4.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n,
+    }));
+    assert.ok("refused" in m2 && m2.refused.code === "P4_line", json(m2));
+
+    // Zero-value returned F + paid B with Stripe paid before gift card, and with two Stripe legs failing before booking: F stays claimed in PG 18.
+    const o5 = await insertOrder(t.pool, { lines: ["F", "B"] });
+    const ret5 = randomUUID();
+    const ref5 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "place", key: "place", lines: [{ line: o5.lineIds.F, qty: 1n, amount: 0n }, { line: o5.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, { type: "return_receive", key: "recv", returnId: ret5, gen: 0, lines: [{ line: o5.lineIds.F, qty: 1n }] }));
+    const s5 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r1", refundId: ref5, lines: [{ line: o5.lineIds.F, qty: 1n }, { line: o5.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s5), json(s5));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "release", key: "r1:fail-a", scope: s5.entries[0].group_seq, ref: "pi_a", failedLeg: true,
+    }));
+    const s5Mid = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r-mid", refundId: randomUUID(), lines: [{ line: o5.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s5Mid && s5Mid.refused.code === "P4_line", json(s5Mid));
+    const s5Book = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "book_refund", key: "r1:book-b", scope: s5.entries[0].group_seq, ref: "pi_b", refundId: ref5, amount: 700n,
+    }));
+    assert.ok(!("refused" in s5Book), json(s5Book));
+    assert.ok(s5Book.entries.some((e) => e.kind === "refund" && e.line_id === o5.lineIds.F && e.return_id === ret5 && e.quantity === -1n && e.amount_minor === 0n));
+    const s5After = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o5.orgId, o5.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o5.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s5After && s5After.refused.code === "P4_line", json(s5After));
+
+    // Two zero-amount Stripe legs on zero-value returned F, and bank-return (refund_failed) on one of two distinct booked Stripe refund IDs in PG 18.
+    const o6 = await insertOrder(t.pool, { lines: ["F"] });
+    const ret6 = randomUUID();
+    const ref6 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "place", key: "place", lines: [{ line: o6.lineIds.F, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "return_receive", key: "recv", returnId: ret6, gen: 0, lines: [{ line: o6.lineIds.F, qty: 1n }] }));
+    const s6 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "refund", key: "r1", refundId: ref6, lines: [{ line: o6.lineIds.F, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s6), json(s6));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "release", key: "r1:fail-a", scope: s6.entries[0].group_seq, ref: "pi_a", failedLeg: true,
+    }));
+    const s6Mid = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "refund", key: "r-mid", refundId: randomUUID(), lines: [{ line: o6.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s6Mid && s6Mid.refused.code === "P4_line", json(s6Mid));
+
+    // Booking the quantity-holding leg first on a two-zero-amount-Stripe-leg return refund keeps a pending cm__refunds row clean under P1c_refund_cells_without_refund while the zero-amount sibling reservation remains open, and flags it once the sibling is released while still pending.
+    const o6b = await insertOrder(t.pool, { lines: ["F"] });
+    const ret6b = randomUUID();
+    const ref6b = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "place", key: "place", lines: [{ line: o6b.lineIds.F, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "return_receive", key: "recv", returnId: ret6b, gen: 0, lines: [{ line: o6b.lineIds.F, qty: 1n }] }));
+    const s6b = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "refund", key: "r1", refundId: ref6b, lines: [{ line: o6b.lineIds.F, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s6b), json(s6b));
+    await t.pool.query(
+      "insert into base.cm__refunds (org_id, id, order_id, amount_minor, status) values ($1, $2, $3, 0, 'pending')",
+      [o6b.orgId, ref6b, o6b.orderId],
+    );
+    const s6bBookA = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "book_refund", key: "r1:book-a", scope: s6b.entries[0].group_seq, ref: "pi_a", refundId: ref6b, amount: 0n,
+    }));
+    assert.ok(!("refused" in s6bBookA), json(s6bBookA));
+    assert.deepEqual((await ruleRows(t.pool, o6b.orgId, o6b.orderId)).filter((r) => r.rule === "P1c_refund_cells_without_refund"), []);
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "release", key: "r1:fail-b", scope: s6b.entries[0].group_seq, ref: "pi_b", failedLeg: true,
+    }));
+    assert.equal((await ruleRows(t.pool, o6b.orgId, o6b.orderId)).filter((r) => r.rule === "P1c_refund_cells_without_refund").length, 1);
+
+    const o7 = await insertOrder(t.pool, { lines: ["B"] });
+    const ret7 = randomUUID();
+    const ref7a = randomUUID();
+    const ref7b = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "place", key: "place", lines: [{ line: o7.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "return_receive", key: "recv", returnId: ret7, gen: 0, lines: [{ line: o7.lineIds.B, qty: 1n }] }));
+    const s7 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund", key: "r1", refundId: ref7a, lines: [{ line: o7.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s7), json(s7));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "book_refund", key: "r1:book-a", scope: s7.entries[0].group_seq, ref: "pi_a", refundId: ref7a, amount: 300n,
+    }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "book_refund", key: "r1:book-b", scope: s7.entries[0].group_seq, ref: "pi_b", refundId: ref7b, amount: 700n,
+    }));
+    const s7Fail = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund_failed", key: "r1:failed-b", refundId: ref7b,
+    }));
+    assert.ok(!("refused" in s7Fail), json(s7Fail));
+    const s7Retry = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o7.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok("refused" in s7Retry && s7Retry.refused.code === "P4_line", json(s7Retry));
+  });
+});
+
+// Step 2A condition 2: pre-ledger orders cannot produce orphan P1a alerts from cancel or tax_refused; ensurePlaced books first-touch placement once.
+describe("first-touch placement before cancel and tax_refused through the database (step 2A condition 2)", () => {
+  let t: Awaited<ReturnType<typeof testDatabase>>;
+  before(async () => { t = await testDatabase("money_first_touch"); });
+  after(async () => { await t?.drop(); });
+  test("cancel and tax_refused are refused placement_required before placement and leave P1a clean", async () => {
+    const { orgId, orderId } = await insertOrder(t.pool, { lines: ["B"] });
+    await t.pool.query("update base.cm__orders set subtotal_minor = 1000, total_minor = 1000 where org_id = $1 and id = $2", [orgId, orderId]);
+    for (const cmd of [{ type: "cancel", key: "cancel" }, { type: "tax_refused", key: "tax_refused" }] as Command[]) {
+      const r = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, cmd));
+      assert.ok("refused" in r && r.refused.code === "placement_required", json(r));
+    }
+    assert.deepEqual(await ruleRows(t.pool, orgId, orderId), [], "refused commands leave no command row and no P1a alert");
+  });
+  test("ensurePlaced books a first_touch placement idempotently so cancel and tax_refused succeed with zero P1a rows", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"] });
+    await t.pool.query("update base.cm__orders set subtotal_minor = 1000, total_minor = 1000, status = 'cancelled' where org_id = $1 and id = $2", [orgId, orderId]);
+    const first = await inTx(t.pool, (tx) => ensurePlaced(tx as unknown as Sql, orgId, orderId, () => ({
+      type: "place", key: "first-touch:place", lines: [{ line: lineIds.B, qty: 1n, amount: 1000n }],
+    })));
+    assert.ok(first && !("refused" in first) && !first.replayed);
+    assert.deepEqual(first.entries.map((e) => [e.kind, e.origin, e.amount_minor]), [["sale", "first_touch", 1000n]]);
+    const second = await inTx(t.pool, (tx) => ensurePlaced(tx as unknown as Sql, orgId, orderId, () => {
+      throw new Error("should not rebuild placement when already placed");
+    }));
+    assert.equal(second, null);
+    const cancelRes = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "cancel", key: "cancel" }));
+    assert.ok(!("refused" in cancelRes), json(cancelRes));
+    const trRes = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "tax_refused", key: "tax_refused" }));
+    assert.ok(!("refused" in trRes), json(trRes));
+    assert.deepEqual(await ruleRows(t.pool, orgId, orderId), []);
   });
 });
 

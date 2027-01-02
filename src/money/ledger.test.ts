@@ -281,3 +281,266 @@ describe("Shopify's per-line percentage discount (a documented difference, not a
     assert.deepEqual(r.entries!.map((e) => e.amount_minor), [1530n, 2125n, 1063n]);
   });
 });
+
+describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
+  test("condition 1: zero-total market order refuses non-zero edit without rate/anchor, and converts cleanly with exchangeRate or shopTotal", () => {
+    const noRate = newOrder("c1-none", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n });
+    assert.equal(append(noRate, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }] }).refused, undefined);
+    const bad = append(noRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.equal(bad.refused?.code, "shop_rate_required");
+    assert.equal(noRate.entries.length, 1);
+
+    const badRate = append(noRate, { type: "edit", key: "e1b", editId: "e1b", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "0" });
+    assert.equal(badRate.refused?.code, "shop_rate_required");
+
+    const withRate = newOrder("c1-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    append(withRate, { type: "place", key: "place", lines: [] });
+    const e = append(withRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.equal(e.refused, undefined);
+    assert.deepEqual(e.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+
+    // Cross-exponent market pair (JPY presentment -> USD shop at 150 JPY/USD): 1500 JPY = 1000 USD cents ($10.00).
+    const jpy = newOrder("c1-jpy", { currency: "JPY", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "150" });
+    append(jpy, { type: "place", key: "place", lines: [] });
+    const ej = append(jpy, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 1500n }] });
+    assert.deepEqual(ej.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[1500n, 1000n]]);
+
+    // Explicit first-edit shopTotal anchor when no exchangeRate is supplied.
+    const anchored = newOrder("c1-anchor", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n });
+    append(anchored, { type: "place", key: "place", lines: [] });
+    const ea = append(anchored, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }], shopTotal: 74n });
+    assert.deepEqual(ea.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+    const pa = append(anchored, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n });
+    assert.deepEqual(pa.entries!.map((x) => x.shop_amount_minor), [74n]);
+
+    // Explicit 74/100 anchor overrides frozen rate 1.35 (10000 -> 7400, not 7407) and rejects later conversion overrides.
+    const anchorVsRate = newOrder("c1-anchor-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    append(anchorVsRate, { type: "place", key: "place", lines: [] });
+    append(anchorVsRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }], shopTotal: 74n });
+    const p10000 = append(anchorVsRate, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 10000n });
+    assert.deepEqual(p10000.entries!.map((x) => x.shop_amount_minor), [7400n]);
+    assert.equal(append(anchorVsRate, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "1.50" }).refused?.code, "shop_rate_required");
+
+    // Command-supplied exchangeRate on empty placement locks conversion for later entries and refuses conflicting overrides.
+    const cmdRate = newOrder("c1-cmd-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1" });
+    assert.equal(append(cmdRate, { type: "place", key: "place", lines: [], exchangeRate: "1.35" }).refused, undefined);
+    const ec = append(cmdRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.deepEqual(ec.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+    assert.equal(append(cmdRate, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "1.50" }).refused?.code, "shop_rate_required");
+
+    // Non-zero presentment rounding to 0 shop cents still locks conversion against later rate overrides or anchors.
+    const roundedZero = newOrder("c1-rounded-zero", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "3" });
+    append(roundedZero, { type: "place", key: "place", lines: [] });
+    const rz1 = append(roundedZero, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 1n }] });
+    assert.deepEqual(rz1.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[1n, 0n]]);
+    assert.equal(append(roundedZero, { type: "edit", key: "e2", editId: "e2", changes: [{ line: "B", qty: 1n, amount: 1n }], exchangeRate: "1" }).refused?.code, "shop_rate_required");
+    assert.equal(append(roundedZero, { type: "edit", key: "e3", editId: "e3", changes: [{ line: "B", qty: 1n, amount: 1n }], shopTotal: 1n }).refused?.code, "shop_rate_required");
+  });
+
+  test("condition 2: cancel and tax_refused are refused placement_required before placement, and succeed after an empty or lined placement", () => {
+    const fresh = newOrder("c2-preledger");
+    assert.equal(append(fresh, { type: "cancel", key: "cancel" }).refused?.code, "placement_required");
+    assert.equal(append(fresh, { type: "tax_refused", key: "tr" }).refused?.code, "placement_required");
+    assert.equal(fresh.commands.size, 0);
+    assert.equal(fresh.flags.length, 0);
+
+    // Empty placement still establishes placement (total === 0n), allowing cancel and tax_refused.
+    assert.equal(append(fresh, { type: "place", key: "place", lines: [], origin: "first_touch" }).refused, undefined);
+    assert.equal(append(fresh, { type: "cancel", key: "cancel" }).refused, undefined);
+    assert.equal(append(fresh, { type: "tax_refused", key: "tr" }).refused, undefined);
+  });
+
+  test("condition 5: quantity-based return claims prevent zero-value double-claims and split partial payouts across returns", () => {
+    const zero = newOrder("c5-zero");
+    append(zero, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    append(zero, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n });
+    append(zero, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const r1 = append(zero, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r1.refused, undefined);
+    assert.deepEqual(r1.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]),
+      [["F", "retF", 0n, -1n], ["B", null, -100n, null]]);
+    const r2 = append(zero, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r2.refused?.code, "P4_line");
+    // Reversing r1 frees F's return unit so a retry succeeds.
+    append(zero, { type: "refund_failed", key: "r1:fail", refundId: "r1" });
+    const r3 = append(zero, { type: "refund", key: "r3", refundId: "r3", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r3.refused, undefined);
+
+    // Partial payouts across R1 (3 units) and R2 (1 unit): second refund of 2 B paying 500 splits 1 from R1 and 1 from R2.
+    const two = newOrder("c5-split");
+    append(two, { type: "place", key: "place", lines: [{ line: "B", qty: 4n, amount: 4000n }] });
+    append(two, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 4000n });
+    append(two, { type: "return_receive", key: "recv1", returnId: "R1", gen: 0, lines: [{ line: "B", qty: 3n }] });
+    append(two, { type: "return_receive", key: "recv2", returnId: "R2", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const a = append(two, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 2n }], legs: [{ tender: "manual", ref: "m_1", amount: 500n }], G: 0n });
+    const b = append(two, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 2n }], legs: [{ tender: "manual", ref: "m_1", amount: 500n }], G: 0n });
+    assert.deepEqual(a.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -500n, -2n]]);
+    assert.deepEqual(b.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -250n, -1n], ["R2", -250n, -1n]]);
+
+    // Target-only refunds with explicit qty cannot repeatedly claim or overclaim the same zero-value returned unit.
+    const tgtZero = newOrder("c5-target-only-zero");
+    append(tgtZero, { type: "place", key: "place", lines: [{ line: "Z", qty: 1n, amount: 0n }] });
+    append(tgtZero, { type: "return_receive", key: "recv", returnId: "retZ", gen: 0, lines: [{ line: "Z", qty: 1n }] });
+    const dupInCmd = append(tgtZero, { type: "refund", key: "r0", refundId: "r0",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }, { target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }],
+      legs: [], G: 0n });
+    assert.equal(dupInCmd.refused?.code, "P4_return_units");
+    const t1 = append(tgtZero, { type: "refund", key: "r1", refundId: "r1",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(t1.refused, undefined);
+    const t2 = append(tgtZero, { type: "refund", key: "r2", refundId: "r2",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(t2.refused?.code, "P4_return_units");
+
+    // Duplicate target replay identities are refused even when enough returned units are available, and lined refunds keep inferred qty.
+    const tgtTwo = newOrder("c5-target-dup-and-lined");
+    append(tgtTwo, { type: "place", key: "place", lines: [{ line: "Z", qty: 2n, amount: 0n }] });
+    append(tgtTwo, { type: "return_receive", key: "recv", returnId: "retZ", gen: 0, lines: [{ line: "Z", qty: 2n }] });
+    const dupAvail = append(tgtTwo, { type: "refund", key: "r-dup", refundId: "r-dup",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }, { target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }],
+      legs: [], G: 0n });
+    assert.equal(dupAvail.refused?.code, "bad_command");
+    const linedKeepQty = append(tgtTwo, { type: "refund", key: "r-lined-1", refundId: "r-lined-1",
+      lines: [{ line: "Z", qty: 1n }], targets: [{ target: "line", line: "Z", amount: 0n, qty: 2n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(linedKeepQty.refused, undefined);
+    assert.deepEqual(linedKeepQty.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.quantity]), [["retZ", -1n]]);
+    const linedKeepQtyZero = append(tgtTwo, { type: "refund", key: "r-lined-2", refundId: "r-lined-2",
+      lines: [{ line: "Z", qty: 1n }], targets: [{ target: "line", line: "Z", amount: 0n, qty: 0n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(linedKeepQtyZero.refused, undefined);
+    assert.deepEqual(linedKeepQtyZero.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.quantity]), [["retZ", -1n]]);
+
+    // Explicit cash targets omitting a zero-value returned line still preserve its return-unit claim so it cannot be claimed twice.
+    const omitZero = newOrder("c5-omit-zero-target");
+    append(omitZero, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    append(omitZero, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n });
+    append(omitZero, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const o1 = append(omitZero, { type: "refund", key: "r1", refundId: "r1",
+      lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      targets: [{ target: "line", line: "B", amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(o1.refused, undefined);
+    assert.deepEqual(o1.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]),
+      [["B", null, -100n, null], ["F", "retF", 0n, -1n]]);
+    const o2 = append(omitZero, { type: "refund", key: "r2", refundId: "r2",
+      lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      targets: [{ target: "line", line: "B", amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(o2.refused?.code, "P4_line");
+
+    // Mixed gift card (300) + Stripe (700) on 1 returned unit: releasing failed Stripe leg retains the unit claim on the gift card payout.
+    const mixedFail = newOrder("c5-mixed-leg-fail");
+    append(mixedFail, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(mixedFail, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n });
+    append(mixedFail, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n });
+    append(mixedFail, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const m1 = append(mixedFail, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "gift_card", ref: "gc_1", amount: 300n }, { tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n });
+    assert.equal(m1.refused, undefined);
+    append(mixedFail, { type: "release", key: "r1:fail", scope: m1.entries![0].group_seq, ref: "pi_1", failedLeg: true });
+    const m2 = append(mixedFail, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n });
+    assert.equal(m2.refused?.code, "P4_line");
+
+    // Two Stripe legs (300 + 700) on 1 returned unit: booking leg A then releasing failed leg B transfers and retains the unit claim.
+    const twoStripe = newOrder("c5-two-stripe-fail");
+    append(twoStripe, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(twoStripe, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(twoStripe, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(twoStripe, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const ts1 = append(twoStripe, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(twoStripe, { type: "book_refund", key: "r1:book-a", scope: ts1.entries![0].group_seq, ref: "pi_a", refundId: "r1", amount: 300n });
+    append(twoStripe, { type: "release", key: "r1:fail-b", scope: ts1.entries![0].group_seq, ref: "pi_b", failedLeg: true });
+    const ts2 = append(twoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    assert.equal(ts2.refused?.code, "P4_line");
+
+    // Zero-value returned F alongside paid B: Stripe recorded before gift card still places F's claim on gift card.
+    const zeroMixed = newOrder("c5-zero-stripe-before-gc");
+    append(zeroMixed, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 1n, amount: 1000n }] });
+    append(zeroMixed, { type: "pay", key: "pay:st", ref: "pi_1", tender: "stripe", amount: 700n });
+    append(zeroMixed, { type: "pay", key: "pay:gc", ref: "gc_1", tender: "gift_card", amount: 300n });
+    append(zeroMixed, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const zm1 = append(zeroMixed, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }, { tender: "gift_card", ref: "gc_1", amount: 300n }], G: 0n });
+    append(zeroMixed, { type: "release", key: "r1:fail", scope: zm1.entries![0].group_seq, ref: "pi_1", failedLeg: true });
+    assert.equal(append(zeroMixed, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Zero-value returned F alongside paid B across two Stripe legs: failing leg A (holding F) before leg B books keeps F locked and restores it on book_refund.
+    const zeroTwoStripe = newOrder("c5-zero-two-stripe");
+    append(zeroTwoStripe, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 1n, amount: 1000n }] });
+    append(zeroTwoStripe, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(zeroTwoStripe, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(zeroTwoStripe, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const zts = append(zeroTwoStripe, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(zeroTwoStripe, { type: "release", key: "r1:fail-a", scope: zts.entries![0].group_seq, ref: "pi_a", failedLeg: true });
+    // While pi_b is still pending, F cannot be reclaimed.
+    assert.equal(append(zeroTwoStripe, { type: "refund", key: "r-mid", refundId: "r-mid", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+    // Once pi_b books, F's zero-cash claim is restored on pi_b and stays locked.
+    const ztsBook = append(zeroTwoStripe, { type: "book_refund", key: "r1:book-b", scope: zts.entries![0].group_seq, ref: "pi_b", refundId: "r1", amount: 700n });
+    assert.ok(ztsBook.entries!.some((e) => e.kind === "refund" && e.line_id === "F" && e.return_id === "retF" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(zeroTwoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Zero-value returned F across two zero-amount Stripe legs: releasing pi_a keeps F locked while pi_b's zero-amount reservation stays open.
+    const twoZeroLegs = newOrder("c5-two-zero-stripe-legs");
+    append(twoZeroLegs, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }] });
+    append(twoZeroLegs, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n });
+    append(twoZeroLegs, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n });
+    append(twoZeroLegs, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const tzl = append(twoZeroLegs, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n });
+    append(twoZeroLegs, { type: "release", key: "r1:fail-a", scope: tzl.entries![0].group_seq, ref: "pi_a", failedLeg: true });
+    assert.equal(append(twoZeroLegs, { type: "refund", key: "r-mid", refundId: "r-mid", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+    const tzlBook = append(twoZeroLegs, { type: "book_refund", key: "r1:book-b", scope: tzl.entries![0].group_seq, ref: "pi_b", refundId: "r1", amount: 0n });
+    assert.ok(tzlBook.entries!.some((e) => e.kind === "refund" && e.line_id === "F" && e.return_id === "retF" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(twoZeroLegs, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Two Stripe legs (300 + 700) on 1 returned unit booked under distinct refund IDs: bank return (refund_failed) on the 700 leg transfers the claim to the surviving 300 leg; failing both frees the unit.
+    const bankReturn = newOrder("c5-bank-return-distinct-ids");
+    append(bankReturn, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(bankReturn, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(bankReturn, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(bankReturn, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const brPlan = append(bankReturn, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(bankReturn, { type: "book_refund", key: "r1:book-a", scope: brPlan.entries![0].group_seq, ref: "pi_a", refundId: "ref_a", amount: 300n });
+    append(bankReturn, { type: "book_refund", key: "r1:book-b", scope: brPlan.entries![0].group_seq, ref: "pi_b", refundId: "ref_b", amount: 700n });
+    const brFailB = append(bankReturn, { type: "refund_failed", key: "r1:failed-b", refundId: "ref_b" });
+    assert.ok(brFailB.entries!.some((e) => e.kind === "refund" && e.reverses_seq == null && e.source_id === "ref_a" && e.line_id === "B" && e.return_id === "retB" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(bankReturn, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }], legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n }).refused?.code, "P4_line");
+    append(bankReturn, { type: "refund_failed", key: "r1:failed-a", refundId: "ref_a" });
+    assert.equal(append(bankReturn, { type: "refund", key: "r3", refundId: "r3", lines: [{ line: "B", qty: 1n }], legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n }).refused, undefined);
+  });
+
+  test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {
+    // 7(a): default planner spreads 700 over B(1000) and shipping(500) as 467 / 233; writer targets place shipping first (500 / 200).
+    const aDefault = newOrder("c7a-def");
+    append(aDefault, { type: "place", key: "place", lines: [{ line: "B", qty: 3n, amount: 3000n }], shipping: { amount: 500n } });
+    append(aDefault, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3500n });
+    const d1 = append(aDefault, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }], shippingRefund: { amount: 500n }, legs: [{ tender: "manual", ref: "m_1", amount: 700n }], G: 0n });
+    assert.deepEqual(d1.entries!.filter((e) => e.kind === "refund").map((e) => [e.target, e.amount_minor]), [["line", -467n], ["shipping", -233n]]);
+
+    const aWriter = newOrder("c7a-writer");
+    append(aWriter, { type: "place", key: "place", lines: [{ line: "B", qty: 3n, amount: 3000n }], shipping: { amount: 500n } });
+    append(aWriter, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3500n });
+    const w1 = append(aWriter, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }], shippingRefund: { amount: 500n },
+      targets: [{ target: "shipping", amount: 500n }, { target: "line", line: "B", amount: 200n }], legs: [{ tender: "manual", ref: "m_1", amount: 700n }], G: 0n });
+    assert.deepEqual(w1.entries!.filter((e) => e.kind === "refund").map((e) => [e.target, e.amount_minor]), [["shipping", -500n], ["line", -200n]]);
+
+    // 7(b): default planner breaks 3-way tie on first line (334, 333, 333); writer targets preserve cumulative rounding (333, 334, 333).
+    const bDefault = newOrder("c7b-def");
+    append(bDefault, { type: "place", key: "place", lines: [{ line: "A", qty: 1n, amount: 1000n }, { line: "B", qty: 1n, amount: 1000n }, { line: "C", qty: 1n, amount: 1000n }] });
+    append(bDefault, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3000n });
+    const d2 = append(bDefault, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "A", qty: 1n }, { line: "B", qty: 1n }, { line: "C", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 1000n }], G: 0n });
+    assert.deepEqual(d2.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.amount_minor]), [["A", -334n], ["B", -333n], ["C", -333n]]);
+
+    const bWriter = newOrder("c7b-writer");
+    append(bWriter, { type: "place", key: "place", lines: [{ line: "A", qty: 1n, amount: 1000n }, { line: "B", qty: 1n, amount: 1000n }, { line: "C", qty: 1n, amount: 1000n }] });
+    append(bWriter, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3000n });
+    const w2 = append(bWriter, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "A", qty: 1n }, { line: "B", qty: 1n }, { line: "C", qty: 1n }],
+      targets: [{ target: "line", line: "A", amount: 333n }, { target: "line", line: "B", amount: 334n }, { target: "line", line: "C", amount: 333n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 1000n }], G: 0n });
+    assert.deepEqual(w2.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.amount_minor]), [["A", -333n], ["B", -334n], ["C", -333n]]);
+  });
+});
