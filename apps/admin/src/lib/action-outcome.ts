@@ -33,8 +33,8 @@ export type Outcome =
   /** The record changed since the page was read (a version check failed). Reload, then send again. */
   | { kind: "stale" }
   | { kind: "refused"; message: string }
-  /** `detail`: what the answer that settled nothing said (a sign-out's "Not signed in."), for the sentence only. */
-  | { kind: "unknown"; why: UnknownWhy; detail?: string };
+  /** `detail`: what the answer that settled nothing said (a sign-out's "Not signed in."), for the sentence only. `ended`: the engine's request is over, so its key cannot settle it. */
+  | { kind: "unknown"; why: UnknownWhy; detail?: string; ended?: true };
 
 /**
  * `elsewhere`: an earlier try is still unknown and this answer did not come from the engine about that request (a 401, a proxy's 403 or 429).
@@ -148,7 +148,7 @@ export function unknownText(what: string, why: UnknownWhy, detail?: string): str
     case "unnamed": return `${sentence(detail || "The engine refused that request")} The engine has no record of ${what} from your earlier try. Press Start over to make a new request.`;
     case "mismatch": return `We could not confirm an earlier try of ${what}. Reload the page to see what happened before you start again.`;
     case "elsewhere": return `${sentence(detail || "That did not go through")} That was not the engine's answer about ${what}, so we still could not confirm whether it went through. If you were signed out, sign in again. Then press the button again: the same request is sent, so it cannot happen twice.`;
-    default: return `We could not confirm whether ${what} went through. The page was reloaded to show the latest. If it is not there, press the button again: the same request is sent, so it cannot happen twice.`;
+    default: return `${detail ? `${sentence(detail)} ` : ""}We could not confirm whether ${what} went through. The page was reloaded to show the latest. If it is not there, press the button again: the same request is sent, so it cannot happen twice.`;
   }
 }
 
