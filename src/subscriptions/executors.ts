@@ -15,7 +15,7 @@ import type { Actor } from "../governance/port.ts";
 import { subscriptionCustomerId } from "../governance/person-only.ts";
 import { isOwnerPerson } from "../governance/port.ts";
 import { assignContractApp, changeContract, setNextBillingDate, unskipContract } from "./contracts.ts";
-import { billCycle } from "./cycle-charges.ts";
+import { billCycle, type ExpectedInvoiceTarget } from "./cycle-charges.ts";
 import type { MitCycleTarget } from "./mit-scheduler.ts";
 import type { BulkCycleTarget } from "../db/schema.ts";
 import type { ContractAction } from "./contracts.ts";
@@ -123,7 +123,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
       body: await billCycle(db, stripe, orgId, {
         contractId: text(p, "contractId"), idempotencyKey: text(p, "idempotencyKey"), originTime: nullable<string>(p.originTime, "string"),
         bulkTarget: p.bulkTarget as BulkCycleTarget | undefined,
-        expectedInvoiceId: nullable<string>(p.expectedInvoiceId, "string"),
+        expectedInvoiceTarget: (p.expectedInvoiceTarget ?? null) as ExpectedInvoiceTarget | null,
         mitTarget: (p.mitTarget ?? null) as MitCycleTarget | null,
         selector: index === null && date === null ? null : { index, date }, app: appOf(requester),
       }, new Date(), checkout?.registry, checkout?.tax),

@@ -28,7 +28,7 @@ import {
   subscriptionContracts,
   subscriptionCycleCharges,
 } from "../db/schema.ts";
-import { billCycle, planCycleForContract } from "../subscriptions/cycle-charges.ts";
+import { billCycle, findStripeInvoiceTarget } from "../subscriptions/cycle-charges.ts";
 import { claimMitCycle } from "../subscriptions/mit-scheduler.ts";
 import { baseGovernance } from "./base.ts";
 import { paramsDigest } from "./canonical.ts";
@@ -1435,22 +1435,92 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       .select()
       .from(subscriptionContracts)
       .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, stripeContractId)));
-    const planned = await planCycleForContract(t.db, orgId, stripeContract!, null, clock);
-    assert.deepEqual(planned, { kind: "pay", index: 0, invoiceId: "in_unpaid_retry_1" });
+    const foundStripe = await findStripeInvoiceTarget(t.db, orgId, stripeContract!, null, clock);
+    assert.deepEqual(foundStripe, {
+      cycleIndex: 0,
+      target: { invoiceId: "in_unpaid_retry_1", amountMinor: "4999", currency: "CAD" },
+    });
     const stripeRetry = await governed(rt, {
       action: "cm.subscription.billing_attempt_create",
-      params: { contractId: stripeContractId, cycleIndex: planned.index, expectedInvoiceId: planned.invoiceId, idempotencyKey: "sub_retry_1" },
+      params: {
+        contractId: stripeContractId,
+        cycleIndex: foundStripe!.cycleIndex,
+        expectedInvoiceTarget: foundStripe!.target,
+        idempotencyKey: "sub_retry_1",
+      },
       actor: owner,
       idempotencyKey: key(),
     });
     assert.equal(stripeRetry.kind, "executed");
+    // Unpinned Stripe retry (omitting expectedInvoiceTarget) fails closed
     await assert.rejects(
-      billCycle(t.db, undefined, orgId, {
+      governed(rt, {
+        action: "cm.subscription.billing_attempt_create",
+        params: { contractId: stripeContractId, cycleIndex: 0, idempotencyKey: "sub_retry_unpinned" },
+        actor: owner,
+        idempotencyKey: key(),
+      }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
+    );
+    // Live Stripe invoice balance increase (e.g., voided credit note) is rejected with 409 before payInvoice on both fresh pay and claimed-cycle retry
+    let stripePayCalls = 0;
+    const inflatedStripe = {
+      retrieveInvoice: async () => ({
+        id: "in_unpaid_retry_1",
+        status: "open",
+        billing_reason: "subscription_cycle",
+        currency: "cad",
+        amount_due: 10000,
+        amount_remaining: 10000,
+        parent: { subscription_details: { subscription: stripeContract!.stripeSubscriptionId } },
+      }),
+      payInvoice: async () => {
+        stripePayCalls++;
+        return {};
+      },
+    } as unknown as Parameters<typeof billCycle>[1];
+    await assert.rejects(
+      billCycle(t.db, inflatedStripe, orgId, {
+        contractId: stripeContractId,
+        idempotencyKey: "sub_retry_inflated",
+        originTime: null,
+        selector: { index: 0, date: null },
+        expectedInvoiceTarget: foundStripe!.target,
+      }, clock),
+      (e: unknown) => e instanceof WriteError && e.status === 409,
+    );
+    await t.db.insert(subscriptionCycleCharges).values({
+      orgId,
+      id: randomUUID(),
+      contractId: stripeContractId,
+      cycleIndex: 0,
+      billingEngine: "stripe_billing",
+      paymentProvider: "stripe",
+      providerAccountId: stripeAccountId,
+      merchantAccountId: stripeMerchantAccountId,
+      stripeInvoiceId: "in_unpaid_retry_1",
+      providerInvoiceId: "in_unpaid_retry_1",
+      idempotencyKey: "sub_claimed_retry_0",
+      payErrorCode: "card_declined",
+    });
+    await assert.rejects(
+      billCycle(t.db, inflatedStripe, orgId, {
+        contractId: stripeContractId,
+        idempotencyKey: "sub_claimed_retry_inflated",
+        originTime: null,
+        selector: { index: 0, date: null },
+        expectedInvoiceTarget: foundStripe!.target,
+      }, clock),
+      (e: unknown) => e instanceof WriteError && e.status === 409,
+    );
+    assert.equal(stripePayCalls, 0, "payInvoice never called when live Stripe invoice balance drifted from approved terms");
+    await assert.rejects(
+      billCycle(t.db, inflatedStripe, orgId, {
         contractId: stripeContractId,
         idempotencyKey: "sub_retry_mismatch",
         originTime: null,
         selector: { index: 0, date: null },
-        expectedInvoiceId: "in_stale_other_invoice",
+        expectedInvoiceTarget: { invoiceId: "in_stale_other_invoice", amountMinor: "4999", currency: "CAD" },
       }, clock),
       (e: unknown) => e instanceof WriteError && e.status === 409,
     );

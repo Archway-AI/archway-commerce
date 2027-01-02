@@ -31,6 +31,12 @@ import { requireOwner } from "./ownership.ts";
 export type CycleChargeRow = typeof cm.subscriptionCycleCharges.$inferSelect;
 type AttemptRow = typeof cm.subscriptionBillingAttempts.$inferSelect;
 export type CycleSelector = { index?: number | null; date?: string | null };
+export type ExpectedInvoiceTarget = {
+  readonly invoiceId: string;
+  readonly amountMinor: string;
+  readonly currency: string;
+};
+
 export type BillCycleInput = {
   contractId: string;
   idempotencyKey: string;
@@ -40,8 +46,8 @@ export type BillCycleInput = {
   app?: string;
   /** Bind a bulk action to the selected version, date and invoice even if it runs after approval. */
   bulkTarget?: cm.BulkCycleTarget;
-  /** Bind a single-contract Stripe renewal retry to the unpaid invoice quoted before approval. */
-  expectedInvoiceId?: string | null;
+  /** Bind a Stripe renewal retry to the invoice id, balance, and currency approved by governance. */
+  expectedInvoiceTarget?: ExpectedInvoiceTarget | null;
   /** Bind an Archway MIT cycle to the approved snapshot, billing revision, and monetary total. */
   mitTarget?: MitCycleTarget | null;
 };
@@ -156,28 +162,87 @@ async function contractRows(q: Queryable, orgId: string, contractId: string) {
   return { attempts, claims };
 }
 
-/** Plans a Stripe subscription cycle read-only so governance can pin the selected unpaid invoice before approval. */
-export async function planCycleForContract(q: Queryable, orgId: string, c: ContractRow, selector: CycleSelector | null, now = new Date()): Promise<CyclePlan> {
+/** Plans a Stripe subscription cycle read-only and resolves the unpaid invoice target (id, recorded amount, currency) for governance pinning. */
+export async function findStripeInvoiceTarget(
+  q: Queryable,
+  orgId: string,
+  c: ContractRow,
+  selector: CycleSelector | null,
+  now = new Date(),
+): Promise<{ readonly cycleIndex: number; readonly target: ExpectedInvoiceTarget } | null> {
+  if (c.billingEngine !== "stripe_billing") return null;
   const { attempts, claims } = await contractRows(q, orgId, c.id);
-  return planCycle(c, attempts, claims, selector, now);
+  const planned = planCycle(c, attempts, claims, selector, now);
+  let cycleIndex: number;
+  let invoiceId: string | null;
+  if (planned.kind === "pay") {
+    cycleIndex = planned.index;
+    invoiceId = planned.invoiceId;
+  } else if (planned.kind === "claimed" && planned.claim.stripeInvoiceId) {
+    cycleIndex = planned.claim.cycleIndex;
+    invoiceId = planned.claim.stripeInvoiceId;
+  } else {
+    return null;
+  }
+  const latest = [...attempts]
+    .reverse()
+    .find((a) => a.stripeInvoiceId === invoiceId && a.currency.toUpperCase() === c.currency.toUpperCase());
+  if (!latest) return null;
+  return {
+    cycleIndex,
+    target: {
+      invoiceId,
+      amountMinor: latest.amountMinor.toString(),
+      currency: latest.currency.toUpperCase(),
+    },
+  };
 }
 
 const idOf = (ref: string | { id: string } | null | undefined) => (typeof ref === "string" ? ref : ref?.id ?? null);
 
-/** Why Stripe's invoice is not one to pay from here, or null: it must be open, a cycle invoice of this contract's subscription, in its currency. */
-async function notPayable(stripe: StripePort, c: ContractRow, invoiceId: string): Promise<{ status: string | null; why: string | null }> {
+/** Why Stripe's invoice is not one to pay from here, or null: it must be open, a cycle invoice of this contract's subscription, in its currency (and match approved monetary terms when pinned). */
+async function notPayable(
+  stripe: StripePort,
+  c: ContractRow,
+  invoiceId: string,
+  expectedTarget?: ExpectedInvoiceTarget | null,
+): Promise<{ status: string | null; why: string | null; termsChanged?: boolean }> {
   const inv = await stripe.retrieveInvoice(invoiceId, STRIPE_CLIENT_CALL);
   const subscription = idOf(inv.parent?.subscription_details?.subscription) ?? idOf((inv as { subscription?: string | { id: string } | null }).subscription);
+  const invCurrency = (inv.currency ?? "").toUpperCase();
   const why = inv.status !== "open" ? `is ${inv.status ?? "in no state"}, not open`
     : inv.billing_reason !== "subscription_cycle" ? "is not a billing cycle's invoice"
     : subscription !== c.stripeSubscriptionId ? "is not this subscription's"
-    : (inv.currency ?? "").toUpperCase() !== c.currency.toUpperCase() ? `is in ${(inv.currency ?? "").toUpperCase()}, not ${c.currency}` : null;
-  return { status: inv.status ?? null, why };
+    : invCurrency !== c.currency.toUpperCase() ? `is in ${invCurrency}, not ${c.currency}` : null;
+  if (why) return { status: inv.status ?? null, why };
+  if (expectedTarget) {
+    const raw = inv as { amount_remaining?: unknown; amount_due?: unknown };
+    const liveMinor =
+      typeof raw.amount_remaining === "number" && Number.isSafeInteger(raw.amount_remaining) && raw.amount_remaining >= 0
+        ? raw.amount_remaining
+        : typeof raw.amount_due === "number" && Number.isSafeInteger(raw.amount_due) && raw.amount_due >= 0
+          ? raw.amount_due
+          : null;
+    if (
+      invoiceId !== expectedTarget.invoiceId ||
+      invCurrency !== expectedTarget.currency.toUpperCase() ||
+      liveMinor === null ||
+      BigInt(liveMinor).toString() !== expectedTarget.amountMinor
+    ) {
+      return {
+        status: inv.status ?? null,
+        why: `changed from approved monetary terms (${expectedTarget.amountMinor} ${expectedTarget.currency})`,
+        termsChanged: true,
+      };
+    }
+  }
+  return { status: inv.status ?? null, why: null };
 }
 
-/** Refuses unless Stripe holds the invoice open, as a cycle invoice of this contract's subscription, in its currency. A read: it charges nothing. */
-async function checkOpenInvoice(stripe: StripePort, c: ContractRow, invoiceId: string): Promise<void> {
-  const { why } = await notPayable(stripe, c, invoiceId);
+/** Refuses unless Stripe holds the invoice open, as a cycle invoice of this contract's subscription, in its currency (and matching pinned amount/currency). A read: it charges nothing. */
+async function checkOpenInvoice(stripe: StripePort, c: ContractRow, invoiceId: string, expectedTarget?: ExpectedInvoiceTarget | null): Promise<void> {
+  const { why, termsChanged } = await notPayable(stripe, c, invoiceId, expectedTarget);
+  if (termsChanged) throw new WriteError(409, `Stripe's invoice ${invoiceId} ${why}. Request a fresh approval.`);
   if (why) thrown(refuse(["subscriptionContractId"], `Stripe's invoice ${invoiceId} for this billing cycle ${why}: it is not paid from here`, "INVALID"));
 }
 
@@ -222,13 +287,20 @@ async function retryClaimed(tx: Tx, stripe: StripePort, c: ContractRow, claim: C
   const own = all.find((a) => a.key === input.idempotencyKey);
   if (!paid && claim.stripeInvoiceId && last.paySentAt && !last.payErrorCode && !failedSince
     && (last.payUnansweredAt || now.getTime() - last.paySentAt.getTime() > PAY_LOST_MS)) {
+    if (input.expectedInvoiceTarget) {
+      const { status, why, termsChanged } = await notPayable(stripe, c, claim.stripeInvoiceId, input.expectedInvoiceTarget);
+      if (status === "paid") return { shownId: (own ?? last).id, send: null };
+      if (termsChanged) throw new WriteError(409, `Stripe's invoice ${claim.stripeInvoiceId} ${why}. Request a fresh approval.`);
+      if (why) thrown(refuse(["subscriptionContractId"], `Stripe's invoice ${claim.stripeInvoiceId} for this billing cycle ${why}: it is not paid from here`, "INVALID"));
+    }
     await markSent(tx, c.orgId, rowOf(last), now);
     return { shownId: (own ?? last).id, send: { invoiceId: claim.stripeInvoiceId, stripeKey: stripeKeyOf(claim, last), row: rowOf(last), made: false } };
   }
   if (own) return { shownId: own.id, send: null };
   if (paid || !claim.stripeInvoiceId || !(last.payErrorCode || failedSince)) return { shownId: last.id, send: null };
-  const { status, why } = await notPayable(stripe, c, claim.stripeInvoiceId);
+  const { status, why, termsChanged } = await notPayable(stripe, c, claim.stripeInvoiceId, input.expectedInvoiceTarget);
   if (status === "paid") return { shownId: last.id, send: null };
+  if (termsChanged) throw new WriteError(409, `Stripe's invoice ${claim.stripeInvoiceId} ${why}. Request a fresh approval.`);
   if (status === "void") thrown(refuse(["subscriptionContractId"], "Stripe voided this billing cycle's invoice: it is not paid from here", "INVALID"));
   if (why) thrown(refuse(["subscriptionContractId"], `Stripe's invoice ${claim.stripeInvoiceId} for this billing cycle ${why}: it is not paid from here`, "INVALID"));
   const [made] = await tx.insert(r).values({
@@ -340,11 +412,12 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     // Never turn a second bulk submission into a retry of an unanswered payment or a newly outstanding invoice.
     if (target && plan.kind !== "refuse" && (plan.kind === "claimed" || plan.kind === "paid"
       || target.invoiceId !== (plan.kind === "pay" ? plan.invoiceId : null))) throw changed();
-    if (input.expectedInvoiceId != null && plan.kind !== "refuse") {
+    if (input.expectedInvoiceTarget != null && plan.kind !== "refuse") {
+      const expectedId = input.expectedInvoiceTarget.invoiceId;
       const matched =
-        (plan.kind === "pay" && plan.invoiceId === input.expectedInvoiceId) ||
-        (plan.kind === "claimed" && plan.claim.stripeInvoiceId === input.expectedInvoiceId) ||
-        (plan.kind === "paid" && plan.attempt.stripeInvoiceId === input.expectedInvoiceId);
+        (plan.kind === "pay" && plan.invoiceId === expectedId) ||
+        (plan.kind === "claimed" && plan.claim.stripeInvoiceId === expectedId) ||
+        (plan.kind === "paid" && plan.attempt.stripeInvoiceId === expectedId);
       if (!matched) {
         throw new WriteError(409, "The subscription's unpaid invoice changed while this attempt was made. Try again.");
       }
@@ -358,7 +431,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     const [row] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId)));
     if (row?.billingEngine === "archway_mit") {
       requireOwner(input.app, row);
-      if (changedBulkCycle(row, input, now) || input.expectedInvoiceId != null) throw changed();
+      if (changedBulkCycle(row, input, now) || input.expectedInvoiceTarget != null) throw changed();
       if (originTime && originTime < row.createdAt) throw new WriteError(422, "Origin time is before the contract was created");
       return { seen: row, plan: null };
     }
@@ -377,7 +450,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
   }
   requireStripeBilling(stripe);
   if (first.kind === "refuse") thrown(first);
-  if (first.kind === "pay") await checkOpenInvoice(stripe, seen, first.invoiceId);
+  if (first.kind === "pay") await checkOpenInvoice(stripe, seen, first.invoiceId, input.expectedInvoiceTarget);
 
   const made = await withTx(db, async (tx): Promise<{ attemptId: string } | { shownId: string; send: Send | null }> => {
     const [c] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId))).for("update");

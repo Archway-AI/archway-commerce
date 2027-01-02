@@ -824,17 +824,22 @@ async function resolveMoneyImpact(
         typeof params.cycleIndex === "number" && Number.isSafeInteger(params.cycleIndex) && params.cycleIndex >= 0
           ? params.cycleIndex
           : null;
-      const expectedInvoiceId =
-        typeof params.expectedInvoiceId === "string" && params.expectedInvoiceId.trim()
-          ? params.expectedInvoiceId.trim()
-          : null;
+      let invoiceTarget: { invoiceId: string; amountMinor: number; currency: string } | null = null;
+      if (params.expectedInvoiceTarget !== undefined) {
+        if (!isObject(params.expectedInvoiceTarget)) return null;
+        const targetId =
+          typeof params.expectedInvoiceTarget.invoiceId === "string" ? params.expectedInvoiceTarget.invoiceId.trim() : "";
+        const targetAmount = parseNonNegativeSafeInt(params.expectedInvoiceTarget.amountMinor);
+        const targetCurrency = normalizeCurrency(params.expectedInvoiceTarget.currency);
+        if (!targetId || targetAmount === undefined || !targetCurrency) return null;
+        invoiceTarget = { invoiceId: targetId, amountMinor: targetAmount, currency: targetCurrency };
+      }
       const bulkInvoiceId =
         isObject(params.bulkTarget) && typeof params.bulkTarget.invoiceId === "string" && params.bulkTarget.invoiceId.trim()
           ? params.bulkTarget.invoiceId.trim()
           : null;
-      if (expectedInvoiceId && bulkInvoiceId && expectedInvoiceId !== bulkInvoiceId) return null;
-      const pinnedInvoiceId = expectedInvoiceId ?? bulkInvoiceId;
-      if (!contractId || (cycleIndex === null && !pinnedInvoiceId)) return null;
+      if (invoiceTarget && bulkInvoiceId && invoiceTarget.invoiceId !== bulkInvoiceId) return null;
+      if (!contractId || (cycleIndex === null && !invoiceTarget)) return null;
       const [contract] = await db
         .select({
           currency: subscriptionContracts.currency,
@@ -871,7 +876,7 @@ async function resolveMoneyImpact(
           : undefined;
 
       if (charge?.snapshotId) {
-        if (pinnedInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) return null;
+        if (invoiceTarget || bulkInvoiceId) return null;
         const paidPastCycle = charge.claimState === "paid" && cycleIndex !== null && cycleIndex < contract.cyclesBilled;
         let expectedTargetTotal: number | undefined;
         if (!paidPastCycle || params.mitTarget !== undefined) {
@@ -911,18 +916,11 @@ async function resolveMoneyImpact(
         return { amountCents: amount, currency: snapCurrency };
       }
 
-      if (charge && pinnedInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) {
+      // Stripe invoice retries MUST carry expectedInvoiceTarget so billCycle() verifies the live Stripe invoice balance & currency before payment.
+      if (!invoiceTarget || invoiceTarget.currency !== contractCurrency) return null;
+      if (charge && charge.stripeInvoiceId && charge.stripeInvoiceId !== invoiceTarget.invoiceId) {
         return null;
       }
-
-      const attemptFilters = [];
-      if (pinnedInvoiceId) {
-        attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, pinnedInvoiceId));
-      } else if (charge) {
-        attemptFilters.push(eq(subscriptionBillingAttempts.cycleChargeId, charge.id));
-        if (charge.stripeInvoiceId) attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, charge.stripeInvoiceId));
-      }
-      if (attemptFilters.length === 0) return null;
 
       const [attempt] = await db
         .select({
@@ -934,7 +932,7 @@ async function resolveMoneyImpact(
           and(
             eq(subscriptionBillingAttempts.orgId, orgId),
             eq(subscriptionBillingAttempts.contractId, contractId),
-            attemptFilters.length === 1 ? attemptFilters[0]! : or(...attemptFilters),
+            eq(subscriptionBillingAttempts.stripeInvoiceId, invoiceTarget.invoiceId),
           ),
         )
         .orderBy(desc(subscriptionBillingAttempts.attemptedAt), desc(subscriptionBillingAttempts.createdAt))
@@ -942,7 +940,9 @@ async function resolveMoneyImpact(
       if (!attempt) return null;
       const amount = parseNonNegativeSafeInt(attempt.valueText);
       const currency = normalizeCurrency(attempt.currency);
-      return amount !== undefined && currency === contractCurrency ? { amountCents: amount, currency } : null;
+      return amount !== undefined && amount === invoiceTarget.amountMinor && currency === contractCurrency
+        ? { amountCents: amount, currency }
+        : null;
     }
 
     case "cm.payment.reconciliation_resolve": {

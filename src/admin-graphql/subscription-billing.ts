@@ -12,7 +12,7 @@ import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
 import { addInterval } from "../subscriptions/contracts.ts";
 import type { ContractRow } from "../subscriptions/contracts.ts";
-import { planCycleForContract } from "../subscriptions/cycle-charges.ts";
+import { findStripeInvoiceTarget, type ExpectedInvoiceTarget } from "../subscriptions/cycle-charges.ts";
 import { findMitCycleTarget } from "../subscriptions/mit-scheduler.ts";
 import type { MitCycleTarget } from "../subscriptions/mit-scheduler.ts";
 import { cycleNode, cyclesOf, selectNextCycle, selectSkippedCycle } from "../subscriptions/customer-api.ts";
@@ -175,7 +175,7 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
     const matchesLegacyPrior =
       prior !== null &&
       prior.requestDigest === undefined &&
-      prior.expectedInvoiceId === undefined &&
+      prior.expectedInvoiceTarget === undefined &&
       prior.mitTarget === undefined &&
       (prior.originTime ?? null) === (input.originTime ?? null) &&
       (prior.cycleDate ?? null) === (pick?.date ?? null) &&
@@ -194,20 +194,19 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
       params = prior;
     } else {
       let cycleIndex: number | null = pick?.index ?? (c.billingEngine === "archway_mit" ? c.cyclesBilled : null);
-      let expectedInvoiceId: string | undefined;
+      let expectedInvoiceTarget: ExpectedInvoiceTarget | undefined;
       let mitTarget: MitCycleTarget | undefined;
-      if (c.billingEngine === "stripe_billing") {
-        const planned = await planCycleForContract(ctx.db, ctx.orgId, c, selector, new Date());
-        if (planned.kind === "pay") {
-          cycleIndex = planned.index;
-          expectedInvoiceId = planned.invoiceId;
-        } else if (planned.kind === "claimed" && planned.claim.stripeInvoiceId) {
-          cycleIndex = planned.claim.cycleIndex;
-          expectedInvoiceId = planned.claim.stripeInvoiceId;
+      if (ctx.runtime.gov.mode === "action_ledger") {
+        if (c.billingEngine === "stripe_billing") {
+          const found = await findStripeInvoiceTarget(ctx.db, ctx.orgId, c, selector, new Date());
+          if (found) {
+            cycleIndex = found.cycleIndex;
+            expectedInvoiceTarget = found.target;
+          }
+        } else if (c.billingEngine === "archway_mit" && cycleIndex !== null) {
+          const foundTarget = await findMitCycleTarget(ctx.db, ctx.orgId, c, cycleIndex);
+          if (foundTarget) mitTarget = foundTarget;
         }
-      } else if (c.billingEngine === "archway_mit" && cycleIndex !== null && ctx.runtime.gov.mode === "action_ledger") {
-        const foundTarget = await findMitCycleTarget(ctx.db, ctx.orgId, c, cycleIndex);
-        if (foundTarget) mitTarget = foundTarget;
       }
       params = {
         contractId: c.id,
@@ -216,7 +215,7 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
         cycleIndex,
         cycleDate: pick?.date ?? null,
         requestDigest,
-        ...(expectedInvoiceId !== undefined ? { expectedInvoiceId } : {}),
+        ...(expectedInvoiceTarget !== undefined ? { expectedInvoiceTarget } : {}),
         ...(mitTarget !== undefined ? { mitTarget } : {}),
       };
     }
