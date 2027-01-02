@@ -58,6 +58,8 @@ import {
   paypalExternalRefundSnapshotId,
   paypalPostCaptureObservationSnapshotId,
   paypalRequestSnapshotId,
+  readPayPalRefundAttemptInfo,
+  readPayPalRefundCurrentAttempts,
   RECONCILED_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
   RECONCILED_VOID_PENDING_ERROR,
@@ -727,6 +729,11 @@ export async function listPaymentReconciliationItems(
     if (found) pageOpObjects.push(found);
   }
 
+  const paypalRefundDigests = pageOpObjects
+    .filter((op) => op.paymentProvider === "paypal" && op.operation === "refund")
+    .map((op) => op.requestDigest);
+  const paypalRefundAttempts = await readPayPalRefundCurrentAttempts(db, orgId, paypalRefundDigests);
+
   const snapshotIds = new Set<string>();
   const opUuidKeys = new Set<string>();
   const opRemoteIds = new Set<string>();
@@ -737,7 +744,8 @@ export async function listPaymentReconciliationItems(
     if (op.paymentProvider === "braintree") {
       snapshotIds.add(braintreeAmbiguousCandidatesSnapshotId(op.requestDigest));
     } else if (op.paymentProvider === "paypal") {
-      snapshotIds.add(paypalAmbiguousCandidatesSnapshotId(op.requestDigest));
+      const attempt = paypalRefundAttempts.get(op.requestDigest) ?? 1;
+      snapshotIds.add(paypalAmbiguousCandidatesSnapshotId(op.requestDigest, attempt));
       snapshotIds.add(paypalPostCaptureObservationSnapshotId(op.requestDigest));
     }
     if (UUID_RE.test(op.operationKey)) opUuidKeys.add(op.operationKey);
@@ -860,7 +868,7 @@ export async function listPaymentReconciliationItems(
       const candSnap = op.paymentProvider === "braintree"
         ? snapById.get(braintreeAmbiguousCandidatesSnapshotId(op.requestDigest))
         : op.paymentProvider === "paypal"
-          ? snapById.get(paypalAmbiguousCandidatesSnapshotId(op.requestDigest))
+          ? snapById.get(paypalAmbiguousCandidatesSnapshotId(op.requestDigest, paypalRefundAttempts.get(op.requestDigest) ?? 1))
           : undefined;
 
       const linkedRefund = linkedRefundByKey.get(op.operationKey)
@@ -1806,6 +1814,12 @@ async function assertRefundRefUnclaimedInTx(
   }
 }
 
+type VerifiedUnboundRefundOwnership = {
+  refund: Refund;
+  correlationTag: string | null;
+  attempt: number | null;
+};
+
 async function verifyUnboundRefundReferenceOwnership(params: {
   db: Db;
   orgId: string;
@@ -1818,7 +1832,7 @@ async function verifyUnboundRefundReferenceOwnership(params: {
   parentId: string;
   expectedAmount: Amount;
   expectedStatus: "failed" | "succeeded";
-}): Promise<Refund> {
+}): Promise<VerifiedUnboundRefundOwnership> {
   const { db, orgId, route, op, req, gateway, providerReferenceId, captureId, parentId, expectedAmount, expectedStatus } = params;
   const [existingOp, existingRefund, existingTx] = await Promise.all([
     db.select({ key: ops.operationKey }).from(ops).where(and(
@@ -1850,6 +1864,9 @@ async function verifyUnboundRefundReferenceOwnership(params: {
     throw new WriteError(409, "Provider refund reference is already claimed by another operation, refund, or transaction");
   }
 
+  const preAttemptInfo = route.paymentProvider === "paypal"
+    ? await readPayPalRefundAttemptInfo(db, orgId, op.requestDigest)
+    : null;
   const found = await gateway.findOperation(op.operationKey, callOpts);
   if (found.ok && found.value && "status" in found.value) {
     if (found.value.id !== providerReferenceId) {
@@ -1864,14 +1881,36 @@ async function verifyUnboundRefundReferenceOwnership(params: {
         `${route.paymentProvider} refund is ${found.value.status}, cannot ${expectedStatus === "succeeded" ? "confirm" : "mark failed"}`,
       );
     }
-    return found.value;
+    const foundTag = "correlationTag" in found.value && typeof (found.value as { correlationTag?: unknown }).correlationTag === "string"
+      ? ((found.value as { correlationTag: string }).correlationTag.trim() || null)
+      : null;
+    if (route.paymentProvider === "paypal") {
+      const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(db, orgId, op, req, {
+        id: found.value.id,
+        correlationTag: foundTag,
+      });
+      if (!eligibility.ok) {
+        throw new WriteError(409, eligibility.message);
+      }
+      if (preAttemptInfo && eligibility.attempt !== preAttemptInfo.attempt) {
+        throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+      }
+      return { refund: found.value, correlationTag: foundTag, attempt: eligibility.attempt };
+    }
+    return { refund: found.value, correlationTag: foundTag, attempt: null };
   }
   if (!found.ok && found.error.kind === "retryable") {
     throw new WriteError(502, `Could not verify ${route.paymentProvider} refund ownership`);
   }
   if (!found.ok && found.error.kind === "provider" && found.error.reason === "ambiguous_refund") {
+    const ppAttemptInfo = route.paymentProvider === "paypal"
+      ? await readPayPalRefundAttemptInfo(db, orgId, op.requestDigest)
+      : null;
+    if (preAttemptInfo && ppAttemptInfo && ppAttemptInfo.attempt !== preAttemptInfo.attempt) {
+      throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+    }
     const candSnapId = route.paymentProvider === "paypal"
-      ? paypalAmbiguousCandidatesSnapshotId(op.requestDigest)
+      ? paypalAmbiguousCandidatesSnapshotId(op.requestDigest, ppAttemptInfo!.attempt)
       : route.paymentProvider === "braintree"
         ? braintreeAmbiguousCandidatesSnapshotId(op.requestDigest)
         : null;
@@ -1908,8 +1947,12 @@ async function verifyUnboundRefundReferenceOwnership(params: {
       if (!eligibility.ok) {
         throw new WriteError(409, eligibility.message);
       }
+      if (ppAttemptInfo && eligibility.attempt !== ppAttemptInfo.attempt) {
+        throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+      }
+      return { refund: verified, correlationTag: verified.correlationTag, attempt: eligibility.attempt };
     }
-    return verified;
+    return { refund: verified, correlationTag: verified.correlationTag, attempt: null };
   }
   throw new WriteError(
     409,
@@ -1956,8 +1999,13 @@ function revalidateLockedManualAuthorizationOps(params: {
     }
   } else if (dispatchCandidateKey) {
     const lateDispatch = lockedOps.find((row) => row.operationKey === dispatchCandidateKey);
-    if (lateDispatch && lateDispatch.state !== "refused") {
-      throw new WriteError(409, "A new manual authorization dispatch appeared during reconciliation; retry");
+    if (lateDispatch && (mode === "confirm" || lateDispatch.state !== "refused")) {
+      throw new WriteError(
+        409,
+        lateDispatch.state === "refused"
+          ? "Paired manual authorization operation is already refused"
+          : "A new manual authorization dispatch appeared during reconciliation; retry",
+      );
     }
   }
 
@@ -1981,9 +2029,8 @@ function revalidateLockedManualAuthorizationOps(params: {
         mode === "confirm"
         && (row.operation === "order_capture" || row.operation === "order_void")
         && row.state === "confirmed"
-        && priorSibling.state !== "confirmed"
       ) {
-        throw new WriteError(409, "Another manual authorization operation was confirmed on this order during reconciliation");
+        throw new WriteError(409, "Another manual authorization operation is already confirmed on this order");
       }
       if (
         mode === "mark_failed"
@@ -2623,9 +2670,14 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               }
             }
           }
+          if (hasActiveOpLease(op, resolvedAt)) {
+            throw new WriteError(409, "Operation has an active lease; wait for lease expiry before resolving");
+          }
           let refund: Refund;
+          let refundCorrelationTag: string | null = null;
+          let verifiedRefundAttempt: number | null = null;
           if (!op.remoteId && providerReferenceId) {
-            refund = await verifyUnboundRefundReferenceOwnership({
+            const verified = await verifyUnboundRefundReferenceOwnership({
               db,
               orgId,
               route,
@@ -2638,11 +2690,23 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               expectedAmount,
               expectedStatus: "succeeded",
             });
+            refund = verified.refund;
+            refundCorrelationTag = verified.correlationTag;
+            verifiedRefundAttempt = verified.attempt;
           } else {
             const live = await gateway.retrieveRefund(refId, captureId, expectedAmount, callOpts);
             if (!live.ok || !live.value) throw new WriteError(live.ok ? 409 : live.error.kind === "retryable" ? 502 : 409, "Could not verify PayPal refund");
             refund = live.value;
+            refundCorrelationTag = live.value.correlationTag;
             if (refund.status !== "succeeded") throw new WriteError(409, `PayPal refund status is ${refund.status}`);
+            const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(db, orgId, op, req, {
+              id: refund.id,
+              correlationTag: refundCorrelationTag,
+            });
+            if (!eligibility.ok) {
+              throw new WriteError(409, eligibility.message);
+            }
+            verifiedRefundAttempt = eligibility.attempt;
           }
           let body!: ReconciliationResolveResponse;
           await withTx(db, async (tx) => {
@@ -2669,9 +2733,24 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                   : eq(refunds.providerRefundId, refund.id),
               )).orderBy(refunds.id).for("update");
             }
-            await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, { expectedRemoteId: refund.id });
-            await assertRefundRefUnclaimedInTx(tx, orgId, route, op.operationKey, refund.id);
-            await recordPayPalRefundSettlement(tx, route, op, refund, resolvedAt);
+            const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
+              expectedRemoteId: refund.id,
+              expectedAttemptFence: op.attemptFence,
+              rejectActiveLease: true,
+              now: resolvedAt,
+            });
+            const lockedEligibility = await verifyPayPalRefundCandidateForCurrentAttempt(tx, orgId, lockedOp, req, {
+              id: refund.id,
+              correlationTag: refundCorrelationTag,
+            });
+            if (!lockedEligibility.ok) {
+              throw new WriteError(409, lockedEligibility.message);
+            }
+            if (verifiedRefundAttempt !== null && lockedEligibility.attempt !== verifiedRefundAttempt) {
+              throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+            }
+            await assertRefundRefUnclaimedInTx(tx, orgId, route, lockedOp.operationKey, refund.id);
+            await recordPayPalRefundSettlement(tx, route, lockedOp, refund, resolvedAt);
             if (order?.providerPaymentId) {
               if (UUID_RE.test(op.operationKey)) {
                 await tx.update(refunds).set({ providerRefundId: refund.id }).where(and(
@@ -2781,45 +2860,25 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             throw new WriteError(409, "Gateway route does not match target operation");
           }
 
+          if (hasActiveOpLease(op, resolvedAt)) {
+            throw new WriteError(409, "Operation has an active lease; wait for lease expiry before resolving");
+          }
+          if (manualCtx.pairedOp && hasActiveOpLease(manualCtx.pairedOp, resolvedAt)) {
+            throw new WriteError(409, "Paired manual authorization operation has an active lease; wait for lease expiry before confirming");
+          }
+
           const authRef = manualCtx.authorizationRef ?? targetOrderPaymentId;
           const dispatchRef = manualCtx.dispatchRef;
-
-          let verifiedPayment: Payment | null = null;
-          if (route.paymentProvider === "adyen") {
-            const live = await gateway.retrievePayment(targetOrderPaymentId, callOpts);
-            if (!live.ok) {
-              throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
-            }
-            verifiedPayment = live.value;
-          } else if (op.operation === "capture" || op.operation === "void") {
-            if (dispatchRef) {
-              const live = await gateway.retrievePayment(dispatchRef, callOpts);
-              if (!live.ok) {
-                throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
-              }
-              verifiedPayment = live.value;
-            } else {
-              const found = await gateway.findOperation(op.operationKey, callOpts);
-              if (!found.ok) {
-                throw new WriteError(found.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} operation`);
-              }
-              if (found.value && !("status" in found.value)) {
-                verifiedPayment = found.value;
-              } else {
-                const live = await gateway.retrievePayment(authRef, callOpts);
-                if (!live.ok) {
-                  throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
-                }
-                verifiedPayment = live.value;
-              }
-            }
-          } else {
-            const live = await gateway.retrievePayment(authRef, callOpts);
-            if (!live.ok) {
-              throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
-            }
-            verifiedPayment = live.value;
+          const paymentLookupId = route.paymentProvider === "adyen"
+            ? targetOrderPaymentId
+            : (op.operation === "capture" || op.operation === "void")
+              ? (dispatchRef ?? authRef)
+              : authRef;
+          const live = await gateway.retrievePayment(paymentLookupId, callOpts);
+          if (!live.ok) {
+            throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
           }
+          const verifiedPayment: Payment | null = live.value;
 
           if (!verifiedPayment || !verifiedPayment.paymentId) {
             throw new WriteError(409, `Could not verify ${route.paymentProvider} ${op.operation} with provider`);
@@ -4268,6 +4327,16 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       let manualFailCtx: ManualAuthorizationContext | null = null;
       if (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void") {
         manualFailCtx = await loadManualAuthorizationContext(db, orgId, route, op, req, baseOpSpec.family);
+        if (hasActiveOpLease(op, resolvedAt)) {
+          throw new WriteError(409, "Operation has an active lease; wait for lease expiry before resolving");
+        }
+        if (manualFailCtx.pairedOp && hasActiveOpLease(manualFailCtx.pairedOp, resolvedAt)) {
+          throw new WriteError(409, "Paired manual authorization operation has an active lease; wait for lease expiry before marking failed");
+        }
+      }
+      const isPayPalRefund = route.paymentProvider === "paypal" && op.operation === "refund";
+      if (isPayPalRefund && hasActiveOpLease(op, resolvedAt)) {
+        throw new WriteError(409, "Operation has an active lease; wait for lease expiry before resolving");
       }
       const gateway = await resolveGateway(db, deps, route, manualFailCtx?.order?.currency ?? currency);
       if (!gateway) {
@@ -4277,6 +4346,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       let verifiedRefId: string | null = providerReferenceId ?? op.remoteId ?? null;
       let refundAdvisoryScope: string | null = null;
       let discoveredFailedViaFindOp = false;
+      let verifiedPayPalRefundCorrelationTag: string | null = null;
+      let verifiedPayPalRefundAttempt: number | null = null;
       let pairedManualOpKeyToRetire: string | null = null;
       let observedPaymentForManual: Payment | null = null;
 
@@ -4344,8 +4415,10 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               expectedStatus: "failed",
             });
             discoveredFailedViaFindOp = true;
-            verifiedProviderStatus = verified.status;
-            verifiedRefId = verified.id;
+            verifiedProviderStatus = verified.refund.status;
+            verifiedRefId = verified.refund.id;
+            verifiedPayPalRefundCorrelationTag = verified.correlationTag;
+            verifiedPayPalRefundAttempt = verified.attempt;
           } else {
             const verified = await verifyLiveRefund(gateway, route, {
               refId: refIdForCheck,
@@ -4356,10 +4429,24 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             if (!verified || verified.status !== "failed") {
               throw new WriteError(409, `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot mark failed`);
             }
+            if (isPayPalRefund) {
+              const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(db, orgId, op, req, {
+                id: verified.id,
+                correlationTag: verified.correlationTag,
+              });
+              if (!eligibility.ok) {
+                throw new WriteError(409, eligibility.message);
+              }
+              verifiedPayPalRefundCorrelationTag = verified.correlationTag;
+              verifiedPayPalRefundAttempt = eligibility.attempt;
+            }
             verifiedProviderStatus = verified.status;
             verifiedRefId = verified.id;
           }
         } else {
+          const preAttemptInfo = isPayPalRefund
+            ? await readPayPalRefundAttemptInfo(db, orgId, op.requestDigest)
+            : null;
           const found = await gateway.findOperation(op.operationKey, callOpts);
           if (!found.ok) {
             throw new WriteError(
@@ -4378,6 +4465,23 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           }
           if (refIdForCheck && found.value.id !== refIdForCheck) {
             throw new WriteError(409, `${route.paymentProvider} refund reference does not match observed provider refund`);
+          }
+          if (isPayPalRefund) {
+            const foundTag = "correlationTag" in found.value && typeof (found.value as { correlationTag?: unknown }).correlationTag === "string"
+              ? ((found.value as { correlationTag: string }).correlationTag.trim() || null)
+              : null;
+            const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(db, orgId, op, req, {
+              id: found.value.id,
+              correlationTag: foundTag,
+            });
+            if (!eligibility.ok) {
+              throw new WriteError(409, eligibility.message);
+            }
+            if (preAttemptInfo && eligibility.attempt !== preAttemptInfo.attempt) {
+              throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+            }
+            verifiedPayPalRefundCorrelationTag = foundTag;
+            verifiedPayPalRefundAttempt = eligibility.attempt;
           }
           discoveredFailedViaFindOp = true;
           verifiedProviderStatus = found.value.status;
@@ -4644,11 +4748,23 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           {
             expectedRemoteId: preserveExistingRemoteId ? (op.remoteId ?? undefined) : (refId ?? undefined),
             allowRefusedJustDiscovered: discoveredFailedViaFindOp,
-            ...(isManualAuthFail
+            ...(isManualAuthFail || isPayPalRefund
               ? { expectedAttemptFence: op.attemptFence, rejectActiveLease: true, now: resolvedAt }
               : {}),
           },
         );
+        if (isPayPalRefund && refId) {
+          const lockedEligibility = await verifyPayPalRefundCandidateForCurrentAttempt(tx, orgId, lockedOp, req, {
+            id: refId,
+            correlationTag: verifiedPayPalRefundCorrelationTag,
+          });
+          if (!lockedEligibility.ok) {
+            throw new WriteError(409, lockedEligibility.message);
+          }
+          if (verifiedPayPalRefundAttempt !== null && lockedEligibility.attempt !== verifiedPayPalRefundAttempt) {
+            throw new WriteError(409, "PayPal refund attempt changed during reconciliation; retry");
+          }
+        }
         if (isManualAuthFail && manualFailCtx) {
           revalidateLockedManualAuthorizationOps({
             op,
