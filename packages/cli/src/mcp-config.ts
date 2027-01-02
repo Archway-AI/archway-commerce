@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseToolsets } from "./constants.ts";
 
-export const CLIENTS = ["claude-code", "cursor", "claude-desktop", "all"] as const;
+export const CLIENTS = ["claude-code", "cursor", "claude-desktop", "codex", "windsurf", "zed", "all"] as const;
 export type Client = (typeof CLIENTS)[number];
 export const MCP_CONFIG_MODES = ["auto", "repo", "binary"] as const;
 export type McpConfigMode = (typeof MCP_CONFIG_MODES)[number];
@@ -29,6 +29,7 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const MCP_REPO_ENTRYPOINT = ["packages", "mcp", "src", "cli.ts"] as const;
 
 const shellQuote = (word: string) => (/^[A-Za-z0-9_\/.:=@,+%-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
+const tomlString = (value: string) => JSON.stringify(value);
 
 export function detectMcpRepoRoot(startDir: string): string | undefined {
   let current = resolve(startDir);
@@ -82,10 +83,26 @@ export function mcpConfig(o: McpConfigOptions): string {
   if (transport === "http") {
     const endpoint = validateEndpointUrl(o.mcpUrl ?? DEFAULT_MCP_URL, "--mcp-url");
     const needsBearer = !endpoint.isLoopback;
+    const headers = needsBearer ? { Authorization: `Bearer ${HTTP_TOKEN}` } : undefined;
     const serverConfig = needsBearer
-      ? { type: "http", url: endpoint.href, headers: { Authorization: `Bearer ${HTTP_TOKEN}` } }
+      ? { type: "http", url: endpoint.href, headers }
       : { type: "http", url: endpoint.href };
     const json = JSON.stringify({ mcpServers: { [NAME]: serverConfig } }, null, 2);
+    const windsurfJson = JSON.stringify(
+      { mcpServers: { [NAME]: needsBearer ? { serverUrl: endpoint.href, headers } : { serverUrl: endpoint.href } } },
+      null,
+      2,
+    );
+    const zedJson = JSON.stringify(
+      { context_servers: { [NAME]: needsBearer ? { url: endpoint.href, headers } : { url: endpoint.href } } },
+      null,
+      2,
+    );
+    const codexToml = [
+      `[mcp_servers.${NAME}]`,
+      `url = ${tomlString(endpoint.href)}`,
+      ...(needsBearer ? [`bearer_token_env_var = "ARCHWAY_MCP_TOKEN"`] : []),
+    ].join("\n");
     const claudeCode = needsBearer
       ? [
         `claude mcp add --transport http ${NAME} \\`,
@@ -93,13 +110,20 @@ export function mcpConfig(o: McpConfigOptions): string {
         `  ${shellQuote(endpoint.href)}`,
       ].join("\n")
       : `claude mcp add --transport http ${NAME} ${shellQuote(endpoint.href)}`;
-    const snippets: Record<Exclude<Client, "all">, string> = { "claude-code": claudeCode, cursor: json, "claude-desktop": json };
+    const snippets: Record<Exclude<Client, "all">, string> = {
+      "claude-code": claudeCode,
+      cursor: json,
+      "claude-desktop": json,
+      codex: codexToml,
+      windsurf: windsurfJson,
+      zed: zedJson,
+    };
     if (o.client !== "all") return snippets[o.client];
     const startCmd = [command, ...args, "--http", ...(endpoint.port ? ["--port", endpoint.port] : [])].map(shellQuote).join(" ");
     const authNotes = needsBearer
       ? [
-        `# Remote HTTPS endpoint: export ARCHWAY_MCP_TOKEN="your-bearer-token" before running Claude Code.`,
-        `# JSON configs for Cursor and Claude Desktop do NOT expand shell variables; replace "${HTTP_TOKEN}" in JSON with the literal token.`,
+        `# Remote HTTPS endpoint: export ARCHWAY_MCP_TOKEN="your-bearer-token" before running Claude Code or Codex.`,
+        `# JSON configs for Cursor, Claude Desktop, Windsurf, and Zed do NOT expand shell variables; replace "${HTTP_TOKEN}" in JSON with the literal token.`,
       ]
       : [
         `# Loopback HTTP endpoint needs no bearer token; start the MCP server once (or via ./scripts/quickstart.sh --mcp):`,
@@ -118,11 +142,31 @@ export function mcpConfig(o: McpConfigOptions): string {
       "",
       "# Claude Desktop: Settings -> Connectors (add URL) or ~/Library/Application Support/Claude/claude_desktop_config.json (macOS)",
       json,
+      "",
+      "# Codex: ~/.codex/config.toml or .codex/config.toml",
+      codexToml,
+      "",
+      "# Windsurf: ~/.codeium/windsurf/mcp_config.json",
+      windsurfJson,
+      "",
+      "# Zed: ~/.config/zed/settings.json",
+      zedJson,
     ].join("\n");
   }
 
   const env = { ARCHWAY_API_URL: apiEndpoint.href, ARCHWAY_ORG_ID: o.orgId, ARCHWAY_AGENT_KEY: KEY };
   const json = JSON.stringify({ mcpServers: { [NAME]: { command, args, env } } }, null, 2);
+  const zedJson = JSON.stringify({ context_servers: { [NAME]: { command, args, env } } }, null, 2);
+  const codexToml = [
+    `[mcp_servers.${NAME}]`,
+    `command = ${tomlString(command)}`,
+    `args = [${args.map(tomlString).join(", ")}]`,
+    `env_vars = ["ARCHWAY_AGENT_KEY"]`,
+    "",
+    `[mcp_servers.${NAME}.env]`,
+    `ARCHWAY_API_URL = ${tomlString(apiEndpoint.href)}`,
+    `ARCHWAY_ORG_ID = ${tomlString(o.orgId)}`,
+  ].join("\n");
   const claudeCode = [
     `claude mcp add ${NAME} \\`,
     `  --env ARCHWAY_API_URL=${shellQuote(apiEndpoint.href)} \\`,
@@ -130,7 +174,14 @@ export function mcpConfig(o: McpConfigOptions): string {
     `  --env "ARCHWAY_AGENT_KEY=${KEY}" \\`,
     `  -- ${[command, ...args].map(shellQuote).join(" ")}`,
   ].join("\n");
-  const snippets: Record<Exclude<Client, "all">, string> = { "claude-code": claudeCode, cursor: json, "claude-desktop": json };
+  const snippets: Record<Exclude<Client, "all">, string> = {
+    "claude-code": claudeCode,
+    cursor: json,
+    "claude-desktop": json,
+    codex: codexToml,
+    windsurf: json,
+    zed: zedJson,
+  };
   if (o.client !== "all") return snippets[o.client];
   const commandNotes = useRepo
     ? [
@@ -147,7 +198,7 @@ export function mcpConfig(o: McpConfigOptions): string {
     ];
   return [
     `# The agent key: create one as packages/mcp/README.md#quick-start shows, then export ARCHWAY_AGENT_KEY="cmk_...".`,
-    `# Claude Code expands ${KEY} from your shell. Cursor and Claude Desktop JSON configs do NOT expand shell variables — replace "${KEY}" in JSON with your literal cmk_... key.`,
+    `# Claude Code and Codex read ${KEY} from your environment. Cursor, Claude Desktop, Windsurf, and Zed JSON configs do NOT expand shell variables — replace "${KEY}" in JSON with your literal cmk_... key.`,
     ...commandNotes,
     `# Check the setup first: ARCHWAY_API_URL=${shellQuote(apiEndpoint.href)} ARCHWAY_ORG_ID=${o.orgId} ARCHWAY_AGENT_KEY="${KEY}" ${[command, ...args].map(shellQuote).join(" ")} --check`,
     "",
@@ -159,5 +210,14 @@ export function mcpConfig(o: McpConfigOptions): string {
     "",
     "# Claude Desktop: ~/Library/Application Support/Claude/claude_desktop_config.json (macOS)",
     json,
+    "",
+    "# Codex: ~/.codex/config.toml or .codex/config.toml",
+    codexToml,
+    "",
+    "# Windsurf: ~/.codeium/windsurf/mcp_config.json",
+    json,
+    "",
+    "# Zed: ~/.config/zed/settings.json",
+    zedJson,
   ].join("\n");
 }

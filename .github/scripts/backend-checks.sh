@@ -98,6 +98,7 @@ release_gates() {
     scripts/release-smoke.test.ts \
     scripts/tour.test.ts \
     examples/shopify-app-webhook-loop/index.test.ts \
+    examples/storefront-graphql/discounts-and-gift-cards.test.ts \
     examples/storefront-to-refund/index.test.ts \
     examples/shopify-import-rehearsal/index.test.ts
 }

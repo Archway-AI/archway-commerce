@@ -467,6 +467,7 @@ describe("oss hygiene guard: synthetic self-tests", () => {
       { path: "docs/guide.md", text: "Run `doppler run -p proj -c dev -- node src/server.ts`.\n" },
       { path: "docs/edge-cases.md", text: "Verified in (Codex review #4).\n" },
       { path: ".github/workflows/example.yml", text: "# Fixed after Codex review\n" },
+      { path: "packages/cli/src/mcp-config.ts", text: "// Codex P1 finding\n" },
     ];
     const violations = checkOssHygiene([...CLEAN_FILES, ...files], emptyAllowLists(), { skipSelf: false });
     assert.deepEqual(
@@ -477,6 +478,10 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     assert.match(violations.find((v) => v.path === "conformance/COVERAGE.md")?.detail ?? "", /Archway-AI\/archway-shop \(line 1\)/);
     assert.match(violations.find((v) => v.path === "scripts/bench/example.ts")?.detail ?? "", /doppler run \(line 1\)/);
     assert.match(violations.find((v) => v.path === "docs/edge-cases.md")?.detail ?? "", /Codex review tag \(line 1\)/);
+    assert.deepEqual(
+      checkOssHygiene([...CLEAN_FILES, { path: "packages/cli/src/mcp-config.ts", text: 'export const CLIENTS = ["codex"] as const; // ~/.codex/config.toml\n' }], emptyAllowLists(), { skipSelf: false }),
+      [],
+    );
   });
 
   test("parseAllowList requires a reason for each entry and rejects duplicates", () => {

@@ -4,12 +4,14 @@ import { API_VERSION } from "./constants.ts";
 
 export type Check = { name: string; status: "ok" | "warn" | "fail" | "skip"; detail: string };
 export type DoctorOptions = {
-  apiUrl?: string; adminUrl?: string; demo?: boolean; cwd: string; env: NodeJS.ProcessEnv; nodeVersion: string; fetch: typeof fetch; timeoutMs?: number;
+  apiUrl?: string; adminUrl?: string; demo?: boolean; remoteSecurity?: boolean; cwd: string; env: NodeJS.ProcessEnv; nodeVersion: string; fetch: typeof fetch; timeoutMs?: number;
   /** The release this checkout is; read from the repository's package.json when unset, null when there is none. */
   localVersion?: string | null;
 };
 
 export const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 const MODES = [
   { label: "Docker Compose", names: ["POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD"] },
@@ -88,7 +90,13 @@ function origins(o: DoctorOptions, setting: (name: string) => string | undefined
   };
 }
 
-type Probed = Check & { body?: unknown; code?: number; version?: string | null };
+function shouldRunRemoteSecurity(apiUrl: string, force?: boolean): boolean {
+  if (force) return true;
+  const parsed = new URL(apiUrl);
+  return parsed.protocol === "https:" && !LOOPBACK_HOSTS.has(parsed.hostname);
+}
+
+type Probed = Check & { body?: unknown; code?: number; version?: string | null; hsts?: string | null };
 
 async function probe(o: DoctorOptions, name: string, url: string, init: RequestInit = {}, optional = false): Promise<Probed> {
   let res: Response;
@@ -98,10 +106,41 @@ async function probe(o: DoctorOptions, name: string, url: string, init: RequestI
     return { name, status: "fail", detail: `${url} did not answer (${(e as Error).message})` };
   }
   const version = res.headers.get("x-archway-version");
-  if (optional && res.status === 404) return { name, status: "skip", detail: `${url} is not served by this version`, code: 404, version };
-  if (!res.ok) return { name, status: "fail", detail: `${url} answered ${res.status}`, code: res.status, version };
+  const hsts = res.headers.get("strict-transport-security");
+  if (optional && res.status === 404) return { name, status: "skip", detail: `${url} is not served by this version`, code: 404, version, hsts };
+  if (!res.ok) return { name, status: "fail", detail: `${url} answered ${res.status}`, code: res.status, version, hsts };
   const body: unknown = await res.json().catch(() => null);
-  return { name, status: "ok", detail: `${url} answered ${res.status}`, body, code: res.status, version };
+  return { name, status: "ok", detail: `${url} answered ${res.status}`, body, code: res.status, version, hsts };
+}
+
+async function internalCronExposureCheck(o: DoctorOptions, apiUrl: string): Promise<Check> {
+  const name = "remote /internal/cron";
+  const url = `${apiUrl}/internal/cron/reconcile`;
+  let res: Response;
+  try {
+    res = await o.fetch(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs ?? 5_000) });
+  } catch (e) {
+    return { name, status: "fail", detail: `${url} did not answer (${(e as Error).message})` };
+  }
+  if (res.status === 404) {
+    return { name, status: "ok", detail: `${url} returned 404 (internal cron routes are not publicly exposed)` };
+  }
+  if (res.status === 200 || res.status === 401 || res.status === 403) {
+    return { name, status: "fail", detail: `${url} answered ${res.status}; block /internal/* at the edge proxy so internal cron routes return 404 publicly` };
+  }
+  return { name, status: "warn", detail: `${url} answered HTTP ${res.status}; expected 404 for blocked /internal/* routes` };
+}
+
+function hstsHeaderCheck(apiUrl: string, health: Probed): Check {
+  const name = "remote hsts";
+  if (health.status !== "ok") {
+    return { name, status: "skip", detail: "engine /health did not answer; cannot inspect Strict-Transport-Security" };
+  }
+  const hsts = health.hsts?.trim();
+  if (!hsts) {
+    return { name, status: "warn", detail: `${apiUrl}/health omitted Strict-Transport-Security header; enable HSTS at the TLS edge` };
+  }
+  return { name, status: "ok", detail: `Strict-Transport-Security: ${hsts}` };
 }
 
 const ROOT_PACKAGE = "@archway-ai/commerce";
@@ -188,12 +227,14 @@ export async function doctor(o: DoctorOptions): Promise<Check[]> {
   const setting = (name: string) => o.env[name] || dotenv?.get(name);
   const { apiUrl, adminUrl } = origins(o, setting);
   const strip = ({ name, status, detail }: Check): Check => ({ name, status, detail });
-  const [health, ready, playground, admin, storefront] = await Promise.all([
+  const runRemoteSecurity = shouldRunRemoteSecurity(apiUrl, o.remoteSecurity);
+  const [health, ready, playground, admin, storefront, remoteCron] = await Promise.all([
     probe(o, "engine /health", `${apiUrl}/health`),
     probe(o, "engine /ready", `${apiUrl}/ready`, {}, true),
     playgroundCheck(o, apiUrl, setting),
     probe(o, "admin /api/health", `${adminUrl}/api/health`),
     storefrontCheck(o, apiUrl),
+    runRemoteSecurity ? internalCronExposureCheck(o, apiUrl) : Promise.resolve(null),
   ]);
   const playgroundRow: Check = playground
     ? strip(playground)
@@ -201,7 +242,8 @@ export async function doctor(o: DoctorOptions): Promise<Check[]> {
   const version = await engineVersionCheck(o, apiUrl, health, ready, playground);
   const hostNodeOnly = Boolean(dotenv?.has("DATABASE_URL") && !(dotenv.has("POSTGRES_PASSWORD") && dotenv.has("POSTGRES_APP_PASSWORD")));
   const dockerStack = health.status === "ok" && !hostNodeOnly;
-  return [nodeCheck(o.nodeVersion, { demo: o.demo, dockerStack }), ...envChecks(o.cwd, dotenv), strip(health), strip(ready), playgroundRow, version, strip(admin), storefront];
+  const remoteChecks = runRemoteSecurity ? [remoteCron!, hstsHeaderCheck(apiUrl, health)] : [];
+  return [nodeCheck(o.nodeVersion, { demo: o.demo, dockerStack }), ...envChecks(o.cwd, dotenv), strip(health), strip(ready), playgroundRow, version, strip(admin), storefront, ...remoteChecks];
 }
 
 const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", skip: "skip" } as const;

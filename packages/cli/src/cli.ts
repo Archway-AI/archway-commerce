@@ -12,9 +12,9 @@ import type { Target } from "./theme/mapper.ts";
 
 const adaptUsage = "Usage: archway shopify adapt [app-dir] [--api-base-url|--api-url <url>] [--org-id <uuid>] [--output <path>] [--schema <path>]";
 const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <nextjs|hydrogen|astro> [--out <plan-dir>] [--scaffold <scaffold-dir>] [--api-base-url|--api-url <url>] [--org-id <uuid>]";
-const doctorUsage = "Usage: archway doctor [--api-url <url>] [--admin-url <url>] [--demo] [--json]";
+const doctorUsage = "Usage: archway doctor [--api-url <url>] [--admin-url <url>] [--demo] [--remote-security] [--json]";
 const inspectUsage = "Usage: archway app inspect <source> [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]";
-const mcpConfigUsage = "Usage: archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|all] [--mode auto|repo|binary] [--transport stdio|http] [--mcp-url <url>]";
+const mcpConfigUsage = "Usage: archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|codex|windsurf|zed|all] [--mode auto|repo|binary] [--transport stdio|http] [--mcp-url <url>]";
 const reconciliationListUsage = "Usage: archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--provider <name>] [--state <state>] [--limit <1-200>] [--cursor <token>] [--json]";
 const reconciliationResolveUsage = "Usage: archway payments reconciliation resolve [--api-url <url>] [--org-id <uuid>] [--token <key>] --operation-id <id> --resolution <confirm|refund_or_void|bind_candidate|mark_failed> [--provider-reference-id <id>] --reason <text> [--idempotency-key <key>] [--json]";
 const DEMO_ORG_ID = "00000000-0000-4000-8000-000000000001";
@@ -155,11 +155,11 @@ async function adapt(argv: string[], cmd: Command) {
 
 async function doctorCommand(argv: string[], cmd: Command) {
   const { values } = parseArgs({
-    args: argv, options: { "api-url": { type: "string" }, "admin-url": { type: "string" }, demo: { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    args: argv, options: { "api-url": { type: "string" }, "admin-url": { type: "string" }, demo: { type: "boolean" }, "remote-security": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(formatCommandHelp(cmd));
   const checks = await doctor({
-    apiUrl: values["api-url"], adminUrl: values["admin-url"], demo: values.demo, cwd: process.cwd(), env: process.env, nodeVersion: process.version, fetch,
+    apiUrl: values["api-url"], adminUrl: values["admin-url"], demo: values.demo, remoteSecurity: values["remote-security"], cwd: process.cwd(), env: process.env, nodeVersion: process.version, fetch,
   });
   console.log(values.json ? JSON.stringify({ ok: !checks.some((c) => c.status === "fail"), checks }, null, 2) : formatChecks(checks));
   if (checks.some((c) => c.status === "fail")) process.exitCode = 1;
@@ -211,11 +211,11 @@ function mcpConfigCommand(argv: string[], cmd: Command) {
     node: process.execPath,
   });
   console.log(output);
-  if (client === "cursor" || client === "claude-desktop") {
+  if (client === "cursor" || client === "claude-desktop" || client === "windsurf" || client === "zed") {
     if (output.includes("$ARCHWAY_AGENT_KEY")) {
-      console.error('Note: Cursor and Claude Desktop JSON configs do not expand shell variables; replace "$ARCHWAY_AGENT_KEY" with your literal cmk_... agent key.');
+      console.error('Note: Cursor, Claude Desktop, Windsurf, and Zed JSON configs do not expand shell variables; replace "$ARCHWAY_AGENT_KEY" with your literal cmk_... agent key.');
     } else if (output.includes("$ARCHWAY_MCP_TOKEN")) {
-      console.error('Note: Cursor and Claude Desktop JSON configs do not expand shell variables; replace "$ARCHWAY_MCP_TOKEN" with your literal bearer token.');
+      console.error('Note: Cursor, Claude Desktop, Windsurf, and Zed JSON configs do not expand shell variables; replace "$ARCHWAY_MCP_TOKEN" with your literal bearer token.');
     }
   }
 }
@@ -324,8 +324,9 @@ const COMMANDS: Command[] = [
     options: [
       "--api-url    Engine base URL (default: ARCHWAY_API_URL or http://127.0.0.1:4318)",
       "--admin-url  Admin base URL (default: ADMIN_BASE_URL or http://127.0.0.1:3713)",
-      "--demo       Query the seeded demo storefront and allow host Node 22/24 LTS against a running Docker stack",
-      "--json       Print machine-readable JSON check output",
+      "--demo             Query the seeded demo storefront and allow host Node 22/24 LTS against a running Docker stack",
+      "--remote-security  Verify /internal/cron/reconcile returns 404 and inspect HSTS even on loopback URLs (auto-enabled on non-loopback https://)",
+      "--json             Print machine-readable JSON check output",
     ],
     examples: [
       "archway doctor --demo",
@@ -352,12 +353,12 @@ const COMMANDS: Command[] = [
   {
     name: "mcp config",
     usage: mcpConfigUsage,
-    summary: "Generate MCP client setup snippets for Claude Code, Cursor, and Claude Desktop over stdio or Streamable HTTP.",
+    summary: "Generate MCP client setup snippets for Claude Code, Cursor, Claude Desktop, Codex, Windsurf, and Zed over stdio or Streamable HTTP.",
     options: [
       "--api-url    Engine base URL (default: ARCHWAY_API_URL or http://127.0.0.1:4318)",
       `--org-id     Archway shop UUID (default: ARCHWAY_ORG_ID, ARCHWAY_ADMIN_TOKEN_ORG, or ${DEMO_ORG_ID})`,
       "--toolsets   Comma-separated MCP toolsets (default: core)",
-      "--client     Target client: claude-code, cursor, claude-desktop, or all (default: all)",
+      "--client     Target client: claude-code, cursor, claude-desktop, codex, windsurf, zed, or all (default: all)",
       "--mode       Stdio launcher mode: auto, repo, or binary (default: auto)",
       "--transport  MCP transport: stdio or http (default: stdio)",
       `--mcp-url    Streamable HTTP MCP endpoint URL (default: ${DEFAULT_MCP_URL}; implies --transport http)`,
@@ -368,7 +369,7 @@ const COMMANDS: Command[] = [
       `archway mcp config --toolsets catalog,orders --org-id ${DEMO_ORG_ID}`,
     ],
     notes: [
-      'Cursor and Claude Desktop JSON configs do not expand shell variables; replace "$ARCHWAY_AGENT_KEY" (or "$ARCHWAY_MCP_TOKEN") in JSON with the literal key.',
+      'Cursor, Claude Desktop, Windsurf, and Zed JSON configs do not expand shell variables; replace "$ARCHWAY_AGENT_KEY" (or "$ARCHWAY_MCP_TOKEN") in JSON with the literal key.',
     ],
     run: mcpConfigCommand,
   },
