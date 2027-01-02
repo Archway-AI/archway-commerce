@@ -9,8 +9,38 @@
 import type { ActionName } from "./actions.ts";
 import type { Scope } from "./keys.ts";
 
+export type GovernanceMode = "standalone" | "base" | "action_ledger";
 export type Level = 0 | 1 | 2 | 3;
 export type Role = "owner" | "staff" | "agent";
+
+export const ACTION_LEDGER_REF_PREFIX = "al:";
+const ACTION_LEDGER_ACTION_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const ACTION_LEDGER_DIGEST_RE = /^[0-9a-f]{64}$/;
+const ACTION_LEDGER_REF_RE = /^al:([A-Za-z0-9_.-]{1,128}):([0-9a-f]{64})$/;
+
+/**
+ * Encodes an Action Ledger action id and canonical payload SHA-256 into `cm__gov_requests.base_request_id`.
+ * Stored in the erasure-immune reference column (matching `^[A-Za-z0-9_.:-]+$`) so customer privacy
+ * erasure on `cm__gov_receipts.detail` never strips Action Ledger provenance or payload digest binding.
+ */
+export function encodeActionLedgerRef(actionId: string, payloadSha256: string): string {
+  if (!ACTION_LEDGER_ACTION_ID_RE.test(actionId)) {
+    throw new Error("Invalid Action Ledger action id");
+  }
+  if (!ACTION_LEDGER_DIGEST_RE.test(payloadSha256)) {
+    throw new Error("Invalid Action Ledger payloadSha256");
+  }
+  return `${ACTION_LEDGER_REF_PREFIX}${actionId}:${payloadSha256}`;
+}
+
+export function parseActionLedgerRef(ref: string | null | undefined): { readonly actionId: string; readonly payloadSha256: string } | null {
+  if (typeof ref !== "string") return null;
+  const match = ACTION_LEDGER_REF_RE.exec(ref);
+  if (!match) return null;
+  return { actionId: match[1]!, payloadSha256: match[2]! };
+}
+
+export const isActionLedgerRef = (ref: string | null | undefined): boolean => parseActionLedgerRef(ref) !== null;
 
 /** Who is asking. An agent acts for one named person (`onBehalfOf`). `id` is the key row's id and `principalId` the person it stands for (many keys, one person); the shared admin token is the owner `admin-token`. */
 /** `requireApproval`: the caller asked (X-Archway-Approval: required) for a person to approve even what policy lets it do. It only ever adds a step. */
@@ -103,7 +133,7 @@ export class GovernanceError extends Error {
 }
 
 export interface Governance {
-  readonly mode: "standalone" | "base";
+  readonly mode: GovernanceMode;
   /** Would this be allowed? Writes nothing. Never throws: a decider that cannot answer is a `deny` with code `decider_unavailable`. */
   preview(action: string, params: Params, actor: Actor): Promise<Decision>;
   /**

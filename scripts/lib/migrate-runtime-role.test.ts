@@ -42,6 +42,7 @@ type Call = [string, unknown[]];
 const SYSTEM: Record<string, (orgId: string | null) => Call> = {
   reconcile_shop_order: () => ["select org_id from base.cm_reconcile_shop_order() as org_id", []],
   gov_outcome_claim: (orgId) => ["select org_id from base.cm_gov_outcome_claim($1, now(), now() + interval '1 minute', 10, $2)", [randomUUID(), orgId]],
+  gov_outcome_claim_for_mode: (orgId) => ["select org_id from base.cm_gov_outcome_claim_for_mode($1, now(), now() + interval '1 minute', 10, $2, 'action_ledger')", [randomUUID(), orgId]],
   ops_health: (orgId) => ["select checked_at from base.cm_ops_health($1, now(), 15, 15, 5)", [orgId]],
 };
 const systemCalls = (orgId: string | null): [string, Call][] => Object.entries(SYSTEM).map(([fn, call]) => [fn, call(orgId)]);
@@ -72,6 +73,7 @@ async function answersAsBefore(who: string) {
   assert.deepEqual(order, [a.orgId, b.orgId].sort(), `${who}: the hourly reconcile's shop order`);
   for (const orgId of [null, a.orgId]) {
     assert.equal(await code(login(who).query(...SYSTEM.gov_outcome_claim(orgId))), "ok", `${who}: the outcome claim`);
+    assert.equal(await code(login(who).query(...SYSTEM.gov_outcome_claim_for_mode(orgId))), "ok", `${who}: the mode outcome claim`);
     assert.equal((await login(who).query(...SYSTEM.ops_health(orgId))).rows.length, 1, `${who}: the health counts`);
   }
 }

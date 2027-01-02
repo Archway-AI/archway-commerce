@@ -22,6 +22,7 @@ GRANT EXECUTE ON FUNCTION
   base.cm_ledger_total_minor(bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint),
   base.cm_reconcile_shop_order(),
   base.cm_gov_outcome_claim(uuid, timestamptz, timestamptz, bigint, uuid),
+  base.cm_gov_outcome_claim_for_mode(uuid, timestamptz, timestamptz, bigint, uuid, text),
   base.cm_ops_health(uuid, timestamptz, integer, integer, integer)
 TO :"app_role";
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON base.cm__order_money_entries_v, base.cm__finance_payouts_v,

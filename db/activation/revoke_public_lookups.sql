@@ -21,6 +21,7 @@ DECLARE
     'base.cm_preorg_shipping_account_org(text, text, text)',
     'base.cm_reconcile_shop_order()',
     'base.cm_gov_outcome_claim(uuid, timestamptz, timestamptz, bigint, uuid)',
+    'base.cm_gov_outcome_claim_for_mode(uuid, timestamptz, timestamptz, bigint, uuid, text)',
     'base.cm_ops_health(uuid, timestamptz, integer, integer, integer)'
   ]::regprocedure[];
   affected text;

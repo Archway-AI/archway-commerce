@@ -5,18 +5,19 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { API_VERSION } from "./constants.ts";
-import { compareVersions, doctor, PREBUILT_REMEDIATION } from "./doctor.ts";
+import { compareVersions, doctor, parseHstsMaxAge, PREBUILT_REMEDIATION, REMOTE_CRON_PROBE_PATH } from "./doctor.ts";
 import type { DoctorOptions } from "./doctor.ts";
 
 const ENGINE = "http://127.0.0.1:4318";
+const REMOTE_ENGINE = "https://commerce.example.com";
 const html = () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } });
 const missing = () => new Response("", { status: 404 });
-const current = (version = "0.1.0-beta.8"): Record<string, () => Response> => ({
-  [`${ENGINE}/health`]: () => Response.json({ ok: true }),
-  [`${ENGINE}/ready`]: () => Response.json({ ok: true }, { headers: { "x-archway-version": version } }),
-  [`${ENGINE}/playground`]: html,
-  [`${ENGINE}/.well-known/ucp`]: missing,
-  [`${ENGINE}/`]: () => Response.json({ service: "archway-commerce", version, apiVersion: API_VERSION }, { headers: { "x-archway-version": version } }),
+const current = (version = "0.1.0-beta.8", origin = ENGINE, healthHeaders: Record<string, string> = {}): Record<string, () => Response> => ({
+  [`${origin}/health`]: () => Response.json({ ok: true }, { headers: healthHeaders }),
+  [`${origin}/ready`]: () => Response.json({ ok: true }, { headers: { "x-archway-version": version } }),
+  [`${origin}/playground`]: html,
+  [`${origin}/.well-known/ucp`]: missing,
+  [`${origin}/`]: () => Response.json({ service: "archway-commerce", version, apiVersion: API_VERSION }, { headers: { "x-archway-version": version } }),
   "http://admin.test/api/health": () => Response.json({ ok: true }),
 });
 
@@ -51,6 +52,7 @@ describe("engine / image version", () => {
     assert.equal(check.status, "ok");
     assert.equal(check.detail, `serves /ready, /playground at API ${API_VERSION}; engine 0.1.0-beta.8; checkout 0.1.0-beta.8`);
     assert.ok(!seen.some((u) => u.includes("/.well-known/ucp")), "must not depend on shop-scoped /.well-known/ucp");
+    assert.ok(!seen.some((u) => u.includes(REMOTE_CRON_PROBE_PATH)), "local loopback skips remote security probe");
   });
 
   test("version can be read from X-Archway-Version header on GET /, /ready, or /health independently of JSON body", async (t) => {
@@ -170,5 +172,66 @@ describe("node runtime check under --demo Docker stack vs local source dev", () 
 
     const node20 = await nodeCheckOf(options(t, current(), { demo: true, nodeVersion: "v20.19.0" }));
     assert.equal(node20.status, "fail");
+  });
+});
+
+describe("remote security checks", () => {
+  test("non-loopback https apiUrl probes /internal/cron/reconcile-stripe for 404 and validates HSTS max-age", async (t) => {
+    const checks = await doctor(options(t, {
+      ...current("0.1.0-beta.8", REMOTE_ENGINE, { "strict-transport-security": "max-age=31536000; includeSubDomains" }),
+      [`${REMOTE_ENGINE}${REMOTE_CRON_PROBE_PATH}`]: missing,
+    }, { apiUrl: REMOTE_ENGINE }));
+    const cron = checks.find((c) => c.name === "remote /internal/cron")!;
+    const hsts = checks.find((c) => c.name === "remote hsts")!;
+    assert.equal(cron.status, "ok");
+    assert.match(cron.detail, /\/internal\/cron\/reconcile-stripe returned 404/);
+    assert.equal(hsts.status, "ok");
+    assert.match(hsts.detail, /max-age=31536000/);
+  });
+
+  test("exposed /internal/cron/reconcile-stripe returning 200, 401, or 403 fails; missing, disabled, or malformed HSTS warns", async (t) => {
+    for (const status of [200, 401, 403] as const) {
+      const checks = await doctor(options(t, {
+        ...current("0.1.0-beta.8", REMOTE_ENGINE),
+        [`${REMOTE_ENGINE}${REMOTE_CRON_PROBE_PATH}`]: () => new Response("exposed", { status }),
+      }, { apiUrl: REMOTE_ENGINE }));
+      const cron = checks.find((c) => c.name === "remote /internal/cron")!;
+      const hsts = checks.find((c) => c.name === "remote hsts")!;
+      assert.equal(cron.status, "fail", `status ${status}`);
+      assert.match(cron.detail, new RegExp(`answered ${status}`));
+      assert.equal(hsts.status, "warn");
+      assert.match(hsts.detail, /Strict-Transport-Security/);
+    }
+
+    for (const badHeader of [
+      "max-age=0",
+      "max-age=0; includeSubDomains",
+      "includeSubDomains",
+      "max-age=abc",
+      "max-age=31536000; max-age=60",
+    ]) {
+      const checks = await doctor(options(t, {
+        ...current("0.1.0-beta.8", REMOTE_ENGINE, { "strict-transport-security": badHeader }),
+        [`${REMOTE_ENGINE}${REMOTE_CRON_PROBE_PATH}`]: missing,
+      }, { apiUrl: REMOTE_ENGINE }));
+      const hsts = checks.find((c) => c.name === "remote hsts")!;
+      assert.equal(hsts.status, "warn", badHeader);
+      assert.match(hsts.detail, /invalid or disabled Strict-Transport-Security/);
+    }
+
+    assert.deepEqual(parseHstsMaxAge('max-age="31536000"; includeSubDomains'), { ok: true, maxAge: 31536000 });
+  });
+
+  test("--remote-security enables the checks on loopback, while default loopback skips them cleanly", async (t) => {
+    const localChecks = await doctor(options(t, current()));
+    assert.equal(localChecks.find((c) => c.name === "remote /internal/cron"), undefined);
+    assert.equal(localChecks.find((c) => c.name === "remote hsts"), undefined);
+
+    const explicitChecks = await doctor(options(t, {
+      ...current(),
+      [`${ENGINE}${REMOTE_CRON_PROBE_PATH}`]: missing,
+    }, { remoteSecurity: true }));
+    assert.equal(explicitChecks.find((c) => c.name === "remote /internal/cron")?.status, "ok");
+    assert.equal(explicitChecks.find((c) => c.name === "remote hsts")?.status, "warn");
   });
 });

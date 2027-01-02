@@ -1150,6 +1150,44 @@ END
 $$;
 
 --
+-- Name: cm_gov_outcome_claim_for_mode(uuid, timestamp with time zone, timestamp with time zone, bigint, uuid, text); Type: FUNCTION; Schema: base; Owner: -
+--
+
+CREATE FUNCTION base.cm_gov_outcome_claim_for_mode(p_claim_id uuid, p_now timestamp with time zone, p_leased_until timestamp with time zone, p_limit bigint, p_org_id uuid, p_mode text) RETURNS TABLE(org_id uuid, request_id uuid)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $_$
+  BEGIN
+    IF p_mode IS NULL OR p_mode NOT IN ('base', 'action_ledger') THEN
+      RAISE EXCEPTION 'invalid governance mode: %', coalesce(p_mode, '<null>') USING ERRCODE = '22023';
+    END IF;
+    PERFORM base.cm_require_org_in_scope(p_org_id);
+    PERFORM base.cm_require_all_rows('base.cm__gov_outcome_outbox');
+    PERFORM base.cm_require_all_rows('base.cm__gov_requests');
+    RETURN QUERY
+      UPDATE base.cm__gov_outcome_outbox o SET claim_id = p_claim_id, next_attempt_at = p_leased_until, updated_at = p_now
+      FROM (
+        SELECT d.org_id, d.request_id
+        FROM base.cm__gov_outcome_outbox d
+        JOIN base.cm__gov_requests r ON r.org_id = d.org_id AND r.id = d.request_id
+        WHERE d.state = 'pending'
+          AND d.next_attempt_at <= p_now
+          AND (p_org_id IS NULL OR d.org_id = p_org_id)
+          AND (
+            (p_mode = 'action_ledger' AND r.base_request_id ~ '^al:[A-Za-z0-9_.-]{1,128}:[0-9a-f]{64}$')
+            OR
+            (p_mode = 'base' AND (r.base_request_id IS NULL OR r.base_request_id !~ '^al:[A-Za-z0-9_.-]{1,128}:[0-9a-f]{64}$'))
+          )
+        ORDER BY d.next_attempt_at, d.created_at
+        LIMIT p_limit
+        FOR UPDATE OF d SKIP LOCKED
+      ) due
+      WHERE o.org_id = due.org_id AND o.request_id = due.request_id
+      RETURNING o.org_id, o.request_id;
+  END
+  $_$;
+
+--
 -- Name: cm_gov_request_subjects(); Type: FUNCTION; Schema: base; Owner: -
 --
 

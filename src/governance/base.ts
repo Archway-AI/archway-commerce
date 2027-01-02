@@ -16,11 +16,11 @@
 import { paramsDigest } from "./canonical.ts";
 import { ACTIONS, isAction, isOwnerOnly } from "./actions.ts";
 import { affectedActions } from "./policy.ts";
-import { countRequests, expireDue, findByKey, insertRequest, listRequests, recordDecision, recordDenied, requireRequest } from "./ledger.ts";
+import { countRequests, expireDue, findByKey, insertRequest, isRunnable, listRequests, recordDecision, recordDenied, requireRequest } from "./ledger.ts";
 import { deliverDue, reportOutcome } from "./outcome-outbox.ts";
 import type { SendFailure } from "./outcome-outbox.ts";
 import { orgBound } from "./org-bound.ts";
-import { GovernanceError, principalIdOf } from "./port.ts";
+import { GovernanceError, isActionLedgerRef, principalIdOf } from "./port.ts";
 import type { Actor, Decision, Governance, GovRequest, Level, Outcome, Params } from "./port.ts";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
@@ -150,11 +150,24 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
     }
   }
 
+  function assertNotActionLedgerRequest(request: Pick<GovRequest, "id" | "baseRequestId">): void {
+    if (isActionLedgerRef(request.baseRequestId)) {
+      throw new GovernanceError(
+        409,
+        "not_authorized_by_base",
+        `request ${request.id} was authorized by Action Ledger and cannot be acted on in base mode`,
+      );
+    }
+  }
+
   async function submit(input: { action: string; params: Params; actor: Actor; idempotencyKey: string }): Promise<GovRequest> {
     const { action, params, actor, idempotencyKey } = input;
     const digest = paramsDigest(params);
     const replay = await findByKey(db, actor.orgId, idempotencyKey, action, digest);
-    if (replay) return replay;
+    if (replay) {
+      if (isRunnable(replay.status)) assertNotActionLedgerRequest(replay);
+      return replay;
+    }
     const apart = separately(action, params);
     if (apart) throw new GovernanceError(409, "separate_approvals", apart);
     // A request that asked for a person is never run without one. The preview is a first look, not the guarantee: the hold travels with the request itself
@@ -188,17 +201,20 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
       throw new GovernanceError(409, "approval_hold_unavailable", `Base did not hold ${action} for a person, as it was asked to: Commerce did not run it`);
     }
     const executor = executorOf(r, status, ACTIONS[action].movesMoney);
-    return insertRequest(db, "base", {
+    const inserted = await insertRequest(db, "base", {
       orgId: actor.orgId, action, params, paramsSha256: digest, movesMoney: ACTIONS[action].movesMoney, level: level(r.level), requester: actor, idempotencyKey,
       status, executor, approval: status === "pending" ? null : "policy",
       reason: text(r.reason, "reason"), baseRequestId: text(r.id, "id"), now: now(), askedAt, askedSeq,
     });
+    if (isRunnable(inserted.status)) assertNotActionLedgerRequest(inserted);
+    return inserted;
   }
 
   async function decide(orgId: string, requestId: string, approver: Actor, verdict: "approve" | "reject", note?: string): Promise<GovRequest> {
     if (approver.orgId !== orgId) throw new GovernanceError(403, "approver_wrong_org", "the approver belongs to another org");
     await expireDue(db, orgId, "base", now());
     const current = await requireRequest(db, orgId, requestId);
+    assertNotActionLedgerRequest(current);
     if (current.status !== "pending") throw new GovernanceError(409, current.status === "expired" ? "expired" : "already_decided", `the request is ${current.status}, not pending`);
     const r = await call(cfg, "POST", `/requests/${encodeURIComponent(current.baseRequestId ?? "")}/decide`, { approver: actorWire(approver), verdict, note: note ?? null });
     const status = text(r.status, "status");
@@ -230,7 +246,11 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
   async function get(orgId: string, requestId: string): Promise<GovRequest> {
     await expireDue(db, orgId, "base", now());
     const current = await requireRequest(db, orgId, requestId);
-    if (current.status !== "pending" || !current.baseRequestId) return current;
+    if (isRunnable(current.status)) {
+      assertNotActionLedgerRequest(current);
+      return current;
+    }
+    if (current.status !== "pending" || !current.baseRequestId || isActionLedgerRef(current.baseRequestId)) return current;
     try {
       const r = await call(cfg, "GET", `/requests/${encodeURIComponent(current.baseRequestId)}`);
       const status = r.status;

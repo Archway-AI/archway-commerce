@@ -163,7 +163,7 @@ export function assertSecurityContract(s: Manifest) {
     }
   }
   assert.deepEqual(policyGaps(policies), []);
-  assert.equal(signatures.size, 88);
+  assert.equal(signatures.size, 89);
   const pending = new Map(signatures);
   for (const r of s.routines) {
     const key = `${r.schema}.${r.prokind}.${r.proname}(${r.arguments})`;
@@ -179,5 +179,5 @@ export function assertSecurityContract(s: Manifest) {
     assert.equal(r.app_execute, true, key);
   }
   assert.equal(pending.size, 0);
-  assert.equal(s.routines.filter(r => r.prosecdef).length, 19);
+  assert.equal(s.routines.filter(r => r.prosecdef).length, 20);
 }

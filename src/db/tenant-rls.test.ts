@@ -417,6 +417,7 @@ const restrictedLookups = [
   "base.cm_preorg_stripe_connect_account(text, boolean)",
   "base.cm_preorg_paypal_merchant(text, boolean)",
   "base.cm_preorg_shipping_account_org(text, text, text)",
+  "base.cm_gov_outcome_claim_for_mode(uuid, timestamptz, timestamptz, bigint, uuid, text)",
 ];
 const restrictedCalls = LOOKUP_CALLS.filter(call => restrictedLookups.some(signature => call.includes(signature.split("(")[0])));
 

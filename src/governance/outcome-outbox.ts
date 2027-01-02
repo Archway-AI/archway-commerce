@@ -8,8 +8,8 @@ import { govOutcomeOutbox } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { paramsDigest } from "./canonical.ts";
 import { checkedOutcome, isRunnable, lockOutcomeCustomers, requireRequest, settleLockedRequest, withCustomerLocks } from "./ledger.ts";
-import { GovernanceError, isUnknownOutcome } from "./port.ts";
-import type { DeliveryResult, GovRequest, Outcome } from "./port.ts";
+import { GovernanceError, isActionLedgerRef, isUnknownOutcome } from "./port.ts";
+import type { DeliveryResult, GovernanceMode, GovRequest, Outcome } from "./port.ts";
 
 const BASE_DELAY_MS = 10_000;
 const MAX_DELAY_MS = 15 * 60_000;
@@ -60,7 +60,7 @@ async function takeClaim(tx: Tx, request: GovRequest, key: ReportKey, outcome: O
   return { orgId: key.orgId, requestId: key.requestId, claimId, outcome, attempts, baseRequestId: request.baseRequestId };
 }
 
-async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date, lease: number): Promise<Finished> {
+async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date, lease: number, mode: GovernanceMode = "base"): Promise<Finished> {
   const failure: SendFailure | null = claim.baseRequestId
     ? await send(claim.baseRequestId, claim.outcome).catch((error): SendFailure => ({ kind: "unavailable", code: "send_failed", message: error instanceof Error ? error.message : String(error) }))
     : { kind: "refused", code: "no_base_request", message: "the request has no Base request id" };
@@ -88,7 +88,7 @@ async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date
     }
 
     const settled = !isUnknownOutcome(checked) && isRunnable(request.status)
-      ? await settleLockedRequest(tx, "base", request, checked) : request;
+      ? await settleLockedRequest(tx, mode, request, checked) : request;
     if (!failure || failure.kind === "already_settled") {
       await tx.update(govOutcomeOutbox).set({ ...cleared, state: "delivered", deliveredAt: at, lastError: failure?.code ?? null }).where(key);
       return { request: settled, status: "delivered" };
@@ -103,19 +103,30 @@ async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date
   }, { orgId: claim.orgId }));
 
   if ("claimId" in finished) {
-    const final = await sendClaim(db, finished, send, now, lease);
+    const final = await sendClaim(db, finished, send, now, lease, mode);
     return { request: final.request, status: final.status };
   }
   return finished;
 }
 
-export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, send: Send, now: () => Date, sendTimeoutMs: number): Promise<GovRequest> {
+export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, send: Send, now: () => Date, sendTimeoutMs: number, mode: GovernanceMode = "base"): Promise<GovRequest> {
   const lease = leaseMs(1, sendTimeoutMs);
+  const targetMode: "base" | "action_ledger" = mode === "action_ledger" ? "action_ledger" : "base";
   // The customers' rows first, then the request's, as everywhere (an erasure holds a customer until it commits). What is queued, sent to Base and settled is the outcome after the check that the settle
   // makes (`checkedOutcome`): an erasure that committed before this transaction, or ran while it waited, leaves the status and no body.
   const claim = await withCustomerLocks(outcome, (outcome, lockCustomers) => withTx<ReportClaim | GovRequest>(db, async (tx) => {
     if (lockCustomers) await lockOutcomeCustomers(tx, key.orgId, key.requestId, outcome);
     const current = await requireRequest(tx, key.orgId, key.requestId, true);
+    if (current.baseRequestId !== null) {
+      const originMode: "base" | "action_ledger" = isActionLedgerRef(current.baseRequestId) ? "action_ledger" : "base";
+      if (originMode !== targetMode) {
+        throw new GovernanceError(
+          409,
+          targetMode === "action_ledger" ? "not_authorized_by_action_ledger" : "not_authorized_by_base",
+          `request ${current.id} originated in ${originMode} mode and cannot be reported in ${targetMode} mode`,
+        );
+      }
+    }
     if (current.status === "closed" || (current.executor === "commerce" && (current.status === "executed" || current.status === "failed"))) return current;
     outcome = await checkedOutcome(tx, current, outcome);
     const row = await lockReport(tx, key);
@@ -128,7 +139,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
         await tx.update(govOutcomeOutbox).set({ outcome, attempts: 0, updatedAt: at, createdAt: at }).where(reportKey(key));
         return current;
       }
-      return unknown ? settleLockedRequest(tx, "base", current, outcome) : current;
+      return unknown ? settleLockedRequest(tx, mode, current, outcome) : current;
     }
     if (priorIsFinal && row.state === "refused") {
       if (paramsDigest(row.outcome as Outcome) !== paramsDigest(outcome)) {
@@ -141,7 +152,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
     if (priorIsFinal && row.state === "delivered") return current;
 
     if (unknown) {
-      const marked = await settleLockedRequest(tx, "base", current, outcome);
+      const marked = await settleLockedRequest(tx, mode, current, outcome);
       if (marked.status !== "outcome_unknown") return marked;
     }
     const toSend = priorIsFinal ? row.outcome as Outcome : outcome;
@@ -149,7 +160,7 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
     return takeClaim(tx, current, key, toSend, attempts, at, lease);
   }, { orgId: key.orgId }));
   if (!("claimId" in claim)) return claim;
-  const result = await sendClaim(db, claim, send, now, lease);
+  const result = await sendClaim(db, claim, send, now, lease, mode);
   if (result.failure) {
     throw result.failure.error ?? new GovernanceError(409, result.failure.code, result.failure.message);
   }
@@ -157,24 +168,30 @@ export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, se
 }
 
 /** `sendTimeoutMs` bounds one send. Claim the batch for long enough to reach its last row. */
-export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { orgId?: string; limit?: number; sendTimeoutMs?: number } = {}): Promise<DeliveryResult> {
+export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { orgId?: string; limit?: number; sendTimeoutMs?: number; mode?: GovernanceMode } = {}): Promise<DeliveryResult> {
   const limit = opts.limit ?? DEFAULT_BATCH;
   const sendTimeoutMs = opts.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
   const now = clock();
   const claimId = randomUUID();
   const leasedUntil = new Date(now.getTime() + leaseMs(MAX_SENDS_PER_CLAIM * limit, sendTimeoutMs));
-  // The claim spans every org, or only `opts.orgId` when one is given (a SECURITY DEFINER function, db/0749_rls_lookups.sql), so row-level
-  // security cannot hide due reports from it; each claimed report is then sent bound to its own org.
+  const targetMode: "base" | "action_ledger" = (opts.mode ?? "base") === "action_ledger" ? "action_ledger" : "base";
+  // The claim spans every org, or only `opts.orgId` when one is given (a SECURITY DEFINER function, db/0947_gov_outcome_claim_mode.sql), filtering
+  // by originating governance mode before applying LIMIT so legacy reports cannot starve current-mode delivery.
   const claimed = await db.execute<ReportKey>(sql`
     select org_id as "orgId", request_id as "requestId"
-    from base.cm_gov_outcome_claim(${claimId}::uuid, ${now}::timestamptz, ${leasedUntil}::timestamptz, ${limit}::bigint, ${opts.orgId ?? null}::uuid)`);
+    from base.cm_gov_outcome_claim_for_mode(${claimId}::uuid, ${now}::timestamptz, ${leasedUntil}::timestamptz, ${limit}::bigint, ${opts.orgId ?? null}::uuid, ${targetMode}::text)`);
   const result: DeliveryResult = { claimed: claimed.rows.length, delivered: 0, retrying: 0, refused: 0 };
 
   for (const key of claimed.rows) {
-    const claim = await withTx(db, async (tx): Promise<ReportClaim | null> => {
+    const claim = await withTx(db, async (tx): Promise<ReportClaim | "wrong_mode" | null> => {
       const request = await requireRequest(tx, key.orgId, key.requestId, true);
       const row = await lockReport(tx, key);
       if (row?.state !== "pending" || row.claimId !== claimId || row.nextAttemptAt <= clock()) return null;
+      const originMode: "base" | "action_ledger" = isActionLedgerRef(request.baseRequestId) ? "action_ledger" : "base";
+      if (originMode !== targetMode) {
+        await tx.update(govOutcomeOutbox).set({ claimId: null, nextAttemptAt: new Date(now.getTime() + 1_000), updatedAt: now }).where(reportKey(key));
+        return "wrong_mode";
+      }
       const outcome = row.outcome as Outcome;
       if (isUnknownOutcome(outcome) && request.status !== "outcome_unknown") {
         await tx.update(govOutcomeOutbox).set({ state: "delivered", claimId: null, deliveredAt: now, lastError: "superseded: the request ended here", updatedAt: now }).where(reportKey(key));
@@ -184,8 +201,12 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
       await tx.update(govOutcomeOutbox).set({ attempts }).where(reportKey(key));
       return { ...key, outcome, attempts, claimId, baseRequestId: request.baseRequestId };
     }, { orgId: key.orgId });
+    if (claim === "wrong_mode") {
+      result.claimed--;
+      continue;
+    }
     if (!claim) continue;
-    const finished = await sendClaim(db, claim, send, clock, leaseMs(1, sendTimeoutMs));
+    const finished = await sendClaim(db, claim, send, clock, leaseMs(1, sendTimeoutMs), opts.mode ?? "base");
     if (finished.status) result[finished.status]++;
   }
   return result;

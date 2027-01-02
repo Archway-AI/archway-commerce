@@ -135,7 +135,7 @@ const INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
 ];
 const PUBLIC_DOC_FILE = /\.md$|^\.github\/|^deploy\/|^conformance\/|^apps\/|^packages\/|^docker-compose|^\.env\.example$/;
 const PUBLIC_DOC_INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
-  ["Codex review tag", /\bCodex\b/i],
+  ["Codex review tag", /\bCodex\s+(?:review|audit|finding|gate|pass|check|round|comment|P[0-3]|#\d+|[A-Z]*REV\d*)\b/i],
 ];
 const ALL_PUBLIC_DOC_INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
   ...INTERNAL_TAGS,

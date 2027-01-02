@@ -20,7 +20,7 @@ import { logger } from "../ops/log.ts";
 import type { ActionName } from "./actions.ts";
 import { GovernanceError } from "./port.ts";
 import { isUnknownOutcome } from "./port.ts";
-import type { Actor, Decision, GovRequest, Level, Outcome, Params, RequestStatus } from "./port.ts";
+import type { Actor, Decision, GovernanceMode, GovRequest, Level, Outcome, Params, RequestStatus } from "./port.ts";
 
 /** Time before Commerce expires its own pending requests. */
 export const PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -35,16 +35,25 @@ export const toRequest = (r: Row): GovRequest => ({
 });
 
 type Receipt = {
-  orgId: string; requestId: string | null; mode: "standalone" | "base"; action: string; event: typeof govReceipts.$inferInsert["event"];
+  orgId: string; requestId: string | null; mode: GovernanceMode; action: string; event: typeof govReceipts.$inferInsert["event"];
   decision?: Decision["decision"]; requester: Pick<Actor, "id" | "display">; approverId?: string | null; note?: string | null; paramsSha256: string; detail?: unknown;
 };
 
 /** Adds one line to the append-only log. Joins the caller's transaction when given one. */
+function receiptDetailWithProvenance(mode: GovernanceMode, detail: unknown): unknown {
+  if (mode !== "action_ledger") return detail ?? null;
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    return { decider: "action_ledger", ...(detail as Record<string, unknown>) };
+  }
+  return detail === undefined || detail === null ? { decider: "action_ledger" } : { decider: "action_ledger", value: detail };
+}
+
 export async function appendReceipt(q: Queryable, r: Receipt): Promise<void> {
+  const dbMode: "standalone" | "base" = r.mode === "standalone" ? "standalone" : "base";
   await q.insert(govReceipts).values({
-    orgId: r.orgId, id: randomUUIDv7(), requestId: r.requestId, mode: r.mode, action: r.action, event: r.event, decision: r.decision ?? null,
+    orgId: r.orgId, id: randomUUIDv7(), requestId: r.requestId, mode: dbMode, action: r.action, event: r.event, decision: r.decision ?? null,
     requesterId: r.requester.id, requesterDisplay: r.requester.display, approverId: r.approverId ?? null, note: r.note ?? null, paramsSha256: r.paramsSha256,
-    detail: r.detail ?? null,
+    detail: receiptDetailWithProvenance(r.mode, r.detail),
   });
 }
 
@@ -84,7 +93,7 @@ export const REMOTE_EXECUTED: Outcome = { ok: true, detail: { executedBy: "base"
 export type NewRequest = {
   orgId: string; action: ActionName; params: Params; paramsSha256: string; movesMoney: boolean; level: Level; requester: Actor; idempotencyKey: string;
   status: "pending" | "approved" | "executed"; executor: "commerce" | "base"; approval: GovRequest["approval"]; approverId?: string | null; reason: string; note?: string | null;
-  baseRequestId?: string | null; now: Date;
+  baseRequestId?: string | null; receiptDetail?: Record<string, unknown>; now: Date;
   /** When Base was asked, before its reply: a Base refund settles the credit the order had then (orders/edit-balance.ts). Defaults to `now`. */
   askedAt?: Date;
   /** Where Base was asked among the order's money writes (baseRefundAskSeq, db/0732): the late-Base rule compares this with the other writes' write_seq. */
@@ -165,7 +174,7 @@ const insertRequestIn = (db: Db, mode: Receipt["mode"], n: NewRequest): Promise<
     const request = toRequest(row);
     await overdrawn?.(request.id);
     await appendReceipt(tx, receiptOf(mode, request, "requested", {
-      decision: n.status === "pending" ? "needs_approval" : "allow", approverId: n.approverId, note: n.note ?? n.reason, detail: { level: n.level, approval: n.approval, executor: n.executor },
+      decision: n.status === "pending" ? "needs_approval" : "allow", approverId: n.approverId, note: n.note ?? n.reason, detail: { level: n.level, approval: n.approval, executor: n.executor, ...(n.receiptDetail ?? {}) },
     }));
     return request;
   }, { orgId: n.orgId });

@@ -4,14 +4,16 @@
 // CAD on the weekly plan at 10 percent off (9.00), two of them (18.00), a shop that ships free. The checkout's own invoice (in_test_1) is cycle 0;
 // Stripe's period ends on NEXT_PERIOD_END (test-support.ts), so cycle 1 is due then. Today (the test clock is the real one) is weeks before that.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, asc, eq } from "drizzle-orm";
 import { createApp as createShopApp, installApp } from "../apps/store.ts";
 import { fakeDeps } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
-import { orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleCharges } from "../db/schema.ts";
+import { govRequests, orders, outbox, sellingPlans, subscriptionBillingAttempts, subscriptionContracts, subscriptionCycleCharges } from "../db/schema.ts";
 import { renderPayload } from "../events/shopify/render.ts";
 import { baseGovernance } from "../governance/base.ts";
+import { paramsDigest } from "../governance/canonical.ts";
 import { FakeBase } from "../governance/fake-base.ts";
 import { createKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -381,6 +383,77 @@ describe("Admin GraphQL: subscriptionBillingAttemptCreate bills a cycle at most 
     assert.notEqual(retry.id, gid);
     assert.deepEqual(w.stripe.payCalls.slice(pays), [{ id: "in_renew_5", key: cycleKey(5) }, { id: "in_renew_5", key: `bill-cycle-${claim.id}-1` }]);
     assert.equal((await contractRow()).cyclesBilled, 5);
+  });
+
+  test("8. legacy pre-upgrade billing attempt request without requestDigest replays cleanly with its original HTTP Idempotency-Key", async () => {
+    const httpKey = "legacy-upgrade-http-key-1";
+    const legacyParams = {
+      contractId,
+      idempotencyKey: "legacy-attempt-key-1",
+      originTime: null,
+      cycleIndex: 0,
+      cycleDate: null,
+    };
+    const [paidCycle0] = await w.t.db
+      .select()
+      .from(subscriptionBillingAttempts)
+      .where(and(eq(subscriptionBillingAttempts.orgId, w.shop.orgId), eq(subscriptionBillingAttempts.status, "success")));
+    assert.ok(paidCycle0);
+    const [existingReq] = await w.t.db
+      .select({ requester: govRequests.requester, requesterId: govRequests.requesterId })
+      .from(govRequests)
+      .where(eq(govRequests.orgId, w.shop.orgId))
+      .limit(1);
+    assert.ok(existingReq);
+    await w.t.db.insert(govRequests).values({
+      orgId: w.shop.orgId,
+      id: randomUUID(),
+      action: "cm.subscription.billing_attempt_create",
+      params: legacyParams,
+      paramsSha256: paramsDigest(legacyParams),
+      movesMoney: true,
+      level: 2,
+      requester: existingReq.requester,
+      requesterId: existingReq.requesterId,
+      idempotencyKey: httpKey,
+      status: "executed",
+      executor: "commerce",
+      approval: "policy",
+      reason: "legacy pre-upgrade request",
+      outcome: { ok: true, detail: { status: 200, body: { attemptId: paidCycle0.id } } },
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+
+    const postWithKey = (variables: Json) =>
+      w.app.request("/admin/api/2026-10/graphql.json", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-shopify-access-token": ADMIN_TOKEN,
+          "idempotency-key": httpKey,
+        },
+        body: JSON.stringify({ query: CREATE, variables }),
+      });
+
+    // Exact legacy caller replay succeeds without idempotency_conflict
+    const okRes = await postWithKey({
+      id: contractGid,
+      input: { idempotencyKey: "legacy-attempt-key-1", billingCycleSelector: { index: 0 } },
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as { data?: { subscriptionBillingAttemptCreate: { subscriptionBillingAttempt: any; userErrors: any[] } } };
+    assert.deepEqual(okBody.data?.subscriptionBillingAttemptCreate.userErrors, []);
+    assert.equal(okBody.data?.subscriptionBillingAttemptCreate.subscriptionBillingAttempt?.ready, true);
+
+    // Different cycleIndex with the same HTTP Idempotency-Key still conflicts
+    const conflictRes = await postWithKey({
+      id: contractGid,
+      input: { idempotencyKey: "legacy-attempt-key-1", billingCycleSelector: { index: 1 } },
+    });
+    assert.equal(conflictRes.status, 200);
+    const conflictBody = (await conflictRes.json()) as { data?: { subscriptionBillingAttemptCreate: { subscriptionBillingAttempt: any; userErrors: { code: string }[] } } };
+    assert.equal(conflictBody.data?.subscriptionBillingAttemptCreate.subscriptionBillingAttempt, null);
+    assert.equal(conflictBody.data?.subscriptionBillingAttemptCreate.userErrors.length, 1);
   });
 
   test("6c. a cancelled contract is terminated: refused, nothing changed", async () => {

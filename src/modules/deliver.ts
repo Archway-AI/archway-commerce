@@ -24,7 +24,7 @@ export function deliverModuleEvents(rt: GovRuntime, orgId: string, deadline = In
 
 async function deliverModuleEventsOnce(rt: GovRuntime, orgId: string, deadline: number) {
   const totals = { examined: 0, delivered: 0, refused: 0, failed: 0 };
-  if (rt.gov.mode === "base") return { ...totals, skipped: true };
+  if (rt.gov.mode !== "standalone") return { ...totals, skipped: true };
   for (const subscription of moduleSubscriptions) {
     if (Date.now() >= deadline) break;
     const { module, name, topic, action } = subscription;
@@ -89,7 +89,7 @@ export function moduleCronRoutes(runtime: GovRuntime, secret: string | undefined
       const result = attempt.value;
       for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += result[key];
     }
-    return c.json(runtime.gov.mode === "base" ? { ...totals, skipped: true } : totals);
+    return c.json(runtime.gov.mode !== "standalone" ? { ...totals, skipped: true } : totals);
   });
   return app;
 }
