@@ -530,6 +530,56 @@ describe("an empty zero-total placement through the database (step 2A condition 
       type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o5.lineIds.F, qty: 1n }], legs: [], G: 0n,
     }));
     assert.ok("refused" in s5After && s5After.refused.code === "P4_line", json(s5After));
+
+    // Two zero-amount Stripe legs on zero-value returned F, and bank-return (refund_failed) on one of two distinct booked Stripe refund IDs in PG 18.
+    const o6 = await insertOrder(t.pool, { lines: ["F"] });
+    const ret6 = randomUUID();
+    const ref6 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "place", key: "place", lines: [{ line: o6.lineIds.F, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, { type: "return_receive", key: "recv", returnId: ret6, gen: 0, lines: [{ line: o6.lineIds.F, qty: 1n }] }));
+    const s6 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "refund", key: "r1", refundId: ref6, lines: [{ line: o6.lineIds.F, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s6), json(s6));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "release", key: "r1:fail-a", scope: s6.entries[0].group_seq, ref: "pi_a", failedLeg: true,
+    }));
+    const s6Mid = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6.orgId, o6.orderId, {
+      type: "refund", key: "r-mid", refundId: randomUUID(), lines: [{ line: o6.lineIds.F, qty: 1n }], legs: [], G: 0n,
+    }));
+    assert.ok("refused" in s6Mid && s6Mid.refused.code === "P4_line", json(s6Mid));
+
+    const o7 = await insertOrder(t.pool, { lines: ["B"] });
+    const ret7 = randomUUID();
+    const ref7a = randomUUID();
+    const ref7b = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "place", key: "place", lines: [{ line: o7.lineIds.B, qty: 1n, amount: 1000n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, { type: "return_receive", key: "recv", returnId: ret7, gen: 0, lines: [{ line: o7.lineIds.B, qty: 1n }] }));
+    const s7 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund", key: "r1", refundId: ref7a, lines: [{ line: o7.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s7), json(s7));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "book_refund", key: "r1:book-a", scope: s7.entries[0].group_seq, ref: "pi_a", refundId: ref7a, amount: 300n,
+    }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "book_refund", key: "r1:book-b", scope: s7.entries[0].group_seq, ref: "pi_b", refundId: ref7b, amount: 700n,
+    }));
+    const s7Fail = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund_failed", key: "r1:failed-b", refundId: ref7b,
+    }));
+    assert.ok(!("refused" in s7Fail), json(s7Fail));
+    const s7Retry = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o7.orgId, o7.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(), lines: [{ line: o7.lineIds.B, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n,
+    }));
+    assert.ok("refused" in s7Retry && s7Retry.refused.code === "P4_line", json(s7Retry));
   });
 });
 

@@ -481,6 +481,36 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     const ztsBook = append(zeroTwoStripe, { type: "book_refund", key: "r1:book-b", scope: zts.entries![0].group_seq, ref: "pi_b", refundId: "r1", amount: 700n });
     assert.ok(ztsBook.entries!.some((e) => e.kind === "refund" && e.line_id === "F" && e.return_id === "retF" && e.quantity === -1n && e.amount_minor === 0n));
     assert.equal(append(zeroTwoStripe, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Zero-value returned F across two zero-amount Stripe legs: releasing pi_a keeps F locked while pi_b's zero-amount reservation stays open.
+    const twoZeroLegs = newOrder("c5-two-zero-stripe-legs");
+    append(twoZeroLegs, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }] });
+    append(twoZeroLegs, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n });
+    append(twoZeroLegs, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n });
+    append(twoZeroLegs, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const tzl = append(twoZeroLegs, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n });
+    append(twoZeroLegs, { type: "release", key: "r1:fail-a", scope: tzl.entries![0].group_seq, ref: "pi_a", failedLeg: true });
+    assert.equal(append(twoZeroLegs, { type: "refund", key: "r-mid", refundId: "r-mid", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+    const tzlBook = append(twoZeroLegs, { type: "book_refund", key: "r1:book-b", scope: tzl.entries![0].group_seq, ref: "pi_b", refundId: "r1", amount: 0n });
+    assert.ok(tzlBook.entries!.some((e) => e.kind === "refund" && e.line_id === "F" && e.return_id === "retF" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(twoZeroLegs, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }], legs: [], G: 0n }).refused?.code, "P4_line");
+
+    // Two Stripe legs (300 + 700) on 1 returned unit booked under distinct refund IDs: bank return (refund_failed) on the 700 leg transfers the claim to the surviving 300 leg; failing both frees the unit.
+    const bankReturn = newOrder("c5-bank-return-distinct-ids");
+    append(bankReturn, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }] });
+    append(bankReturn, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 300n });
+    append(bankReturn, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 700n });
+    append(bankReturn, { type: "return_receive", key: "recv", returnId: "retB", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const brPlan = append(bankReturn, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 300n }, { tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n });
+    append(bankReturn, { type: "book_refund", key: "r1:book-a", scope: brPlan.entries![0].group_seq, ref: "pi_a", refundId: "ref_a", amount: 300n });
+    append(bankReturn, { type: "book_refund", key: "r1:book-b", scope: brPlan.entries![0].group_seq, ref: "pi_b", refundId: "ref_b", amount: 700n });
+    const brFailB = append(bankReturn, { type: "refund_failed", key: "r1:failed-b", refundId: "ref_b" });
+    assert.ok(brFailB.entries!.some((e) => e.kind === "refund" && e.reverses_seq == null && e.source_id === "ref_a" && e.line_id === "B" && e.return_id === "retB" && e.quantity === -1n && e.amount_minor === 0n));
+    assert.equal(append(bankReturn, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 1n }], legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n }).refused?.code, "P4_line");
+    append(bankReturn, { type: "refund_failed", key: "r1:failed-a", refundId: "ref_a" });
+    assert.equal(append(bankReturn, { type: "refund", key: "r3", refundId: "r3", lines: [{ line: "B", qty: 1n }], legs: [{ tender: "stripe", ref: "pi_b", amount: 700n }], G: 0n }).refused, undefined);
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {
