@@ -1545,4 +1545,75 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
       expect(nav.push).toHaveBeenCalledWith("/orders/ord-1");
     },
   );
+
+  it("High #4 & Medium #5: keeps direct split-tender coordinated refund pending across reload without refundPlans and holds server recovery on unknown/uncounted summaries", async () => {
+    const dialog = await selectBothLegsAndOpenConfirm();
+    const requestId = "req-direct-split-ui";
+    const derivedLeg2Id = derivedRefundLegId(requestId, 1);
+
+    api.calls.length = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1/refunds") {
+        return {
+          ok: true,
+          status: 201,
+          pending: null,
+          error: null,
+          requestId,
+          data: { refund: { id: "re_direct_ui_1", status: "pending", amountMinor: 2500, currency: "USD" } },
+        };
+      }
+      return defaultHandler(path, init);
+    };
+
+    await (dialog.onConfirm as () => Promise<void>)();
+    await settle();
+
+    // Simulate reload where Leg 1 settled, derived split Leg 2 is still pending, and refundPlans is empty.
+    hooks.reset();
+    const halfSettledDirect = [
+      { id: requestId, stripeRefundId: "re_direct_ui_1", status: "succeeded", amountMinor: "1500" },
+      { id: derivedLeg2Id, stripeRefundId: "re_direct_ui_2", status: "pending", amountMinor: "1000" },
+    ];
+    let tree = renderPartial(halfSettledDirect, [], []);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(halfSettledDirect, [], []);
+
+    const returnRowPending = elements(tree).find((el) => el.props["data-testid"] === "refund-leg-receipt-return");
+    expect(elements(returnRowPending).filter((el) => el.type === StatusBadge).map((el) => el.props.label)[0]).toBe("Pending at provider");
+    expect(elements(tree).some((el) => el.props["data-testid"] === "retry-second-leg")).toBe(false);
+
+    // Medium #5: server recovery with summary status="unknown" and NO refundPlans holds as pending_provider.
+    hooks.reset();
+    clearCoordinatedRefundIntent("ord-1");
+    const unknownSummaryApprovals: import("../../src/lib/refund-exec.ts").OrderApprovalRef[] = [
+      {
+        id: "apr-ui-unknown-sum",
+        action: "cm.payment.refund",
+        status: "executed",
+        reason: "Split refund with unknown summary",
+        params: { idOrNumber: "ord-1", amountMinor: 2500 },
+        outcome: {
+          ok: true,
+          summary: {
+            httpStatus: 201,
+            resourceKind: "refund",
+            hasResourceId: true,
+            status: "unknown",
+          },
+        },
+      },
+    ];
+    const singleVisibleRow = [
+      { id: "apr-ui-unknown-sum", stripeRefundId: "re_unk_1", status: "succeeded", amountMinor: "1500" },
+    ];
+    tree = renderPartial(singleVisibleRow, unknownSummaryApprovals, []);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(singleVisibleRow, unknownSummaryApprovals, []);
+
+    expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-pending_provider")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-settled")).toBe(false);
+  });
 });

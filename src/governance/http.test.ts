@@ -999,6 +999,54 @@ describe("governed admin API", () => {
       assert.equal((emptyLegId.outcome as { summary: { hasResourceId?: boolean } }).summary.hasResourceId, false);
       assert.notEqual((emptyLegId.outcome as { summary: { status?: string } }).summary.status, "succeeded");
 
+      // High #7: duplicate refundIds, extra undeclared legs, and contradicting body.status vs refund.status never emit succeeded.
+      const dupDeclaredIds = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1", "r1"],
+            legs: [{ refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "500" }],
+          },
+        },
+      }));
+      assert.equal((dupDeclaredIds.outcome as { summary: { status?: string } }).summary.status, "unknown");
+
+      const extraUndeclaredLeg = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1"],
+            legs: [
+              { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "500" },
+              { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "500" },
+            ],
+          },
+        },
+      }));
+      assert.equal((extraUndeclaredLeg.outcome as { summary: { status?: string } }).summary.status, "unknown");
+
+      const conflictPendingBody = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "r1", status: "succeeded" }, status: "pending" },
+      }));
+      assert.equal((conflictPendingBody.outcome as { summary: { status?: string } }).summary.status, "unknown");
+
+      const conflictFailedBody = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "r1", status: "succeeded" }, status: "failed" },
+      }));
+      assert.equal((conflictFailedBody.outcome as { summary: { status?: string } }).summary.status, "failed");
+
+      const conflictFailedRefund = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "r1", status: "failed" }, status: "succeeded" },
+      }));
+      assert.equal((conflictFailedRefund.outcome as { summary: { status?: string } }).summary.status, "failed");
+
       // Complete matching r1 + r2 succeeded legs -> succeeded with refundLegCount: 2.
       const completeMatching = viewOf(makeRequest("cm.payment.refund", {
         status: 201,
@@ -1107,6 +1155,7 @@ describe("governed admin API", () => {
         body: {
           ok: true,
           operationId: "op_2",
+          operation: "CNRY77x_arbitrary_operation_pii~",
           provider: "CNRY88x_arbitrary_provider_pii~",
           resolution: "confirm",
           state: "confirmed",
@@ -1116,8 +1165,15 @@ describe("governed admin API", () => {
           nextDueAt: null,
         },
       }));
-      assert.equal("provider" in (arbitraryProvider.outcome as { summary: Record<string, unknown> }).summary, false);
-      assert.equal((arbitraryProvider.outcome as { summary: { providerStatus: string } }).summary.providerStatus, "unknown");
+      const arbSummary = (arbitraryProvider.outcome as { summary: Record<string, unknown> }).summary;
+      assert.equal(arbSummary.operation, "unknown");
+      assert.equal(arbSummary.provider, "unknown");
+      assert.equal(arbSummary.providerStatus, "unknown");
+      const redactedArb = redactOutcome(arbitraryProvider.outcome) as { ok: true; summary: Record<string, unknown> };
+      assert.equal(redactedArb.summary.operation, "unknown");
+      assert.equal(redactedArb.summary.provider, "unknown");
+      assert.equal(redactedArb.summary.providerStatus, "unknown");
+      assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY77x"), false);
       assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY88x"), false);
       assert.equal(JSON.stringify(arbitraryProvider.outcome).includes("CNRY99x"), false);
     });
@@ -1209,6 +1265,19 @@ describe("governed admin API", () => {
           status: "paid",
         },
       });
+
+      // High #8: unknown order.financialStatus records "unknown" (surviving redactOutcome) instead of omitting it.
+      const unknownFinancial = viewOf(makeRequest("cm.order.collect_balance", {
+        status: 200,
+        body: {
+          outcome: "paid",
+          schedule: { id: randomUUID(), status: "paid" },
+          order: { id: randomUUID(), status: "open", financialStatus: "CNRY66x_unknown_fin~" },
+        },
+      }));
+      assert.equal((unknownFinancial.outcome as { summary: { financialStatus?: string } }).summary.financialStatus, "unknown");
+      assert.equal((redactOutcome(unknownFinancial.outcome) as { summary: { financialStatus?: string } }).summary.financialStatus, "unknown");
+      assert.equal(JSON.stringify(unknownFinancial.outcome).includes("CNRY66x"), false);
     });
 
     test("sanitizeOutcomeSummary and redactOutcome keep only strictly allowlisted fields and strip all PII and secrets", () => {

@@ -296,13 +296,9 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
     mark_failed: REFUND_MARK_FAILED_STATUSES,
   }),
   refund_poll: Object.freeze({
-    confirm: REFUND_CONFIRM_STATUSES,
-    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
     mark_failed: REFUND_MARK_FAILED_STATUSES,
   }),
   credit: Object.freeze({
-    confirm: REFUND_CONFIRM_STATUSES,
-    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
     mark_failed: REFUND_MARK_FAILED_STATUSES,
   }),
   external_refund: Object.freeze({
@@ -316,17 +312,14 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
   }),
   payment: Object.freeze({
     confirm: PAYMENT_CONFIRM_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: PAYMENT_MARK_FAILED_STATUSES,
   }),
   authorize: Object.freeze({
     confirm: PAYMENT_CONFIRM_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: PAYMENT_MARK_FAILED_STATUSES,
   }),
   chargeMit: Object.freeze({
     confirm: CAPTURE_CONFIRM_STATUSES,
-    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
     mark_failed: PAYMENT_MARK_FAILED_STATUSES,
   }),
 });
@@ -509,14 +502,20 @@ export function reconciliationResponseContradiction(
     return `unknown resolutionStatus=${res.resolutionStatus}`;
   }
 
-  if (res.provider !== undefined) {
-    const normalizedProvider = typeof res.provider === "string" ? res.provider.trim().toLowerCase() : "";
-    if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
-      return `unknown provider=${String(res.provider)}`;
-    }
-    if (resolution === "bind_candidate" && !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)) {
-      return `bind_candidate is only allowed for paypal/braintree, got provider=${res.provider}`;
-    }
+  const normalizedProvider =
+    res.provider === undefined
+      ? null
+      : typeof res.provider === "string"
+        ? res.provider.trim().toLowerCase()
+        : "";
+  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+    return `unknown provider=${String(res.provider)}`;
+  }
+  if (
+    resolution === "bind_candidate" &&
+    (normalizedProvider === null || !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))
+  ) {
+    return `bind_candidate is only allowed for paypal/braintree, got provider=${res.provider ?? "missing"}`;
   }
 
   if (res.operation !== undefined && (typeof res.operation !== "string" || !res.operation.trim())) {
@@ -534,6 +533,12 @@ export function reconciliationResponseContradiction(
     }
     if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation]?.[resolution]) {
       return `resolution=${resolution} is not allowed for operation=${operation}`;
+    }
+    if (
+      normalizedProvider !== null &&
+      !allowedResolutionsFor({ provider: normalizedProvider as ReconciliationProvider, kind: operation }).includes(resolution)
+    ) {
+      return `resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${operation}`;
     }
   }
 

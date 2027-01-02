@@ -399,12 +399,46 @@ describe("MCP write application-response validation", () => {
           legs: [{ refundId: "", provider: "stripe", status: "succeeded", amountMinor: "50" }],
         },
       }],
+      ["High #7: duplicate refundIds", {
+        refund: {
+          id: "r1",
+          status: "succeeded",
+          refundIds: ["r1", "r1"],
+          legs: [{ refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "50" }],
+        },
+      }],
+      ["High #7: extra undeclared leg not in refundIds", {
+        refund: {
+          id: "r1",
+          status: "succeeded",
+          refundIds: ["r1"],
+          legs: [
+            { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "50" },
+            { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "50" },
+          ],
+        },
+      }],
+      ["High #7: contradicting top-level body.status pending vs refund.status succeeded", {
+        refund: { id: "r1", status: "succeeded" },
+        status: "pending",
+      }],
+      ["High #7: contradicting top-level body.status bogus vs refund.status succeeded", {
+        refund: { id: "r1", status: "succeeded" },
+        status: "bogus_status",
+      }],
     ] as const) {
       const tool = toolWith((async () => Response.json(payload, { status: 201 })) as typeof fetch, "cm_payment_refund");
       const res = await tool.run({ ...REFUND, idempotencyKey: `refund-p1-8-${label.replaceAll(/[^a-z0-9]+/gi, "-")}` });
       assert.equal(res.isError, true, label);
       assert.equal(parse(res).outcome, "uncertain", label);
     }
+
+    // High #7: contradicting body.status failed vs refund.status succeeded refuses cleanly.
+    const conflictFailedTop = toolWith((async () =>
+      Response.json({ refund: { id: "r1", status: "succeeded" }, status: "failed" }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const conflictFailedRes = await conflictFailedTop.run({ ...REFUND, idempotencyKey: "refund-conflict-failed" });
+    assert.equal(conflictFailedRes.isError, true);
+    assert.equal(parse(conflictFailedRes).outcome, "refused");
   });
 
   test("reconciliation resolve requires positive ok=true, resolved=true, resolutionStatus=resolved, and null nextDueAt", () => {
@@ -476,6 +510,7 @@ describe("MCP write application-response validation", () => {
       const res = classify({
         ok: true,
         operationId: "op_1",
+        provider: "paypal",
         resolution: "bind_candidate",
         state: "reconciling",
         resolutionStatus,
@@ -491,6 +526,7 @@ describe("MCP write application-response validation", () => {
     const providerFailed = classify({
       ok: true,
       operationId: "op_1",
+      provider: "paypal",
       resolution: "bind_candidate",
       state: "needs_manual_resolution",
       resolutionStatus: "provider_failed",
@@ -922,6 +958,7 @@ describe("MCP write application-response validation", () => {
         const res = classify({
           ok: true,
           operationId: "op_v6",
+          ...(resolution === "bind_candidate" ? { provider: "paypal" } : {}),
           resolution,
           state,
           resolutionStatus: "resolved",
@@ -977,18 +1014,37 @@ describe("MCP write application-response validation", () => {
       ["void mark_failed rejects voided", { operation: "void", resolution: "mark_failed", state: "refused", providerStatus: "voided" }, "uncertain"],
       ["order_void mark_failed rejects cancelled", { operation: "order_void", resolution: "mark_failed", state: "refused", providerStatus: "cancelled" }, "uncertain"],
       ["void mark_failed rejects canceled", { operation: "void", resolution: "mark_failed", state: "refused", providerStatus: "canceled" }, "uncertain"],
-      ["refund confirm allows refunded", { operation: "refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" }, "applied"],
-      ["refund_poll confirm rejects paid", { operation: "refund_poll", resolution: "confirm", state: "confirmed", providerStatus: "paid" }, "uncertain"],
-      ["credit bind_candidate allows settled", { operation: "credit", resolution: "bind_candidate", state: "confirmed", providerStatus: "settled" }, "applied"],
-      ["external_refund mark_failed rejects authorized", { operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "authorized" }, "uncertain"],
-      ["refund mark_failed rejects paid", { operation: "refund", resolution: "mark_failed", state: "refused", providerStatus: "paid" }, "uncertain"],
+      ["refund confirm allows refunded", { provider: "paypal", operation: "refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" }, "applied"],
+      ["refund_poll confirm rejected even on refunded", { provider: "paypal", operation: "refund_poll", resolution: "confirm", state: "confirmed", providerStatus: "refunded" }, "uncertain"],
+      ["refund_poll bind_candidate rejected", { provider: "paypal", operation: "refund_poll", resolution: "bind_candidate", state: "confirmed", providerStatus: "settled" }, "uncertain"],
+      ["refund_poll mark_failed allows failed", { provider: "stripe", operation: "refund_poll", resolution: "mark_failed", state: "refused", providerStatus: "failed" }, "applied"],
+      ["credit confirm rejected", { provider: "paypal", operation: "credit", resolution: "confirm", state: "confirmed", providerStatus: "settled" }, "uncertain"],
+      ["credit bind_candidate rejected", { provider: "paypal", operation: "credit", resolution: "bind_candidate", state: "confirmed", providerStatus: "settled" }, "uncertain"],
+      ["credit mark_failed allows failed", { provider: "paypal", operation: "credit", resolution: "mark_failed", state: "refused", providerStatus: "failed" }, "applied"],
+      ["external_refund mark_failed rejects authorized", { provider: "paypal", operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "authorized" }, "uncertain"],
+      ["external_refund stripe confirm rejected", { provider: "stripe", operation: "external_refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" }, "uncertain"],
+      ["external_refund stripe mark_failed rejected", { provider: "stripe", operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "failed" }, "uncertain"],
+      ["refund stripe confirm rejected", { provider: "stripe", operation: "refund", resolution: "confirm", state: "confirmed", providerStatus: "refunded" }, "uncertain"],
+      ["refund mark_failed rejects paid", { provider: "paypal", operation: "refund", resolution: "mark_failed", state: "refused", providerStatus: "paid" }, "uncertain"],
       ["confirm confirm allows authorized", { operation: "confirm", resolution: "confirm", state: "confirmed", providerStatus: "authorized" }, "applied"],
+      ["confirm refund_or_void allows refunded", { operation: "confirm", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "applied"],
       ["chargeMit confirm rejects authorized", { operation: "chargeMit", resolution: "confirm", state: "confirmed", providerStatus: "authorized" }, "uncertain"],
       ["chargeMit confirm allows paid", { operation: "chargeMit", resolution: "confirm", state: "confirmed", providerStatus: "paid" }, "applied"],
-      ["payment refund_or_void allows refunded", { operation: "payment", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "applied"],
+      ["payment refund_or_void rejected", { operation: "payment", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "uncertain"],
+      ["authorize refund_or_void rejected", { operation: "authorize", resolution: "refund_or_void", state: "refused", providerStatus: "voided" }, "uncertain"],
+      ["chargeMit refund_or_void rejected", { operation: "chargeMit", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }, "uncertain"],
       ["authorize mark_failed rejects authorized", { operation: "authorize", resolution: "mark_failed", state: "refused", providerStatus: "authorized" }, "uncertain"],
       ["payment mark_failed rejects paid", { operation: "payment", resolution: "mark_failed", state: "refused", providerStatus: "paid" }, "uncertain"],
       ["payment mark_failed allows authorization_expired", { operation: "payment", resolution: "mark_failed", state: "refused", providerStatus: "authorization_expired" }, "applied"],
+      // High #8, Medium #9/#10, Low #11: unknown provider, missing provider on bind_candidate, and exact case on wire.
+      ["unknown provider rejected", { provider: "mystery_psp", operation: "confirm", resolution: "confirm", state: "confirmed", providerStatus: "paid" }, "uncertain"],
+      ["provider='unknown' rejected", { provider: "unknown", operation: "confirm", resolution: "confirm", state: "confirmed", providerStatus: "paid" }, "uncertain"],
+      ["operation='unknown' rejected", { provider: "paypal", operation: "unknown", resolution: "confirm", state: "confirmed", providerStatus: "paid" }, "uncertain"],
+      ["bind_candidate without provider rejected", { resolution: "bind_candidate", state: "confirmed", providerStatus: "refunded" }, "uncertain"],
+      ["bind_candidate with stripe rejected", { provider: "stripe", resolution: "bind_candidate", state: "confirmed", providerStatus: "refunded" }, "uncertain"],
+      ["Low #11: uppercase resolution CONFIRM rejected", { provider: "stripe", resolution: "CONFIRM", state: "confirmed", providerStatus: "paid" }, "uncertain"],
+      ["Low #11: uppercase state CONFIRMED rejected", { provider: "stripe", resolution: "confirm", state: "CONFIRMED", providerStatus: "paid" }, "uncertain"],
+      ["Low #11: uppercase resolutionStatus RESOLVED rejected", { provider: "stripe", resolution: "confirm", state: "confirmed", resolutionStatus: "RESOLVED", providerStatus: "paid" }, "uncertain"],
     ];
     for (const [label, fields, expected] of operationChecks) {
       const res = classify({
@@ -1001,6 +1057,30 @@ describe("MCP write application-response validation", () => {
       });
       assert.equal(parse(res).outcome, expected, label);
       assert.equal(res.isError, expected === "applied" ? undefined : true, label);
+    }
+
+    // Medium #9/#10: disallowed (provider, operation) and missing bind_candidate provider ALSO rejected when resolved=false!
+    for (const [label, payload] of [
+      ["resolved=false stripe refund confirm", {
+        ok: true, operationId: "op_unres_1", provider: "stripe", operation: "refund", resolution: "confirm",
+        state: "reconciling", resolutionStatus: "provider_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["resolved=false stripe external_refund mark_failed", {
+        ok: true, operationId: "op_unres_2", provider: "stripe", operation: "external_refund", resolution: "mark_failed",
+        state: "needs_manual_resolution", resolutionStatus: "provider_failed", resolved: false, providerStatus: "failed", nextDueAt: null,
+      }],
+      ["resolved=false bind_candidate missing provider", {
+        ok: true, operationId: "op_unres_3", resolution: "bind_candidate",
+        state: "reconciling", resolutionStatus: "ownership_bound_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["resolved=false unknown provider", {
+        ok: true, operationId: "op_unres_4", provider: "mystery_psp", resolution: "confirm",
+        state: "reconciling", resolutionStatus: "provider_pending", resolved: false, providerStatus: "pending", nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+    ] as const) {
+      const res = classify(payload);
+      assert.equal(res.isError, true, label);
+      assert.equal(parse(res).outcome, "uncertain", label);
     }
   });
 
@@ -1240,6 +1320,7 @@ describe("MCP write application-response validation", () => {
           outcome: {
             ok: true,
             operationId: "op_1",
+            provider: "paypal",
             resolution: "bind_candidate",
             state: "reconciling",
             resolutionStatus: "ownership_bound_pending",
@@ -1769,6 +1850,64 @@ describe("MCP write application-response validation", () => {
       ["real recon P1-10 void mark_failed cancelled (rejected by operation narrowing)", "cm.payment.reconciliation_resolve", {
         status: 200,
         body: { ok: true, operationId: "op_p10_8", operation: "void", resolution: "mark_failed", state: "refused", resolutionStatus: "resolved", resolved: true, providerStatus: "cancelled", nextDueAt: null },
+      }, "uncertain", true],
+      // High #7 through viewOf + redactPersonal: duplicate refundIds, extra undeclared legs, contradicting body.status vs refund.status.
+      ["real refund High #7 duplicate refundIds", "cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r1"], legs: [{ refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "500" }] },
+        },
+      }, "uncertain"],
+      ["real refund High #7 extra undeclared leg", "cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1"],
+            legs: [
+              { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "500" },
+              { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "500" },
+            ],
+          },
+        },
+      }, "uncertain"],
+      ["real refund High #7 contradicting body.status pending vs refund.status succeeded", "cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "r1", status: "succeeded" }, status: "pending" },
+      }, "uncertain"],
+      ["real refund High #7 contradicting body.status failed vs refund.status succeeded", "cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "r1", status: "succeeded" }, status: "failed" },
+      }, "refused"],
+      // High #8 & Medium #9/#10 through viewOf + redactPersonal: unknown operation/provider/financialStatus, missing bind_candidate provider, narrowed operations.
+      ["real recon High #8 unknown operation recorded as unknown and rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_h8_1", operation: "createSession", provider: "paypal", resolution: "confirm", state: "confirmed", resolutionStatus: "resolved", resolved: true, providerStatus: "paid", nextDueAt: null },
+      }, "uncertain", true],
+      ["real recon High #8 unknown provider recorded as unknown and rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_h8_2", operation: "confirm", provider: "mystery_psp", resolution: "confirm", state: "confirmed", resolutionStatus: "resolved", resolved: true, providerStatus: "paid", nextDueAt: null },
+      }, "uncertain", true],
+      ["real recon High #8 bind_candidate with omitted provider rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_h8_3", operation: "refund", resolution: "bind_candidate", state: "confirmed", resolutionStatus: "resolved", resolved: true, providerStatus: "refunded", nextDueAt: null },
+      }, "uncertain", true],
+      ["real collect_balance High #8 unknown order.financialStatus rejected", "cm.order.collect_balance", {
+        status: 200,
+        body: { outcome: "paid", schedule: { id: "sch_h8", status: "paid" }, order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "mystery_fin" } },
+      }, "uncertain"],
+      ["real recon Medium #9/#10 stripe refund confirm rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_m9_1", operation: "refund", provider: "stripe", resolution: "confirm", state: "confirmed", resolutionStatus: "resolved", resolved: true, providerStatus: "refunded", nextDueAt: null },
+      }, "uncertain", true],
+      ["real recon Medium #9/#10 payment refund_or_void rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_m9_2", operation: "payment", provider: "paypal", resolution: "refund_or_void", state: "refused", resolutionStatus: "resolved", resolved: true, providerStatus: "refunded", nextDueAt: null },
+      }, "uncertain", true],
+      ["real recon Medium #9/#10 refund_poll confirm rejected", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: { ok: true, operationId: "op_m9_3", operation: "refund_poll", provider: "paypal", resolution: "confirm", state: "confirmed", resolutionStatus: "resolved", resolved: true, providerStatus: "refunded", nextDueAt: null },
       }, "uncertain", true],
     ];
     for (const [label, action, detail, expected, expectedIsError] of realExecutorCases) {

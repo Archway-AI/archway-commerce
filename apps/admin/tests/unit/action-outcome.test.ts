@@ -168,6 +168,36 @@ describe("an answer is done, refused or unknown, and nothing else", () => {
       legs: [leg1Ok, leg2Ok],
     });
     expect(classify(answer(201, settledPayload))).toEqual({ kind: "done" });
+
+    // High #6: multi-ID or mismatched refundIds WITHOUT legs MUST fail closed as incomplete_legs / uncertain (NEVER settled!).
+    for (const missingLegsPayload of [
+      { refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_1", "rf_2"] },
+      { refund: { id: "rf_1", status: "succeeded", refundIds: ["rf_1", "rf_2"] } },
+      { refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_2"] },
+      { refund: { id: "rf_1", status: "succeeded", refundIds: ["rf_2"] } },
+    ]) {
+      expect(inspectRefundPayload(missingLegsPayload), JSON.stringify(missingLegsPayload)).toMatchObject({
+        kind: "uncertain",
+        providerStatus: "incomplete_legs",
+      });
+      const outcome = classify(answer(201, missingLegsPayload));
+      expect(outcome.kind, JSON.stringify(missingLegsPayload)).toBe("unknown");
+      expect(keyAfter(outcome), JSON.stringify(missingLegsPayload)).toBe("keep");
+    }
+
+    // Matching single-ID refundIds without legs stays settled; pending multi-ID without legs stays pending_provider.
+    expect(inspectRefundPayload({ refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_1"] })).toEqual({
+      kind: "settled",
+      refundId: "rf_1",
+      providerStatus: "succeeded",
+      refundIds: ["rf_1"],
+    });
+    expect(inspectRefundPayload({ refund: { id: "rf_1", status: "pending" }, refundIds: ["rf_1", "rf_2"] })).toMatchObject({
+      kind: "pending_provider",
+      refundId: "rf_1",
+      providerStatus: "pending",
+      refundIds: ["rf_1", "rf_2"],
+    });
   });
 });
 
