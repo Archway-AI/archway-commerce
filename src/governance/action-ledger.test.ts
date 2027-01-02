@@ -607,7 +607,14 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "action_mismatch",
     );
 
-    // 5. Missing warrant when warrantSecret is configured
+    // 5. Wrong agentId bound in warrant
+    mock.tamperWarrant = (_token, claims) => signWarrantToken({ ...claims, agentId: "agt_other_agent" }, ACTIVE_SECRET);
+    await assert.rejects(
+      governed(runtime(gov), { action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "agent_id_mismatch",
+    );
+
+    // 6. Missing warrant when warrantSecret is configured
     mock.tamperWarrant = null;
     mock.omitWarrant = true;
     await assert.rejects(
@@ -615,7 +622,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "missing_warrant",
     );
 
-    // 6. Action payloadSha256 mismatch on response envelope
+    // 7. Action payloadSha256 mismatch on response envelope
     mock.omitWarrant = false;
     mock.tamperPayloadSha256 = "0".repeat(64);
     await assert.rejects(
@@ -630,7 +637,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       .select()
       .from(govReceipts)
       .where(and(eq(govReceipts.orgId, orgId), eq(govReceipts.event, "denied")));
-    assert.equal(denials.length, 6);
+    assert.equal(denials.length, 7);
   });
 
   test("(d) pending -> human approval poll -> execute -> complete lifecycle, plus decline and decide() fail-closed", async () => {
@@ -959,6 +966,20 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(replayed.kind, "ended");
     assert.equal(replayed.request.status, "expired");
     assert.deepEqual(ran, []);
+
+    // Also verify remote revocation/denial blocks execution even while cached warrant is unexpired
+    mock.defaultDecision = "auto";
+    const k3 = key();
+    const p3 = productParams();
+    const liveApproved = await gov.submit({ action: "cm.product.create", params: p3, actor: agent, idempotencyKey: k3 });
+    assert.equal(liveApproved.status, "approved");
+    mock.declineInCockpit(liveApproved.baseRequestId!, "wrong_judgment", "Revoked before execution");
+    await assert.rejects(
+      runApproved(rt, orgId, liveApproved.id, owner),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_approved",
+    );
+    assert.equal((await gov.get(orgId, liveApproved.id)).status, "rejected");
+    assert.deepEqual(ran, []);
   });
 
   test("(l) money actions populate trusted amountCents/currency across plan, string, and schedule state, and fail closed when unresolvable", async () => {
@@ -1023,7 +1044,16 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
     assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
 
-    // 4. Unresolvable money action fails closed before contacting Action Ledger
+    // 4. cm.order.collect_balance without an explicit bound scheduleId fails closed (prevents schedule substitution)
+    const unboundCollect = { idOrNumber: orderId };
+    const unboundPreview = await gov.preview("cm.order.collect_balance", unboundCollect, owner);
+    assert.deepEqual([unboundPreview.decision, unboundPreview.code], ["deny", "money_amount_unavailable"]);
+    await assert.rejects(
+      governed(rt, { action: "cm.order.collect_balance", params: unboundCollect, actor: owner, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
+    );
+
+    // 5. Unresolvable money action fails closed before contacting Action Ledger
     const unresolvedParams = { operationId: "op_missing", resolution: "confirm", reason: "verified" };
     const previewRes = await gov.preview("cm.payment.reconciliation_resolve", unresolvedParams, owner);
     assert.deepEqual([previewRes.decision, previewRes.code], ["deny", "money_amount_unavailable"]);
@@ -1031,7 +1061,25 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
-    assert.equal(mock.proposals.length, 3, "Action Ledger was not called for unresolvable money action");
+    assert.equal(mock.proposals.length, 3, "Action Ledger was not called for unbound or unresolvable money actions");
+  });
+
+  test("(q) preview() honors never-throws contract when money-impact DB lookup fails", async () => {
+    await fresh();
+    const brokenDb = {
+      select() {
+        throw new Error("simulated database connection failure");
+      },
+    } as unknown as typeof t.db;
+    const govWithBrokenDb = actionLedgerGovernance(
+      brokenDb,
+      { url: mock.url, apiKey: API_KEY, warrantSecret: ACTIVE_SECRET, timeoutMs: 1_000 },
+      { now: () => clock },
+    );
+    const decision = await govWithBrokenDb.preview("cm.order.mark_as_paid", { id: randomUUID(), amountMinor: "1000" }, owner);
+    assert.equal(decision.decision, "deny");
+    assert.equal(decision.code, "decider_unavailable");
+    assert.equal(decision.movesMoney, true);
   });
 
   test("(m) owner-only actions refuse agent requesters up front (403 owner_only) while permitting shop owner keys", async () => {

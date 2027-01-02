@@ -31,9 +31,9 @@ The engine validates governance settings once at startup (`src/governance/runtim
 
 ## Offline `war_v1` verification and key rotation
 
-Commerce always requires a non-empty `war_v1` warrant on every approved response and checks its claims, expiry, action binding, and domain-separated RFC 8785 digest `sha256("action_ledger.action_payload.v1" || 0x00 || canonicalJson({ action, target, input, amountCents, currency }))`. When `ACTION_LEDGER_WARRANT_SECRET` is configured, Commerce also checks the HMAC-SHA256 signature offline in constant time against `ACTION_LEDGER_WARRANT_SECRET` and then each entry in `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS`. Missing, tampered, expired, cross-org, wrong-action, or mismatched-digest warrants fail closed with HTTP `403`.
+Commerce always requires a non-empty `war_v1` warrant on every approved response and checks its claims (`orgId`, `agentId`, `actionId`, `action`), expiry, and domain-separated RFC 8785 digest `sha256("action_ledger.action_payload.v1" || 0x00 || canonicalJson({ action, target, input, amountCents, currency }))`. When `ACTION_LEDGER_WARRANT_SECRET` is configured, Commerce also checks the HMAC-SHA256 signature offline in constant time against `ACTION_LEDGER_WARRANT_SECRET` and then each entry in `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS`. Missing, tampered, expired, cross-org, cross-agent, wrong-action, or mismatched-digest warrants fail closed with HTTP `403`.
 
-Money-moving actions (`movesMoney: true`) resolve their minor-unit amount and ISO-4217 currency before calling Action Ledger so spend caps evaluate exact monetary values, and fail closed with `403 money_amount_unavailable` if either value cannot be established.
+Money-moving actions (`movesMoney: true`) resolve their minor-unit amount and ISO-4217 currency before calling Action Ledger so spend caps evaluate exact monetary values, and fail closed with `403 money_amount_unavailable` if either value cannot be established (including `cm.order.collect_balance` without an explicit `scheduleId`).
 
 To rotate warrant signing keys with zero downtime:
 
@@ -46,7 +46,7 @@ To rotate warrant signing keys with zero downtime:
 
 ### Pending approvals and revalidation
 
-When Action Ledger returns `202 pending_approval`, Commerce records a local `pending` request referencing the Action Ledger action ID. Local `POST /approvals/:id/approve` and `POST /approvals/:id/reject` fail closed with `403 decided_in_action_ledger` because human approval authentication belongs to Action Ledger Cockpit and Slack. Calling `GET /approvals/:id` or `POST /approvals/:id/execute` polls `GET /v1/actions/:id`, verifies the issued `war_v1` warrant, and moves the request to `approved`, `rejected`, or `expired`. Runnable unclaimed approvals are revalidated before execution so expired warrants or pre-existing standalone requests cannot execute without fresh Action Ledger authorization.
+When Action Ledger returns `202 pending_approval`, Commerce records a local `pending` request referencing the Action Ledger action ID. Local `POST /approvals/:id/approve` and `POST /approvals/:id/reject` fail closed with `403 decided_in_action_ledger` because human approval authentication belongs to Action Ledger Cockpit and Slack. Calling `GET /approvals/:id` or `POST /approvals/:id/execute` polls `GET /v1/actions/:id`, verifies the issued `war_v1` warrant, and moves the request to `approved`, `rejected`, or `expired`. Runnable unclaimed approvals perform a live `GET /v1/actions/:id` revalidation before execution so revoked/denied actions, expired warrants, or pre-existing standalone requests cannot execute without active Action Ledger authorization.
 
 ### Fail-closed outages
 

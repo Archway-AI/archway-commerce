@@ -14,7 +14,7 @@
 // Fail closed: any transport error, timeout, 401/429/5xx, malformed JSON, digest mismatch, or
 // invalid/expired war_v1 warrant refuses execution and never falls back to standalone rules.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { govReceipts, govRequests, orderEdits, orderEditSessions, orderPaymentSchedules, orders, returns, shippingLabels, shops } from "../db/schema.ts";
@@ -504,34 +504,22 @@ async function resolveMoneyImpact(
   if (action === "cm.order.collect_balance" && (amount === undefined || currency === undefined)) {
     const scheduleId = uuidParam(params, ["scheduleId"]);
     const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
-    if (scheduleId) {
-      const [row] = await db
-        .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
-        .from(orderPaymentSchedules)
-        .where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, scheduleId)))
-        .limit(1);
-      if (row) {
-        amount ??= parseNonNegativeSafeInt(row.valueText);
-        currency ??= normalizeCurrency(row.currency);
-      }
-    } else if (orderId) {
-      const [row] = await db
-        .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
-        .from(orderPaymentSchedules)
-        .where(
-          and(
-            eq(orderPaymentSchedules.orgId, orgId),
-            eq(orderPaymentSchedules.orderId, orderId),
-            inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
-          ),
-        )
-        .orderBy(asc(orderPaymentSchedules.createdAt))
-        .limit(1);
-      if (row) {
-        amount ??= parseNonNegativeSafeInt(row.valueText);
-        currency ??= normalizeCurrency(row.currency);
-      }
-    }
+    if (!scheduleId) return null;
+    const [row] = await db
+      .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
+      .from(orderPaymentSchedules)
+      .where(
+        and(
+          eq(orderPaymentSchedules.orgId, orgId),
+          eq(orderPaymentSchedules.id, scheduleId),
+          ...(orderId ? [eq(orderPaymentSchedules.orderId, orderId)] : []),
+          inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
+        ),
+      )
+      .limit(1);
+    if (!row) return null;
+    amount ??= parseNonNegativeSafeInt(row.valueText);
+    currency ??= normalizeCurrency(row.currency);
   }
 
   if (action === "cm.shipping_label.record_adjustment" && (amount === undefined || currency === undefined)) {
@@ -858,13 +846,15 @@ export function actionLedgerGovernance(
     if (!warrant) {
       throw new GovernanceError(403, "missing_warrant", "Action Ledger approved the action without a war_v1 warrant");
     }
-    const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
+    const expectedOrgId = textField(actionObj.orgId, "action.orgId");
+    const expectedAgentId = textField(actionObj.agentId, "action.agentId");
     const verified = verifyWarrant(warrant, {
       now: now(),
+      expectedOrgId,
+      expectedAgentId,
       expectedActionId: expected.actionId,
       expectedAction: expected.action,
       expectedPayloadSha256: expected.payloadSha256,
-      ...(expectedOrgId ? { expectedOrgId } : {}),
     });
     if (!verified.ok) {
       throw new GovernanceError(403, verified.reason, `Action Ledger warrant verification failed (${verified.reason})`);
@@ -916,8 +906,8 @@ export function actionLedgerGovernance(
   }
 
   /**
-   * Revalidates a runnable, unclaimed `approved` request before execution (on `get()` or `submit()` replay),
-   * ensuring requests created outside Action Ledger or with expired/revoked warrants fail closed.
+   * Revalidates a runnable, unclaimed `approved` request live against Action Ledger before execution
+   * (on `get()` or `submit()` replay), ensuring standalone requests, revocations, or expired warrants fail closed.
    */
   async function revalidateRunnableApproved(current: GovRequest): Promise<GovRequest> {
     const provenance = await loadRequestProvenance(current.orgId, current.id);
@@ -931,26 +921,16 @@ export function actionLedgerGovernance(
     const expectedPayloadSha256 =
       provenance.payloadSha256 ?? actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
 
-    const cached = warrantCache.get(current.baseRequestId);
-    if (cached) {
-      const checked = verifyWarrant(cached, {
-        now: now(),
-        expectedActionId: current.baseRequestId,
-        expectedAction: current.action,
-        expectedPayloadSha256,
-      });
-      if (checked.ok) return current;
-      warrantCache.delete(current.baseRequestId);
-    }
-
     const { json } = await call("GET", `/v1/actions/${encodeURIComponent(current.baseRequestId)}`);
     const actionObj = isObject(json.action) ? json.action : null;
     if (!actionObj) throw unavailable("the action lookup reply had no action object");
     const status = typeof actionObj.status === "string" ? actionObj.status : "";
     if (status === "expired") {
+      warrantCache.delete(current.baseRequestId);
       return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
     }
     if (status === "denied") {
+      warrantCache.delete(current.baseRequestId);
       const { approverId, note } = decisionMetaOf(actionObj);
       return withTx(db, async (tx) => {
         const locked = await requireRequest(tx, current.orgId, current.id, true);
@@ -965,6 +945,7 @@ export function actionLedgerGovernance(
       }, { orgId: current.orgId });
     }
     if (status !== "approved") {
+      warrantCache.delete(current.baseRequestId);
       throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${current.baseRequestId} is ${status || "unknown"}, not approved`);
     }
     try {
@@ -974,6 +955,7 @@ export function actionLedgerGovernance(
         payloadSha256: expectedPayloadSha256,
       });
     } catch (error) {
+      warrantCache.delete(current.baseRequestId);
       if (error instanceof GovernanceError && error.code === "warrant_expired") {
         return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
       }
@@ -989,17 +971,17 @@ export function actionLedgerGovernance(
     }
     const apart = separately(action, params);
     if (apart) return { decision: "deny", reason: apart, level: 0, movesMoney, code: "separate_approvals" };
-    const money = await resolveMoneyImpact(db, actor.orgId, action, params);
-    if (money === null) {
-      return {
-        decision: "deny",
-        reason: `Action Ledger requires a known monetary amount and currency for ${action}`,
-        level: 0,
-        movesMoney,
-        code: "money_amount_unavailable",
-      };
-    }
     try {
+      const money = await resolveMoneyImpact(db, actor.orgId, action, params);
+      if (money === null) {
+        return {
+          decision: "deny",
+          reason: `Action Ledger requires a known monetary amount and currency for ${action}`,
+          level: 0,
+          movesMoney,
+          code: "money_amount_unavailable",
+        };
+      }
       const proposal = buildActionLedgerProposal(action, params, actor, money);
       const expectedDigest = actionPayloadDigest(proposal);
       const { json } = await call("POST", "/v1/actions?dryRun=true", proposal);
@@ -1018,8 +1000,21 @@ export function actionLedgerGovernance(
       if (rawDecision === "deny") return { decision: "deny", reason, level: 0, movesMoney, code: reason.toLowerCase() };
       throw unavailable("the preview reply had an unknown decision");
     } catch (error) {
-      if (!(error instanceof GovernanceError)) throw error;
-      return { decision: "deny", reason: error.message, level: 0, movesMoney, code: error.code };
+      if (error instanceof GovernanceError) {
+        return { decision: "deny", reason: error.message, level: 0, movesMoney, code: error.code };
+      }
+      logger.warn("governance.action_ledger_preview_failed", {
+        orgId: actor.orgId,
+        action,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        decision: "deny",
+        reason: unavailable("money impact lookup failed").message,
+        level: 0,
+        movesMoney,
+        code: "decider_unavailable",
+      };
     }
   }
 
@@ -1253,11 +1248,13 @@ export function actionLedgerGovernance(
       if (status === "approved" || status === "executing") {
         const warrant = typeof json.warrant === "string" && json.warrant.trim() ? json.warrant.trim() : null;
         if (warrant) {
-          const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
+          const expectedOrgId = textField(actionObj.orgId, "action.orgId");
+          const expectedAgentId = textField(actionObj.agentId, "action.agentId");
           const verified = verifyWarrant(warrant, {
             now: now(),
+            expectedOrgId,
+            expectedAgentId,
             expectedActionId: actionId,
-            ...(expectedOrgId ? { expectedOrgId } : {}),
           });
           if (verified.ok) {
             cacheWarrant(actionId, warrant);
