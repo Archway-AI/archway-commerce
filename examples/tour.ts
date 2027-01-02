@@ -5,6 +5,7 @@
 // Pass --refund (or --cleanup) with ARCHWAY_OWNER_KEY to refund the placed demo order back to DEMO-GIFT-CARD-2026 so
 // repeated automated runs do not exhaust the seeded gift card.
 // Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts [--strict] [--refund|--cleanup])
+// Compatible with Node.js 22.18+, 24 LTS, and 26 (or Node.js 22.6-22.17 with --experimental-strip-types); zero npm dependencies.
 
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";

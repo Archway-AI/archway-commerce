@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -835,6 +836,51 @@ describe("examples/tour.ts", () => {
       const postReq = mock.requests.find((r) => r.method === "POST" && r.path.endsWith("/complete"));
       assert.equal(postReq?.origin, "http://127.0.0.1:1");
       assert.ok(mock.requests.some((r) => r.method === "GET" && r.path === "/orders/thanks"));
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("runs via stdin (--input-type=module-typescript -) for container Node 26 fallback without leaking secrets", async () => {
+    const ownerKey = "cmk_stdin_fallback_owner_key_secret";
+    const mock = await startMockEngine("happy", ownerKey);
+    try {
+      const source = readFileSync(TOUR_SCRIPT, "utf8");
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of ["ARCHWAY_API_URL", "ADMIN_BASE_URL", "ARCHWAY_STOREFRONT_TOKEN", "ARCHWAY_OWNER_KEY", "ARCHWAY_ADMIN_KEY", "ARCHWAY_ADMIN_TOKEN", "TOUR_STRICT"]) {
+        delete env[key];
+      }
+      env.ARCHWAY_API_URL = mock.baseUrl;
+      env.ADMIN_BASE_URL = "http://127.0.0.1:3713";
+      env.ARCHWAY_OWNER_KEY = ownerKey;
+
+      const run = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module-typescript", "-", "--strict", "--refund"], {
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout.on("data", (d: Buffer) => out.push(d));
+        child.stderr.on("data", (d: Buffer) => err.push(d));
+        child.on("error", reject);
+        child.on("close", (code) => {
+          resolve({
+            code,
+            stdout: Buffer.concat(out).toString("utf8"),
+            stderr: Buffer.concat(err).toString("utf8"),
+          });
+        });
+        child.stdin.end(source);
+      });
+
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.stderr, "");
+      assert.match(run.stdout, /4\. Checkout\s+\$0 order placed \(#1042\)/);
+      assert.match(run.stdout, /5\. Admin API\s+Order #1042\s+27\.50 CAD\s+PAID/);
+      assert.match(run.stdout, /6\. Cleanup\s+Refunded 27\.50 CAD back to gift card \.\.\.2026 \(order #1042 REFUNDED\)/);
+      assert.equal(run.stdout.includes(ownerKey), false, "must never print owner key");
+      assert.equal(run.stderr.includes(ownerKey), false, "must never print owner key to stderr");
     } finally {
       await mock.close();
     }

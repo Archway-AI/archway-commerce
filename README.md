@@ -4,6 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](docs/database.md)
 [![Rust/WASM](https://img.shields.io/badge/Functions-Rust%2FWASM-dea584.svg)](docs/functions.md)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1)
 
 Archway Commerce is a self-hostable, Apache-2.0 headless commerce engine. It includes hosted checkout, Merchant Admin, Rust and Wasm pricing in integer minor units, PostgreSQL 18 forced tenant row-level security, and governed MCP tools.
 
@@ -15,26 +16,39 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 
 ## Quickstart
 
-Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl`.
+Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or launch in one click with [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1).
 
-1. Clone the repository and boot the prebuilt GHCR stack (`29.7 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)).
+1. Clone the repository, boot the prebuilt GHCR stack (`29.7 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-commerce.git
 cd archway-commerce
-./scripts/quickstart.sh --prebuilt
+./scripts/quickstart.sh --prebuilt --tour
 ```
 
-Run `./scripts/quickstart.sh` without `--prebuilt` to build images from source, or add `--mcp` to print ready-to-paste MCP configs for Claude Code, Cursor, and Claude Desktop.
+`--prebuilt --tour` pulls the published GHCR images, bootstraps PostgreSQL 18 with forced tenant RLS, seeds `mock.shop`, proves tenant isolation, mints a one-time demo owner key, and runs [`examples/tour.ts --strict --refund`](examples/tour.ts) in memory (without writing the key to disk or process arguments) to verify Order `#1001` from `$0` hosted checkout (`PAID`) through full refund (`REFUNDED`) and gift-card restoration.
 
-2. Export the owner key printed by quickstart and run the strict order and refund tour with zero Stripe keys. The tour checks discovery and `/ready`, builds a cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, confirms the zero-balance review by explicit POST, verifies `PAID` through Admin GraphQL, and refunds the order back to `REFUNDED`.
+Add `--mcp` to also mint a 30-day agent key and print ready-to-paste MCP configs for Claude Code, Cursor, and Claude Desktop, omit `--tour` to boot without running the tour, or omit `--prebuilt` to build locally.
+
+```sh
+# Boot + live Order #1001 checkout-to-refund tour + ready-to-paste MCP configs
+./scripts/quickstart.sh --prebuilt --tour --mcp
+
+# Boot prebuilt images without running the tour
+./scripts/quickstart.sh --prebuilt
+
+# Build locally from source and boot the stack
+./scripts/quickstart.sh
+```
+
+2. To run the strict order and refund tour manually with zero Stripe keys (Node 22.18+, Node 24 LTS, or Node 26; or inside the running `app` container without host Node), export the owner key printed by quickstart.
 
 ```sh
 export ARCHWAY_OWNER_KEY='cmk_...' # Replace with the key printed by quickstart
 node examples/tour.ts --strict --refund
 ```
 
-Without Node 26 on the host, run the same tour inside the running `app` container.
+Without Node >= 22.18 on the host, run the same tour inside the running `app` container.
 
 ```sh
 docker compose -f docker-compose.prebuilt.yml exec -T \
@@ -42,7 +56,7 @@ docker compose -f docker-compose.prebuilt.yml exec -T \
   app node examples/tour.ts --strict --refund
 ```
 
-3. Optionally start the browsable demo storefront on `http://127.0.0.1:4321` to browse the seeded catalog and complete checkout in a browser.
+3. Optionally start the browsable demo storefront on `http://127.0.0.1:4321` to browse the seeded catalog, inspect live Storefront GraphQL wire traffic, and complete checkout in a browser.
 
 ```sh
 # With Node 26 on the host
@@ -103,6 +117,10 @@ Ready to deploy beyond localhost? See the single-VPS automatic-HTTPS Caddy stack
 </details>
 
 ## Product screenshots
+
+[![Order #1001 checkout-to-refund demo](docs/assets/checkout-to-refund-demo.gif)](docs/assets/checkout-to-refund-demo.gif)
+
+*Live walkthrough captured on `v0.1.0-beta.12`: Order `#1001` hosted checkout (`PAID`) through Merchant Admin full refund (`REFUNDED`) and gift card balance restoration (`CA$100 -> CA$72.50 -> CA$100`).*
 
 | Merchant Admin orders | Merchant Admin products |
 | --- | --- |

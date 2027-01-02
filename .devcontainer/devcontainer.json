@@ -1,0 +1,23 @@
+{
+  "name": "Archway Commerce",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/node:2": {
+      "version": "26",
+      "pnpmVersion": "12.23.0"
+    }
+  },
+  "forwardPorts": [4318, 3713],
+  "portsAttributes": {
+    "4318": {
+      "label": "Commerce API & GraphQL Playground",
+      "onAutoForward": "notify"
+    },
+    "3713": {
+      "label": "Merchant Admin",
+      "onAutoForward": "notify"
+    }
+  },
+  "postAttachCommand": "printf '\\nArchway Commerce Codespace ready.\\nRun ./scripts/quickstart.sh --prebuilt --tour to boot the stack and verify Order #1001 end-to-end.\\nAdd --mcp to print Claude Code, Cursor, and Claude Desktop MCP configs.\\n\\n'"
+}
