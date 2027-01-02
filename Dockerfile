@@ -33,6 +33,7 @@ COPY vercel.json ./
 COPY src/ ./src/
 COPY db/ ./db/
 COPY examples/loyalty/ ./examples/loyalty/
+COPY examples/tour.ts ./examples/tour.ts
 COPY packages/pixel/src/ ./packages/pixel/src/
 COPY packages/sdk/ ./packages/sdk/
 COPY scripts/check-invariants.sql scripts/check-invariants.ts scripts/db-bootstrap-runtime.ts scripts/db-migrate-remote.ts scripts/docker-cron.ts scripts/export-tenant.ts scripts/gov-keys.ts scripts/health-poll.ts scripts/runtime-proof.ts scripts/seed-mockshop.ts ./scripts/

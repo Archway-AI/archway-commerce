@@ -121,7 +121,14 @@ missing_compose_vars() {
 }
 
 validate_compose_env() {
-  local missing session_secret
+  local missing session_secret retry_cmd
+  retry_cmd="./scripts/quickstart.sh"
+  if [ "${PREBUILT:-0}" -eq 1 ]; then
+    retry_cmd="./scripts/quickstart.sh --prebuilt"
+  fi
+  if [ "${WITH_MCP:-0}" -eq 1 ]; then
+    retry_cmd="${retry_cmd} --mcp"
+  fi
   missing="$(missing_compose_vars)"
   if [ -n "$missing" ]; then
     {
@@ -131,7 +138,7 @@ validate_compose_env() {
       echo "Docker Compose needs these to start PostgreSQL and Merchant Admin. A .env copied from .env.example leaves them empty."
       echo "Fix it one of two ways:"
       echo "  1. Move it aside and let the quickstart generate a complete one:"
-      echo "       mv .env .env.bak && ./scripts/quickstart.sh"
+      echo "       mv .env .env.bak && ${retry_cmd}"
       echo "  2. Fill each empty value with its own random hex string:"
       for name in $missing; do
         echo "       ${name}=\$(openssl rand -hex 32)"
@@ -165,6 +172,15 @@ json_string() {
   printf '"%s"' "$value"
 }
 
+shell_single_quote() {
+  local rest="$1" out=""
+  while [[ "$rest" == *"'"* ]]; do
+    out+="${rest%%\'*}'\\''"
+    rest="${rest#*\'}"
+  done
+  printf "'%s%s'" "$out" "$rest"
+}
+
 print_mcp_config() {
   local api_url="$1" org_id="$2" agent_key="$3" repo_root="$4"
   local cli_path="${repo_root}/packages/mcp/src/cli.ts"
@@ -172,11 +188,11 @@ print_mcp_config() {
   node_bin="$(command -v node 2>/dev/null || printf '%s' node)"
   quoted_cli="$(printf '%q' "$cli_path")"
   cat <<EOF
-MCP server with --toolsets core (under 45 tools instead of the full server's 360 or so)
+MCP server over stdio from this checkout with --toolsets core (under 45 tools instead of the full server's 360 or so)
 
 Install host dependencies once: pnpm install --frozen-lockfile
 
-Claude Code:
+Claude Code (stdio):
 
   claude mcp add archway-commerce \\
     --env ARCHWAY_API_URL=${api_url} \\
@@ -184,7 +200,7 @@ Claude Code:
     --env ARCHWAY_AGENT_KEY=${agent_key} \\
     -- node ${quoted_cli} --toolsets core
 
-Cursor (~/.cursor/mcp.json) or Claude Desktop (claude_desktop_config.json):
+Cursor (~/.cursor/mcp.json) or Claude Desktop (claude_desktop_config.json, stdio):
 
 {
   "mcpServers": {
@@ -199,6 +215,11 @@ Cursor (~/.cursor/mcp.json) or Claude Desktop (claude_desktop_config.json):
     }
   }
 }
+
+Optional Streamable HTTP transport (http://127.0.0.1:4715/mcp, e.g. for MCP Inspector):
+
+  ARCHWAY_API_URL=${api_url} ARCHWAY_ORG_ID=${org_id} ARCHWAY_AGENT_KEY=${agent_key} \\
+  node ${quoted_cli} --http --port 4715 --toolsets core
 
 Check the config (prints the tool count and exits 0):
 
@@ -282,7 +303,11 @@ main() {
     exit 1
   fi
   if ! docker info >/dev/null 2>&1; then
-    echo "Docker daemon is not running. Start Docker and rerun ./scripts/quickstart.sh." >&2
+    if [ "$PREBUILT" -eq 1 ]; then
+      echo "Docker daemon is not running. Start Docker and rerun ./scripts/quickstart.sh --prebuilt." >&2
+    else
+      echo "Docker daemon is not running. Start Docker and rerun ./scripts/quickstart.sh." >&2
+    fi
     exit 1
   fi
 
@@ -368,8 +393,17 @@ main() {
   fi
 
   stop_cmd="docker compose down"
+  container_tour_cmd='docker compose exec -T -e ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" app node examples/tour.ts'
   if [ "$PREBUILT" -eq 1 ]; then
     stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
+    container_tour_cmd='docker compose -f docker-compose.prebuilt.yml exec -T -e ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" app node examples/tour.ts'
+  fi
+
+  tour_step="node examples/tour.ts                     # 5-second end-to-end \$0 order + Admin GraphQL verification (no pnpm install)"
+  if [ "$ready_missing" -eq 0 ]; then
+    tour_step="${tour_step}
+     # No Node 26 on host? Run the tour inside the container instead:
+     ${container_tour_cmd}"
   fi
 
   mcp_cmd="./scripts/quickstart.sh --mcp"
@@ -388,6 +422,8 @@ main() {
   GraphQL Playground:   not available in this image tag"
   fi
 
+  owner_key_export="export ARCHWAY_OWNER_KEY=$(shell_single_quote "$owner_key")"
+
   cat <<EOF
 
 Archway Commerce is running.
@@ -400,13 +436,15 @@ ${discovery_lines}
   Demo org ID:          ${DEMO_ORG_ID}
   Demo owner key:       ${owner_key}
 
-Sign in to the Merchant Admin with the demo owner key. Export it as
-ARCHWAY_OWNER_KEY for the Admin examples. It is printed once and stored
-only as a SHA-256 hash.
+Sign in to the Merchant Admin with the demo owner key (printed once and stored
+only as a SHA-256 hash), or export it in your shell for the tour and Admin
+examples:
+
+  ${owner_key_export}
 
 Next steps:
-  1. node examples/tour.ts                     # 5-second zero-key end-to-end order tour (no pnpm install)
-  2. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
+  1. ${tour_step}
+  2. pnpm install --frozen-lockfile && pnpm doctor --demo
   3. node examples/storefront-graphql/cart-checkout.ts
   4. ${mcp_step}
 

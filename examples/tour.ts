@@ -502,8 +502,10 @@ async function main(): Promise<void> {
   const amountDueMicros = toMicros(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || toMicros(appliedCard.amountUsed.amount) <= 0n;
   const recoveryHint =
-    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
-    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
+    `Pass --refund to restore the gift card balance automatically on repeated runs: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
+    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards), or reset the demo volume: `
+    + `docker compose -f docker-compose.prebuilt.yml down -v && ./scripts/quickstart.sh --prebuilt `
+    + `(source build: docker compose down -v && ./scripts/quickstart.sh)`;
   if (cardDepleted && amountDueMicros !== 0n) {
     throw new Error(
       `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. ${recoveryHint}`,

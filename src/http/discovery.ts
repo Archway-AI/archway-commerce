@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
+import { isDeployedEnvironment } from "../ops/deployment.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import type { LimiterFactory } from "../orders/rate-limit.ts";
 import { API_VERSION } from "./api-version.ts";
@@ -40,6 +41,24 @@ export function isPlaygroundEnabled(env: NodeJS.ProcessEnv = process.env): boole
   return env.NODE_ENV !== "production" || env.ARCHWAY_ENABLE_PLAYGROUND === "1";
 }
 
+export function isLocalDemoMode(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !isDeployedEnvironment(env);
+}
+
+export function resolveAdminUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.ARCHWAY_ADMIN_ORIGIN?.trim();
+  if (explicit) {
+    const parsed = URL.parse(explicit);
+    if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.username && !parsed.password) {
+      return parsed.origin;
+    }
+  }
+  if (!isLocalDemoMode(env)) return null;
+  const rawPort = env.ADMIN_PORT?.trim();
+  const port = rawPort && /^\d+$/.test(rawPort) && Number(rawPort) >= 1 && Number(rawPort) <= 65535 ? rawPort : "3713";
+  return `http://127.0.0.1:${port}`;
+}
+
 export function discoveryPayload(env: NodeJS.ProcessEnv = process.env): DiscoveryPayload {
   return {
     service: "archway-commerce",
@@ -61,7 +80,7 @@ export function discoveryPayload(env: NodeJS.ProcessEnv = process.env): Discover
 import { prefersHtml } from "./content-negotiation.ts";
 export { prefersHtml };
 
-function landingHtml(payload: DiscoveryPayload, nonce: string): string {
+function landingHtml(payload: DiscoveryPayload, nonce: string, adminUrl: string | null): string {
   const rows: [string, string, boolean, string?][] = [
     ["Health", payload.endpoints.health, true],
     ["Readiness", payload.endpoints.ready, true],
@@ -74,17 +93,27 @@ function landingHtml(payload: DiscoveryPayload, nonce: string): string {
   if (payload.endpoints.playground) {
     rows.push(["GraphQL Playground", payload.endpoints.playground, true]);
   }
+  if (adminUrl) {
+    rows.push(["Merchant Admin", adminUrl, true]);
+  }
   const list = rows.map(([label, path, link, note]) => {
     const safeLabel = escapeHtml(label);
     const safePath = escapeHtml(path);
-    const value = link ? `<a href="${safePath}"><code>${safePath}</code></a>` : `<code>${safePath}</code>`;
+    const isExternal = path.startsWith("http://") || path.startsWith("https://");
+    const rel = isExternal ? ' rel="noopener noreferrer"' : "";
+    const value = link ? `<a href="${safePath}"${rel}><code>${safePath}</code></a>` : `<code>${safePath}</code>`;
     const suffix = note ? ` <span class="note">(${escapeHtml(note)})</span>` : "";
     return `<tr><th>${safeLabel}</th><td>${value}${suffix}</td></tr>`;
   }).join("");
 
-  const playgroundCta = payload.endpoints.playground
-    ? `<p class="cta"><a class="btn" href="${escapeHtml(payload.endpoints.playground)}">Open GraphQL Playground</a></p>`
-    : "";
+  const ctas: string[] = [];
+  if (payload.endpoints.playground) {
+    ctas.push(`<a class="btn" href="${escapeHtml(payload.endpoints.playground)}">Open GraphQL Playground</a>`);
+  }
+  if (adminUrl) {
+    ctas.push(`<a class="btn btn-secondary" href="${escapeHtml(adminUrl)}" rel="noopener noreferrer">Open Merchant Admin</a>`);
+  }
+  const ctaMarkup = ctas.length > 0 ? `<p class="cta">${ctas.join("")}</p>` : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -109,9 +138,11 @@ th{width:40%;font-weight:500;color:var(--muted)}
 code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.15rem .4rem;border-radius:6px}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-.cta{margin:1.25rem 0 0}
+.cta{display:flex;flex-wrap:wrap;gap:.65rem;margin:1.25rem 0 0}
 .btn{display:inline-block;padding:.55rem .95rem;border-radius:8px;background:var(--accent);color:#fff;font-weight:600;font-size:.9rem}
 .btn:hover{text-decoration:none;opacity:.92}
+.btn-secondary{background:var(--code);color:var(--fg);border:1px solid var(--line)}
+.btn-secondary:hover{border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -119,11 +150,34 @@ a:hover{text-decoration:underline}
   <h1>Archway Commerce</h1>
   <p class="meta">Open-source commerce engine &middot; Shopify API <span class="badge">${escapeHtml(payload.apiVersion)}</span></p>
   <table><tbody>${list}</tbody></table>
-  ${playgroundCta}
+  ${ctaMarkup}
 </main>
 </body>
 </html>`;
 }
+
+export const PLAYGROUND_DEMO_CART_MUTATION = [
+  "mutation DemoCartCheckout($input: CartInput!) {",
+  "  cartCreate(input: $input) {",
+  "    cart {",
+  "      id",
+  "      checkoutUrl",
+  "      totalQuantity",
+  "      cost {",
+  "        subtotalAmount { amount currencyCode }",
+  "        totalAmount { amount currencyCode }",
+  "      }",
+  "      discountCodes { code applicable }",
+  "      appliedGiftCards {",
+  "        lastCharacters",
+  "        amountUsed { amount currencyCode }",
+  "        balance { amount currencyCode }",
+  "      }",
+  "    }",
+  "    userErrors { field message }",
+  "  }",
+  "}",
+].join("\n");
 
 export const PLAYGROUND_INTROSPECTION_QUERY = [
   "query PlaygroundSchemaExplorer {",
@@ -145,10 +199,13 @@ export const PLAYGROUND_INTROSPECTION_QUERY = [
   "}",
 ].join("\n");
 
-function playgroundHtml(nonce: string): string {
+function playgroundHtml(nonce: string, opts: { localDemo: boolean; adminUrl: string | null }): string {
   const version = escapeHtml(API_VERSION);
   const storefrontEndpoint = `/api/${API_VERSION}/graphql.json`;
   const adminEndpoint = `/admin/api/${API_VERSION}/graphql.json`;
+  const adminLink = opts.adminUrl
+    ? `\n    <a href="${escapeHtml(opts.adminUrl)}" target="_blank" rel="noopener noreferrer">Merchant Admin</a>`
+    : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -223,7 +280,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   <div class="brand">
     <span>Archway Commerce Playground</span>
     <span class="pill">${version}</span>
-    <a href="/">Discovery</a>
+    <a href="/">Discovery</a>${adminLink}
   </div>
   <div class="controls">
     <div class="seg" role="group" aria-label="GraphQL API">
@@ -238,7 +295,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
 <div class="presets">
   <span>Starter queries:</span>
   <button type="button" class="preset" data-preset="shopProducts">Shop + Products</button>
-  <button type="button" class="preset" data-preset="cartCreate">Cart Create</button>
+  <button type="button" class="preset" data-preset="cartCreate">Demo Cart + Checkout</button>
   <button type="button" class="preset" data-preset="adminOrders">Admin Orders</button>
   <span class="hint" id="endpoint-label">POST ${escapeHtml(storefrontEndpoint)}</span>
 </div>
@@ -297,13 +354,39 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
 </div>
 <script nonce="${nonce}">
 (() => {
+  const LOCAL_DEMO_MODE = ${JSON.stringify(opts.localDemo)};
   const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
+  const DEMO_VARIANT_PLACEHOLDER = "<auto-filled from catalog>";
+  const DEMO_DISCOUNT_CODE = "WELCOME10";
+  const DEMO_GIFT_CARD_CODE = "DEMO-GIFT-CARD-2026";
+  const DEMO_BUYER_EMAIL = "demo@example.com";
+  const MAX_DEMO_VARIANT_PRICE = 85;
+  const DEMO_CATALOG_LOOKUP_QUERY = [
+    "query PlaygroundDemoVariant {",
+    "  shop { paymentSettings { countryCode } }",
+    "  products(first: 10) {",
+    "    nodes {",
+    "      title",
+    "      variants(first: 5) {",
+    "        nodes {",
+    "          id",
+    "          availableForSale",
+    "          price { amount currencyCode }",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+  ].join("\\n");
+
   const ENDPOINTS = {
     storefront: {
       url: ${JSON.stringify(storefrontEndpoint)},
       header: "X-Shopify-Storefront-Access-Token",
       envPlaceholder: "$ARCHWAY_STOREFRONT_TOKEN",
-      hint: "Click Fill demo token for the local seeded shop (prototype-not-a-secret). Kept in memory only.",
+      hint: LOCAL_DEMO_MODE
+        ? "Demo storefront token prefilled for the local seeded shop. Kept in memory only."
+        : "Paste your Storefront API access token (kept in memory only).",
     },
     admin: {
       url: ${JSON.stringify(adminEndpoint)},
@@ -323,6 +406,90 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   ]);
 
   const INTROSPECTION_QUERY = ${JSON.stringify(PLAYGROUND_INTROSPECTION_QUERY)};
+  const DEMO_CART_MUTATION = ${JSON.stringify(PLAYGROUND_DEMO_CART_MUTATION)};
+
+  function demoAddressFor(countryCode) {
+    const code = String(countryCode || "CA").trim().toUpperCase() || "CA";
+    if (code === "CA") {
+      return {
+        firstName: "Demo",
+        lastName: "Shopper",
+        address1: "150 Elgin St",
+        city: "Ottawa",
+        province: "ON",
+        country: "CA",
+        zip: "K2P 1L4",
+      };
+    }
+    if (code === "US") {
+      return {
+        firstName: "Demo",
+        lastName: "Shopper",
+        address1: "123 Main St",
+        city: "San Francisco",
+        province: "CA",
+        country: "US",
+        zip: "94105",
+      };
+    }
+    if (code === "GB") {
+      return {
+        firstName: "Demo",
+        lastName: "Shopper",
+        address1: "10 Downing St",
+        city: "London",
+        country: "GB",
+        zip: "SW1A 2AA",
+      };
+    }
+    return {
+      firstName: "Demo",
+      lastName: "Shopper",
+      address1: "123 Demo St",
+      city: "Demo City",
+      country: code,
+      zip: "10001",
+    };
+  }
+
+  function demoCartVariables(variantId, countryCode) {
+    const code = String(countryCode || "CA").trim().toUpperCase() || "CA";
+    return {
+      input: {
+        lines: [{ merchandiseId: variantId, quantity: 1 }],
+        discountCodes: [DEMO_DISCOUNT_CODE],
+        giftCardCodes: [DEMO_GIFT_CARD_CODE],
+        buyerIdentity: {
+          email: DEMO_BUYER_EMAIL,
+          countryCode: code,
+          deliveryAddressPreferences: [{ deliveryAddress: demoAddressFor(code) }],
+        },
+      },
+    };
+  }
+
+  function pickDemoVariant(products) {
+    const available = [];
+    for (const product of products || []) {
+      const nodes = product && product.variants && Array.isArray(product.variants.nodes) ? product.variants.nodes : [];
+      for (const variant of nodes) {
+        if (!variant || !variant.availableForSale || !variant.id) continue;
+        const amount = Number(variant.price && variant.price.amount);
+        if (!Number.isFinite(amount)) continue;
+        available.push({ id: variant.id, numericPrice: amount });
+      }
+    }
+    if (!available.length) return null;
+    const positiveAffordable = available
+      .filter((v) => v.numericPrice > 0 && v.numericPrice <= MAX_DEMO_VARIANT_PRICE)
+      .sort((a, b) => a.numericPrice - b.numericPrice);
+    if (positiveAffordable.length) return positiveAffordable[0].id;
+    const anyAffordable = available
+      .filter((v) => v.numericPrice <= MAX_DEMO_VARIANT_PRICE)
+      .sort((a, b) => a.numericPrice - b.numericPrice);
+    if (anyAffordable.length) return anyAffordable[0].id;
+    return available.sort((a, b) => a.numericPrice - b.numericPrice)[0].id;
+  }
 
   const PRESETS = {
     shopProducts: {
@@ -332,6 +499,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
         "  shop {",
         "    name",
         "    primaryDomain { url }",
+        "    paymentSettings { countryCode currencyCode }",
         "  }",
         "  products(first: 6) {",
         "    nodes {",
@@ -346,6 +514,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
         "          id",
         "          title",
         "          availableForSale",
+        "          price { amount currencyCode }",
         "        }",
         "      }",
         "    }",
@@ -356,19 +525,8 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     },
     cartCreate: {
       mode: "storefront",
-      query: [
-        "mutation CartCreate($lines: [CartLineInput!]) {",
-        "  cartCreate(input: { lines: $lines }) {",
-        "    cart {",
-        "      id",
-        "      checkoutUrl",
-        "      totalQuantity",
-        "    }",
-        "    userErrors { field message }",
-        "  }",
-        "}",
-      ].join("\\n"),
-      variables: JSON.stringify({ lines: [] }, null, 2),
+      query: DEMO_CART_MUTATION,
+      variables: JSON.stringify(demoCartVariables(DEMO_VARIANT_PLACEHOLDER, "CA"), null, 2),
     },
     adminOrders: {
       mode: "admin",
@@ -399,8 +557,10 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   };
 
   let mode = "storefront";
-  const tokens = { storefront: "", admin: "" };
+  const tokens = { storefront: LOCAL_DEMO_MODE ? DEMO_STOREFRONT_TOKEN : "", admin: "" };
   const schemaCache = { storefront: null, admin: null };
+  let demoSeedCache = null;
+  let demoSeedInFlight = null;
   let copyTimer = null;
 
   const btnStorefront = document.getElementById("mode-storefront");
@@ -439,11 +599,65 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     tokenHint.textContent = ENDPOINTS[mode].hint;
     endpointLabel.textContent = "POST " + ENDPOINTS[mode].url;
     tokenInput.value = tokens[mode];
-    btnFillDemo.classList.toggle("hidden", mode !== "storefront");
+    btnFillDemo.classList.toggle("hidden", mode !== "storefront" || !LOCAL_DEMO_MODE);
     if (!schemaDrawer.classList.contains("hidden")) {
       if (schemaCache[mode]) renderSchema(schemaCache[mode]);
       else void loadSchema(false);
     }
+  }
+
+  function cacheDemoSeedFromCatalog(data) {
+    if (!data || typeof data !== "object") return null;
+    const products = data.products && Array.isArray(data.products.nodes) ? data.products.nodes : null;
+    if (!products) return null;
+    const variantId = pickDemoVariant(products);
+    if (!variantId) return null;
+    const rawCountry = data.shop && data.shop.paymentSettings && data.shop.paymentSettings.countryCode;
+    const countryCode = typeof rawCountry === "string" && rawCountry.trim() ? rawCountry.trim().toUpperCase() : "CA";
+    demoSeedCache = { variantId, countryCode };
+    return demoSeedCache;
+  }
+
+  async function resolveDemoVariant() {
+    if (demoSeedCache) return demoSeedCache;
+    if (demoSeedInFlight) return demoSeedInFlight;
+    const storefrontToken = (mode === "storefront" ? tokenInput.value : tokens.storefront).trim()
+      || (LOCAL_DEMO_MODE ? DEMO_STOREFRONT_TOKEN : "");
+    if (!storefrontToken) return null;
+    demoSeedInFlight = (async () => {
+      try {
+        const res = await fetch(ENDPOINTS.storefront.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Storefront-Access-Token": storefrontToken,
+          },
+          body: JSON.stringify({ query: DEMO_CATALOG_LOOKUP_QUERY }),
+        });
+        if (!res.ok) return null;
+        const parsed = await res.json().catch(() => null);
+        return cacheDemoSeedFromCatalog(parsed && parsed.data);
+      } catch {
+        return null;
+      } finally {
+        demoSeedInFlight = null;
+      }
+    })();
+    return demoSeedInFlight;
+  }
+
+  async function populateDemoCartVariables() {
+    const seed = await resolveDemoVariant();
+    if (!seed) return null;
+    if (variablesEl.value.includes(DEMO_VARIANT_PLACEHOLDER)) {
+      try {
+        const parsed = JSON.parse(variablesEl.value);
+        if (parsed && parsed.input && Array.isArray(parsed.input.lines) && parsed.input.lines[0] && parsed.input.lines[0].merchandiseId === DEMO_VARIANT_PLACEHOLDER) {
+          variablesEl.value = JSON.stringify(demoCartVariables(seed.variantId, seed.countryCode), null, 2);
+        }
+      } catch {}
+    }
+    return seed;
   }
 
   function applyPreset(name) {
@@ -451,7 +665,14 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     if (!preset) return;
     if (preset.mode !== mode) setMode(preset.mode);
     queryEl.value = preset.query;
+    if (name === "cartCreate" && demoSeedCache) {
+      variablesEl.value = JSON.stringify(demoCartVariables(demoSeedCache.variantId, demoSeedCache.countryCode), null, 2);
+      return;
+    }
     variablesEl.value = preset.variables;
+    if (name === "cartCreate") {
+      void populateDemoCartVariables();
+    }
   }
 
   function parseExtraHeaders() {
@@ -572,10 +793,15 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     try { extra = parseExtraHeaders(); } catch {}
     const endpoint = ENDPOINTS[mode];
     const url = window.location.origin + endpoint.url;
+    const activeToken = tokenInput.value.trim();
+    const usePublicDemoToken = LOCAL_DEMO_MODE && mode === "storefront" && activeToken === DEMO_STOREFRONT_TOKEN;
+    const authHeaderLine = usePublicDemoToken
+      ? "  -H " + shellSingleQuote(endpoint.header + ": " + DEMO_STOREFRONT_TOKEN) + " \\\\"
+      : '  -H "' + endpoint.header + ": " + endpoint.envPlaceholder + '" \\\\';
     const lines = [
       "curl -sS -X POST " + shellSingleQuote(url) + " \\\\",
       '  -H "Content-Type: application/json" \\\\',
-      '  -H "' + endpoint.header + ": " + endpoint.envPlaceholder + '" \\\\',
+      authHeaderLine,
     ];
     for (const [k, v] of Object.entries(extra)) {
       if (SENSITIVE_HEADERS.has(k.toLowerCase()) || k.toLowerCase() === "content-type") continue;
@@ -587,6 +813,9 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   }
 
   async function copyAsCurl() {
+    if (variablesEl.value.includes(DEMO_VARIANT_PLACEHOLDER)) {
+      await populateDemoCartVariables();
+    }
     const cmd = buildCurlCommand();
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -737,6 +966,27 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
 
     const reqHeaders = buildHeaders(extraHeaders);
 
+    if (
+      mode === "storefront"
+      && variables
+      && typeof variables === "object"
+      && variables.input
+      && typeof variables.input === "object"
+      && Array.isArray(variables.input.lines)
+      && variables.input.lines[0]
+      && variables.input.lines[0].merchandiseId === DEMO_VARIANT_PLACEHOLDER
+    ) {
+      const seed = await resolveDemoVariant();
+      if (seed) {
+        variables.input.lines[0].merchandiseId = seed.variantId;
+        if (variables.input.buyerIdentity && variables.input.buyerIdentity.email === DEMO_BUYER_EMAIL) {
+          variables.input.buyerIdentity.countryCode = seed.countryCode;
+          variables.input.buyerIdentity.deliveryAddressPreferences = [{ deliveryAddress: demoAddressFor(seed.countryCode) }];
+        }
+        variablesEl.value = JSON.stringify(variables, null, 2);
+      }
+    }
+
     btnRun.disabled = true;
     statusEl.textContent = "Running...";
     statusEl.className = "pill";
@@ -756,6 +1006,9 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
       const raw = await res.text();
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch {}
+      if (mode === "storefront" && res.ok && parsed && parsed.data) {
+        cacheDemoSeedFromCatalog(parsed.data);
+      }
 
       const hasErrors = Boolean(parsed && Array.isArray(parsed.errors) && parsed.errors.length > 0);
       statusEl.textContent = "HTTP " + res.status;
@@ -815,6 +1068,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     }
   });
 
+  tokenInput.value = tokens.storefront;
   setMode("storefront");
   applyPreset("shopProducts");
 })();
@@ -844,7 +1098,7 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, li
         `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'`,
       );
       c.header("Referrer-Policy", "no-referrer");
-      return c.html(landingHtml(payload, nonce));
+      return c.html(landingHtml(payload, nonce, resolveAdminUrl(env)));
     }
     return c.json(payload);
   });
@@ -889,7 +1143,7 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, li
       `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'`,
     );
     c.header("Referrer-Policy", "no-referrer");
-    return c.html(playgroundHtml(nonce));
+    return c.html(playgroundHtml(nonce, { localDemo: isLocalDemoMode(env), adminUrl: resolveAdminUrl(env) }));
   });
 
   return app;
