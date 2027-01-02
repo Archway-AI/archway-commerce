@@ -388,21 +388,58 @@ describe("assertCoherentResolveResponse", () => {
       }
     }
 
-    // refund / refund_poll / credit / external_refund
-    for (const operation of ["refund", "refund_poll", "credit", "external_refund"] as const) {
-      for (const okStatus of ["succeeded", "completed", "refunded", "settled"]) {
-        assert.equal(assertCoherentResolveResponse({ ...base, operation, resolution: "confirm", state: "confirmed", providerStatus: okStatus }).resolved, true);
+    // refund & external_refund (paypal/braintree allow confirm + mark_failed; stripe disallows confirm on both)
+    for (const operation of ["refund", "external_refund"] as const) {
+      for (const provider of ["paypal", "braintree"] as const) {
+        for (const okStatus of ["succeeded", "completed", "refunded", "settled"]) {
+          assert.equal(assertCoherentResolveResponse({ ...base, provider, operation, resolution: "confirm", state: "confirmed", providerStatus: okStatus }).resolved, true);
+        }
+        for (const badStatus of ["paid", "authorized", "voided", "captured", "pending", "failed", "cancelled"]) {
+          assert.throws(() => assertCoherentResolveResponse({ ...base, provider, operation, resolution: "confirm", state: "confirmed", providerStatus: badStatus }), /forbids providerStatus/);
+        }
+        for (const badFail of ["paid", "authorized", "succeeded", "completed", "refunded", "settled", "pending", "requires_review"]) {
+          assert.throws(() => assertCoherentResolveResponse({ ...base, provider, operation, resolution: "mark_failed", state: "refused", providerStatus: badFail }), /forbids providerStatus/);
+        }
+        assert.equal(assertCoherentResolveResponse({ ...base, provider, operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }).resolved, true);
       }
-      for (const badStatus of ["paid", "authorized", "voided", "captured", "pending", "failed", "cancelled"]) {
-        assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: "confirm", state: "confirmed", providerStatus: badStatus }), /forbids providerStatus/);
-      }
+      assert.throws(() => assertCoherentResolveResponse({ ...base, provider: "stripe", operation, resolution: "confirm", state: "confirmed", providerStatus: "refunded" }), /not allowed for provider=stripe/);
+      assert.throws(() => assertCoherentResolveResponse({
+        ...base,
+        provider: "stripe",
+        operation,
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-01-01T00:05:00.000Z",
+      }), /not allowed for provider=stripe/);
+    }
+    assert.throws(() => assertCoherentResolveResponse({ ...base, provider: "stripe", operation: "external_refund", resolution: "mark_failed", state: "refused", providerStatus: "failed" }), /not allowed for provider=stripe/);
+    assert.equal(assertCoherentResolveResponse({ ...base, provider: "stripe", operation: "refund", resolution: "mark_failed", state: "refused", providerStatus: "failed" }).resolved, true);
+
+    // refund_poll / credit: mark_failed ONLY (confirm and bind_candidate forbidden for resolved=true and resolved=false)
+    for (const operation of ["refund_poll", "credit"] as const) {
+      assert.equal(assertCoherentResolveResponse({ ...base, operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }).resolved, true);
       for (const badFail of ["paid", "authorized", "succeeded", "completed", "refunded", "settled", "pending", "requires_review"]) {
         assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: "mark_failed", state: "refused", providerStatus: badFail }), /forbids providerStatus/);
       }
-      assert.equal(assertCoherentResolveResponse({ ...base, operation, resolution: "mark_failed", state: "refused", providerStatus: "failed" }).resolved, true);
+      for (const badRes of ["confirm", "bind_candidate"] as const) {
+        assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: badRes, state: "confirmed", providerStatus: "refunded" }), /not allowed for operation=/);
+        assert.throws(() => assertCoherentResolveResponse({
+          ...base,
+          operation,
+          resolution: badRes,
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "pending",
+          nextDueAt: "2026-01-01T00:05:00.000Z",
+        }), /not allowed for operation=/);
+      }
     }
 
-    // confirm / payment / authorize / chargeMit
+    // confirm / payment / authorize / chargeMit (ONLY confirm allows refund_or_void)
     for (const operation of ["confirm", "payment", "authorize"] as const) {
       assert.equal(assertCoherentResolveResponse({ ...base, operation, resolution: "confirm", state: "confirmed", providerStatus: "authorized" }).resolved, true);
       assert.equal(assertCoherentResolveResponse({ ...base, operation, resolution: "confirm", state: "confirmed", providerStatus: "paid" }).resolved, true);
@@ -410,8 +447,46 @@ describe("assertCoherentResolveResponse", () => {
       assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: "mark_failed", state: "refused", providerStatus: "paid" }), /forbids providerStatus/);
       assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: "mark_failed", state: "refused", providerStatus: "authorized" }), /forbids providerStatus/);
     }
+    assert.equal(assertCoherentResolveResponse({ ...base, operation: "confirm", resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }).resolved, true);
+    for (const operation of ["payment", "authorize", "chargeMit"] as const) {
+      assert.throws(() => assertCoherentResolveResponse({ ...base, operation, resolution: "refund_or_void", state: "refused", providerStatus: "refunded" }), /not allowed for operation=/);
+      assert.throws(() => assertCoherentResolveResponse({
+        ...base,
+        operation,
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-01-01T00:05:00.000Z",
+      }), /not allowed for operation=/);
+    }
     assert.throws(() => assertCoherentResolveResponse({ ...base, operation: "chargeMit", resolution: "confirm", state: "confirmed", providerStatus: "authorized" }), /forbids providerStatus/);
     assert.equal(assertCoherentResolveResponse({ ...base, operation: "chargeMit", resolution: "confirm", state: "confirmed", providerStatus: "paid" }).resolved, true);
+
+    // Unknown present provider rejected across all resolutions (both resolved=true and resolved=false)
+    for (const badProvider of ["bogus", "", "  "] as const) {
+      assert.throws(() => assertCoherentResolveResponse({
+        ...base,
+        provider: badProvider as ReconciliationResolveResponse["provider"],
+        resolution: "confirm",
+        state: "confirmed",
+        providerStatus: "paid",
+      }), /unknown provider/);
+      assert.throws(() => assertCoherentResolveResponse({
+        ...base,
+        provider: badProvider as ReconciliationResolveResponse["provider"],
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-01-01T00:05:00.000Z",
+      }), /unknown provider/);
+    }
+    const withoutProvider = { ...base, operation: "refund", resolution: "bind_candidate" as const, providerStatus: "refunded" };
+    delete (withoutProvider as Partial<ReconciliationResolveResponse>).provider;
+    assert.throws(() => assertCoherentResolveResponse(withoutProvider), /bind_candidate is only allowed/);
   });
 
   test("validates every case in shared reconciliation-contract.fixtures.json corpus", () => {

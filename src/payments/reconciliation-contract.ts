@@ -58,6 +58,20 @@ const CHECKOUT_CONFIRM_SPEC: ReconciliationOperationSpec = Object.freeze({
   allowedResolutions: Object.freeze(["confirm", "refund_or_void", "mark_failed"] as const),
 });
 
+const PAYMENT_AUTOMATIC_SPEC: ReconciliationOperationSpec = Object.freeze({
+  family: "checkout_confirm",
+  confirmPaymentStates: Object.freeze(["paid"] as const),
+  markFailedPaymentStates: Object.freeze(["declined", "voided", "expired"] as const),
+  allowedResolutions: Object.freeze(["confirm", "mark_failed"] as const),
+});
+
+const PAYMENT_SPEC: ReconciliationOperationSpec = Object.freeze({
+  family: "checkout_confirm",
+  confirmPaymentStates: Object.freeze(["paid", "authorized"] as const),
+  markFailedPaymentStates: Object.freeze(["declined", "voided", "expired"] as const),
+  allowedResolutions: Object.freeze(["confirm", "mark_failed"] as const),
+});
+
 const AUTHORIZE_SPEC: ReconciliationOperationSpec = Object.freeze({
   family: "checkout_confirm",
   confirmPaymentStates: Object.freeze(["authorized", "paid"] as const),
@@ -97,9 +111,16 @@ const REFUND_SPEC: ReconciliationOperationSpec = Object.freeze({
   allowedResolutions: Object.freeze(["confirm", "bind_candidate", "mark_failed"] as const),
 });
 
+const REFUND_MARK_FAILED_ONLY_SPEC: ReconciliationOperationSpec = Object.freeze({
+  family: "refund",
+  confirmPaymentStates: Object.freeze([] as const),
+  markFailedPaymentStates: Object.freeze([] as const),
+  allowedResolutions: Object.freeze(["mark_failed"] as const),
+});
+
 export const RECONCILIATION_OPERATION_SPECS: Readonly<Record<string, ReconciliationOperationSpec>> = Object.freeze({
   confirm: CHECKOUT_CONFIRM_SPEC,
-  payment: CHECKOUT_CONFIRM_SPEC,
+  payment: PAYMENT_SPEC,
   authorize: AUTHORIZE_SPEC,
   chargeMit: CHARGE_MIT_SPEC,
   capture: MANUAL_CAPTURE_SPEC,
@@ -107,8 +128,8 @@ export const RECONCILIATION_OPERATION_SPECS: Readonly<Record<string, Reconciliat
   void: MANUAL_VOID_SPEC,
   order_void: MANUAL_VOID_SPEC,
   refund: REFUND_SPEC,
-  refund_poll: REFUND_SPEC,
-  credit: REFUND_SPEC,
+  refund_poll: REFUND_MARK_FAILED_ONLY_SPEC,
+  credit: REFUND_MARK_FAILED_ONLY_SPEC,
 });
 
 export function getReconciliationOperationSpec(
@@ -116,8 +137,11 @@ export function getReconciliationOperationSpec(
   opts?: { captureMethod?: string | null },
 ): ReconciliationOperationSpec | null {
   if (!Object.hasOwn(RECONCILIATION_OPERATION_SPECS, operation)) return null;
-  if ((operation === "confirm" || operation === "payment") && opts?.captureMethod === "automatic") {
+  if (operation === "confirm" && opts?.captureMethod === "automatic") {
     return CHECKOUT_CONFIRM_AUTOMATIC_SPEC;
+  }
+  if (operation === "payment" && opts?.captureMethod === "automatic") {
+    return PAYMENT_AUTOMATIC_SPEC;
   }
   return RECONCILIATION_OPERATION_SPECS[operation];
 }
@@ -348,13 +372,9 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
   refund_poll: Object.freeze({
-    confirm: REFUND_CONFIRM_STATUSES,
-    bind_candidate: REFUND_CONFIRM_STATUSES,
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
   credit: Object.freeze({
-    confirm: REFUND_CONFIRM_STATUSES,
-    bind_candidate: REFUND_CONFIRM_STATUSES,
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
   external_refund: Object.freeze({
@@ -368,17 +388,14 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
   }),
   payment: Object.freeze({
     confirm: PAYMENT_CONFIRM_WITH_AUTH_STATUSES,
-    refund_or_void: REVERSAL_STATUSES,
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
   authorize: Object.freeze({
     confirm: PAYMENT_CONFIRM_WITH_AUTH_STATUSES,
-    refund_or_void: REVERSAL_STATUSES,
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
   chargeMit: Object.freeze({
     confirm: PAYMENT_CONFIRM_PAID_STATUSES,
-    refund_or_void: REVERSAL_STATUSES,
     mark_failed: FAILURE_WITH_VOID_CANCEL_STATUSES,
   }),
 });
@@ -394,7 +411,11 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
   if (!VALID_RESOLVE_STATES.has(response.state)) {
     fail(`unknown state=${JSON.stringify(response.state)}`);
   }
+  const hasProvider = response.provider !== undefined;
   const normalizedProvider = typeof response.provider === "string" ? response.provider.trim().toLowerCase() : "";
+  if (hasProvider && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+    fail(`unknown provider=${JSON.stringify(response.provider)}`);
+  }
   if (response.resolution === "bind_candidate" && !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)) {
     fail(`bind_candidate is only allowed for paypal/braintree, got provider=${JSON.stringify(response.provider)}`);
   }
@@ -410,6 +431,9 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
     const opAllowlists = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[normalizedOp];
     if (!opAllowlists[response.resolution]) {
       fail(`resolution=${response.resolution} is not allowed for operation=${normalizedOp}`);
+    }
+    if (hasProvider && !allowedResolutionsForReconciliationItem(normalizedProvider, normalizedOp).includes(response.resolution)) {
+      fail(`resolution=${response.resolution} is not allowed for provider=${normalizedProvider} operation=${normalizedOp}`);
     }
   }
 

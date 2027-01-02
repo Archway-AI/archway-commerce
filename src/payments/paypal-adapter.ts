@@ -270,8 +270,10 @@ export function paypalRefundAttemptWireKey(operationKey: string, attempt: number
 }
 export const paypalPostCaptureObservationSnapshotId = (requestDigest: string) =>
   digest(["paypal:post_capture_mismatch", requestDigest]).slice(0, 32);
-export const paypalAmbiguousCandidatesSnapshotId = (requestDigest: string) =>
-  digest(["paypal:refund:ambiguous_candidates", requestDigest]).slice(0, 32);
+export const paypalAmbiguousCandidatesSnapshotId = (requestDigest: string, attempt = 1) =>
+  attempt <= 1
+    ? digest(["paypal:refund:ambiguous_candidates", requestDigest]).slice(0, 32)
+    : digest(["paypal:refund:ambiguous_candidates", requestDigest, attempt]).slice(0, 32);
 export const paypalManualResolutionSnapshotId = (requestDigest: string) =>
   digest(["paypal:manual_resolution", requestDigest]).slice(0, 32);
 export const paypalExternalRefundSnapshotId = (
@@ -504,7 +506,7 @@ function mapRefundResource(resource: PaymentResource, captureId: string, expecte
   };
 }
 
-async function readRefundAttemptInfo(
+export async function readPayPalRefundAttemptInfo(
   q: Queryable,
   orgId: string,
   requestDigest: string,
@@ -527,6 +529,34 @@ async function readRefundAttemptInfo(
     }
   }
   return { attempt: current, priorFailedRefundIds };
+}
+
+const readRefundAttemptInfo = readPayPalRefundAttemptInfo;
+
+export async function readPayPalRefundCurrentAttempts(
+  q: Queryable,
+  orgId: string,
+  requestDigests: readonly string[],
+): Promise<Map<string, number>> {
+  const unique = [...new Set(requestDigests)];
+  const result = new Map<string, number>();
+  if (unique.length === 0) return result;
+  const idToEntry = new Map<string, { requestDigest: string; attempt: number }>();
+  for (const requestDigest of unique) {
+    result.set(requestDigest, 1);
+    for (let attempt = 2; attempt <= MAX_PAYPAL_REFUND_ATTEMPTS; attempt++) {
+      idToEntry.set(paypalRefundAttemptStartSnapshotId(requestDigest, attempt), { requestDigest, attempt });
+    }
+  }
+  const rows = await q.select({ id: snapshots.id }).from(snapshots)
+    .where(and(eq(snapshots.orgId, orgId), inArray(snapshots.id, [...idToEntry.keys()])));
+  for (const row of rows) {
+    const entry = idToEntry.get(normUuid(row.id));
+    if (!entry) continue;
+    const prev = result.get(entry.requestDigest) ?? 1;
+    if (entry.attempt > prev) result.set(entry.requestDigest, entry.attempt);
+  }
+  return result;
 }
 
 export async function verifyPayPalRefundCandidateForCurrentAttempt(
@@ -1743,10 +1773,11 @@ export function createPayPalGateway(
               if (preserved.length > 0) {
                 await tx.insert(snapshots).values({
                   orgId: route.orgId,
-                  id: paypalAmbiguousCandidatesSnapshotId(op.requestDigest),
+                  id: paypalAmbiguousCandidatesSnapshotId(op.requestDigest, attemptInfo.attempt),
                   money: {
                     kind: "paypal_ambiguous_refund_candidates",
                     operationKey: key,
+                    attempt: attemptInfo.attempt,
                     captureId,
                     candidates: preserved,
                     recordedAt: at.toISOString(),
@@ -1763,7 +1794,7 @@ export function createPayPalGateway(
                 leaseUntil: null,
                 nextDueAt: null,
                 updatedAt: at,
-              }).where(and(opKey(key), inArray(ops.state, ["sent", "unknown"])));
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), inArray(ops.state, ["sent", "unknown"])));
             }));
             return fail("conflict", true, "ambiguous_refund");
           };
