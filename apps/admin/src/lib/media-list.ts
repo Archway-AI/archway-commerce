@@ -194,6 +194,38 @@ export function mergePersistedMediaIds(
 }
 
 /**
+ * Merges a completed upload batch into a newer local draft without restoring removed tiles or
+ * clobbering newer local caption edits. Appends only URLs newly added by the upload (`savedItems`
+ * minus `beforeUploadSaved`) that are not already present in `current`.
+ */
+export function mergeUploadedMediaIntoDraft(
+  current: readonly ProductMediaItem[],
+  beforeUploadSaved: readonly ProductMediaItem[],
+  afterUploadSaved: readonly ProductMediaItem[],
+): ProductMediaItem[] {
+  const hydrated = mergePersistedMediaIds(current, afterUploadSaved);
+  const preExistingUrls = new Set(beforeUploadSaved.map((m) => m.url));
+  const currentUrls = new Set(hydrated.map((m) => m.url));
+  const newlyUploaded = afterUploadSaved.filter((m) => !preExistingUrls.has(m.url) && !currentUrls.has(m.url));
+  return newlyUploaded.length > 0 ? [...hydrated, ...newlyUploaded] : hydrated;
+}
+
+/**
+ * Rebases a queued media list onto `latestSaved` at execution time so items added asynchronously
+ * by an earlier queued upload (whose URLs were not visible when this edit was queued) are not
+ * deleted by `replace: true`, while items explicitly removed by the user stay removed.
+ */
+export function rebaseQueuedMediaList(
+  knownUrlsAtEnqueue: ReadonlySet<string>,
+  targetList: readonly ProductMediaItem[],
+  latestSaved: readonly ProductMediaItem[],
+): ProductMediaItem[] {
+  const targetUrls = new Set(targetList.map((m) => m.url));
+  const addedSinceEnqueue = latestSaved.filter((m) => !knownUrlsAtEnqueue.has(m.url) && !targetUrls.has(m.url));
+  return addedSinceEnqueue.length > 0 ? [...targetList, ...addedSinceEnqueue] : [...targetList];
+}
+
+/**
  * Serializes immediate product-media mutations in strict FIFO order and tracks a monotonic local
  * edit version so an earlier HTTP response never overwrites a newer caption, reorder, or upload.
  */

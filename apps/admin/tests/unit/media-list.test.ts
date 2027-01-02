@@ -9,8 +9,10 @@ import {
   mediaPayload,
   mediaThumbUrl,
   mergePersistedMediaIds,
+  mergeUploadedMediaIntoDraft,
   moveMedia,
   posterUrl,
+  rebaseQueuedMediaList,
   setMediaAlt,
   setMediaPoster,
   uploadAndAttachMedia,
@@ -358,5 +360,25 @@ describe("product media immediate commit & upload error handling", () => {
     expect(resolutionSeen).toEqual({ isLatest: false, hasQueued: false });
     expect(uiItems[1]).toEqual({ id: "m-2", url: b.url, alt: "In-progress caption" });
     expect(queue.hasPending()).toBe(false);
+  });
+
+  it("rebases queued caption edits onto uploaded attachments without restoring explicitly removed tiles", () => {
+    const uploaded: ProductMediaItem = { id: "m-up", url: "https://cdn.example.com/uploaded.png", alt: "Lamp" };
+    // Case 1: user edited caption of A while upload U was in flight -> U is preserved on rebase
+    const knownDuringEdit = new Set([a.url]);
+    const editedA: ProductMediaItem = { ...a, alt: "Edited A" };
+    expect(rebaseQueuedMediaList(knownDuringEdit, [editedA], [a, uploaded])).toEqual([editedA, uploaded]);
+
+    // Case 2: user removed B from [A, B] while upload U was in flight -> B stays removed, U is preserved
+    const knownDuringRemoval = new Set([a.url, b.url]);
+    expect(rebaseQueuedMediaList(knownDuringRemoval, [a], [a, b, uploaded])).toEqual([a, uploaded]);
+  });
+
+  it("merges newly uploaded tiles into a newer local draft without restoring removed tiles", () => {
+    const uploaded: ProductMediaItem = { id: "m-up", url: "https://cdn.example.com/uploaded.png", alt: "Lamp" };
+    // Before upload: [a, b]; user edited a's alt and removed b while upload added `uploaded`
+    const currentDraft: ProductMediaItem[] = [{ url: a.url, alt: "New caption" }];
+    const merged = mergeUploadedMediaIntoDraft(currentDraft, [a, b], [a, b, uploaded]);
+    expect(merged).toEqual([{ id: "m-1", url: a.url, alt: "New caption" }, uploaded]);
   });
 });

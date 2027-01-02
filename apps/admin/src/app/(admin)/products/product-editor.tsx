@@ -26,6 +26,8 @@ import {
   mediaKindName,
   mediaPayload,
   mergePersistedMediaIds,
+  mergeUploadedMediaIntoDraft,
+  rebaseQueuedMediaList,
   uploadAndAttachMedia,
   uploadProblem,
   type MediaCommitOutcome,
@@ -479,6 +481,8 @@ export function ProductEditor({
     return mediaQueueRef.current;
   }
   const [uploading, setUploading] = useState(false);
+  const [mediaPendingApproval, setMediaPendingApproval] = useState<{ requestId: string; reason: string } | null>(null);
+  const [mediaUploadError, setMediaUploadError] = useState<string | null>(null);
 
   const [options, setOptions] = useState<OptionDef[]>(startOptions);
   const [savedOptions, setSavedOptions] = useState<OptionDef[]>(startOptions);
@@ -548,7 +552,11 @@ export function ProductEditor({
     setMediaItems(next);
   }
 
-  function applyMediaOutcome(outcome: MediaCommitOutcome, resolution: MediaCommitResolution) {
+  function applyMediaOutcome(
+    outcome: MediaCommitOutcome,
+    resolution: MediaCommitResolution,
+    opts: { isUpload: boolean; beforeSaved: readonly ProductMediaItem[] },
+  ) {
     setSavedMediaItems(outcome.savedItems);
     if (outcome.kind === "ok") {
       const validIds = new Set(outcome.savedItems.map((m) => m.id).filter((id): id is string => Boolean(id)));
@@ -558,27 +566,50 @@ export function ProductEditor({
       setSavedRows(prune);
     }
 
+    if (outcome.kind === "pending") {
+      // Keep pending approval requests visible independently of any later queued edits or no-ops.
+      setMediaPendingApproval({ requestId: outcome.requestId, reason: outcome.reason });
+      if (resolution.isLatest) {
+        setMediaItems(outcome.items);
+      } else if (opts.isUpload) {
+        setMediaItems((prev) => mergeUploadedMediaIntoDraft(prev, opts.beforeSaved, outcome.savedItems));
+      }
+      return;
+    }
+
+    if (opts.isUpload && outcome.kind === "error") {
+      // Surface upload failures independently so a queued caption save cannot hide why a file did not attach.
+      setMediaUploadError(outcome.message);
+      setFeedback((prev) => (prev?.kind === "ok" ? null : prev));
+      if (resolution.isLatest) {
+        setMediaItems(outcome.items);
+      } else {
+        setMediaItems((prev) => mergeUploadedMediaIntoDraft(prev, opts.beforeSaved, outcome.savedItems));
+      }
+      return;
+    }
+
     if (!resolution.isLatest) {
       if (outcome.kind === "ok") {
-        setMediaItems((prev) => mergePersistedMediaIds(prev, outcome.savedItems));
+        setMediaItems((prev) =>
+          opts.isUpload
+            ? mergeUploadedMediaIntoDraft(prev, opts.beforeSaved, outcome.savedItems)
+            : mergePersistedMediaIds(prev, outcome.savedItems),
+        );
         return;
       }
-      if (resolution.hasQueued) return;
-      setMediaItems(outcome.savedItems);
-      if (outcome.kind === "pending") {
-        setFeedback({ kind: "pending", requestId: outcome.requestId, reason: outcome.reason });
-      } else {
+      // Keep the merchant's newer unblurred draft intact while still surfacing the earlier failure.
+      if (!resolution.hasQueued) {
         setFeedback({ kind: "error", message: outcome.message });
       }
       return;
     }
 
     setMediaItems(outcome.items);
-    if (outcome.kind === "pending") {
-      setFeedback({ kind: "pending", requestId: outcome.requestId, reason: outcome.reason });
-    } else if (outcome.kind === "error") {
+    if (outcome.kind === "error") {
       setFeedback({ kind: "error", message: outcome.message });
     } else {
+      if (opts.isUpload) setMediaUploadError(null);
       setFeedback({ kind: "ok", message: outcome.message });
       if (mode === "edit") router.refresh();
     }
@@ -592,11 +623,14 @@ export function ProductEditor({
     const currentTitle = f.title;
     const createBaseline = mediaItems;
     setUploading(true);
-    setFeedback(null);
+    setMediaUploadError(null);
+    setFeedback((prev) => (prev?.kind === "ok" ? null : prev));
     try {
+      let beforeSaved: readonly ProductMediaItem[] = [];
       await queue.enqueue(
-        async (latestSaved) =>
-          uploadAndAttachMedia({
+        async (latestSaved) => {
+          beforeSaved = mode === "edit" ? latestSaved : createBaseline;
+          return uploadAndAttachMedia({
             files: picked,
             savedItems: mode === "edit" ? latestSaved : createBaseline,
             title: currentTitle,
@@ -616,12 +650,11 @@ export function ProductEditor({
               }
               return { ok: true, fileId: json.id, url: json.url, mimeType: json.mimeType };
             },
-          }),
-        (outcome, resolution) => applyMediaOutcome(outcome, resolution),
-        (_latestSaved, resolution) => {
-          if (!resolution.hasQueued) {
-            setFeedback({ kind: "error", message: "Could not upload media. Check your connection and try again." });
-          }
+          });
+        },
+        (outcome, resolution) => applyMediaOutcome(outcome, resolution, { isUpload: true, beforeSaved }),
+        () => {
+          setMediaUploadError("Could not upload media. Check your connection and try again.");
         },
       );
     } finally {
@@ -639,18 +672,22 @@ export function ProductEditor({
     }
     const productId = initial.id;
     const currentTitle = f.title;
-    setFeedback(null);
+    const knownUrlsAtEnqueue = new Set([...mediaItems.map((m) => m.url), ...list.map((m) => m.url)]);
     await queue.enqueue(
       async (latestSaved) => {
-        if (JSON.stringify(mediaPayload(list, currentTitle)) === JSON.stringify(mediaPayload(latestSaved, currentTitle))) {
+        const rebased = rebaseQueuedMediaList(knownUrlsAtEnqueue, list, latestSaved);
+        if (JSON.stringify(mediaPayload(rebased, currentTitle)) === JSON.stringify(mediaPayload(latestSaved, currentTitle))) {
           return null;
         }
-        return commitProductMedia(callAdminApi, productId, list, latestSaved, currentTitle);
+        setFeedback(null);
+        return commitProductMedia(callAdminApi, productId, rebased, latestSaved, currentTitle);
       },
-      (outcome, resolution) => applyMediaOutcome(outcome, resolution),
+      (outcome, resolution) => applyMediaOutcome(outcome, resolution, { isUpload: false, beforeSaved: outcome.savedItems }),
       (latestSaved, resolution) => {
-        if (!resolution.hasQueued) {
+        if (resolution.isLatest) {
           setMediaItems(latestSaved);
+        }
+        if (!resolution.hasQueued) {
           setFeedback({ kind: "error", message: "Could not confirm media changes. Check your connection and reload this product." });
         }
       },
@@ -1000,6 +1037,8 @@ export function ProductEditor({
                 </Button>
               </Notice>
             )}
+            {mediaPendingApproval && pendingNotice({ kind: "pending", ...mediaPendingApproval })}
+            {mediaUploadError && <Notice tone="err"><p className="font-medium text-fg">{mediaUploadError}</p></Notice>}
             {pendingNotice(feedback)}
 
             <ProductMedia
