@@ -13,8 +13,9 @@ import type {
   NotificationsListResponse,
   SalesByDiscountReportResponse,
 } from "../../../lib/engine-types.ts";
-import { formatMoney } from "../../../lib/format.ts";
-import { computeRecoveryRate, reportedSessions, summarizeDiscountCampaigns } from "../../../lib/marketing.ts";
+import { formatMoney, fractionDigitsForCurrency } from "../../../lib/format.ts";
+import { audienceDisplay, promotionDisplay, recoveryDisplay, reportCurrency } from "../../../lib/marketing-display.ts";
+import { reportedSessions } from "../../../lib/marketing.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
 import type { CustomerEventsView } from "../../../lib/settings-types.ts";
 
@@ -56,23 +57,22 @@ export default async function MarketingPage({
   ]);
 
   const overview = overviewRes.ok ? overviewRes.data : null;
-  const currency = overview?.currency ?? session.principal.currency ?? "USD";
-  const channels = overview?.cards.sales_by_channel.rows ?? [];
-  const discounts = discountsRes.ok ? discountsRes.data.discounts : [];
-  const discountRows = discountReportRes.ok ? discountReportRes.data.rows : [];
-  const campaigns = summarizeDiscountCampaigns(discounts, discountRows);
-
-  const abandonedCounts = abandonedRes.ok ? abandonedRes.data.counts : { all: 0, notRecovered: 0, recovered: 0 };
-  const recoveryRate = computeRecoveryRate(abandonedCounts.recovered, abandonedCounts.all);
-
-  const abandonedTemplate = notificationsRes.ok
-    ? notificationsRes.data.notifications.find((n) => n.handle === "abandoned_checkout") ?? null
-    : null;
-  const subscriberCount = subscribersRes.ok ? subscribersRes.data.customers.length : 0;
-  const hasMoreSubscribers = subscribersRes.ok ? Boolean(subscribersRes.data.pageInfo.nextCursor) : false;
-  const pixelCount = pixelsRes?.ok ? pixelsRes.data.pixels.length : 0;
-  const activePixelCount = pixelsRes?.ok ? pixelsRes.data.pixels.filter((p) => p.status === "connected").length : 0;
-  const sessions = reportedSessions(overview?.metrics, activePixelCount > 0);
+  const channelCurrency = reportCurrency(overview?.currency, fractionDigitsForCurrency);
+  const channels = overview?.cards?.sales_by_channel?.rows ?? null;
+  const discounts = discountsRes.ok ? discountsRes.data?.discounts ?? null : null;
+  const report = discountReportRes.ok ? discountReportRes.data : null;
+  const discountRows = report?.rows ?? null;
+  const discountCurrency = reportCurrency(report?.currency, fractionDigitsForCurrency);
+  const campaigns = promotionDisplay(discounts, discountRows);
+  const recovery = recoveryDisplay(
+    abandonedRes.ok ? abandonedRes.data?.counts ?? null : null,
+    notificationsRes.ok ? notificationsRes.data?.notifications?.find((n) => n.handle === "abandoned_checkout")?.enabled : undefined,
+  );
+  const audience = audienceDisplay(
+    subscribersRes.ok ? subscribersRes.data : null,
+    pixelsRes?.ok ? pixelsRes.data?.pixels ?? null : null,
+  );
+  const sessions = reportedSessions(overview?.metrics, audience.tracking);
 
   return (
     <Page
@@ -105,7 +105,7 @@ export default async function MarketingPage({
           })}
         </div>
         <span className="text-xs text-muted">
-          Reporting window: {from} to {to}
+          Sessions and sales from {from} to {to}. This date range does not apply to subscriber or checkout counts.
         </span>
       </div>
 
@@ -116,7 +116,7 @@ export default async function MarketingPage({
             {sessions?.toLocaleString() ?? "—"}
           </div>
           <div className="mt-1 text-xs text-muted">
-            {overview
+            {overview?.metrics
               ? `${overview.metrics.orders.toLocaleString()} orders · Returning: ${formatPercent(overview.metrics.returning_customer_rate)}`
               : "Report unavailable. Try again later."}
           </div>
@@ -133,17 +133,20 @@ export default async function MarketingPage({
         <div className={card}>
           <div className="text-xs text-muted">Sales from discounts</div>
           <div className="mt-1 text-xl font-semibold tabular-nums text-fg">
-            {formatMoney(campaigns.attributedNetSalesMinor, currency)}
+            {campaigns.attributedNetSalesMinor === null || !discountCurrency
+              ? "Unavailable" : formatMoney(campaigns.attributedNetSalesMinor, discountCurrency)}
           </div>
           <div className="mt-1 text-xs text-muted">
-            {campaigns.attributedOrders} attributed {campaigns.attributedOrders === 1 ? "order" : "orders"} · {campaigns.activeCount} active
+            {campaigns.attributedOrders === null ? "Orders unavailable" :
+              `${campaigns.attributedOrders} attributed ${campaigns.attributedOrders === 1 ? "order" : "orders"}`}
+            {" · "}{campaigns.activeCount === null ? "Status unavailable" : `${campaigns.activeCount} active in the loaded list`}
           </div>
         </div>
 
         <div className={card}>
           <div className="text-xs text-muted">Email marketing subscribers</div>
           <div className="mt-1 text-xl font-semibold tabular-nums text-fg">
-            {subscriberCount}{hasMoreSubscribers ? "+" : ""}
+            {audience.subscriberCount}
           </div>
           <div className="mt-1 text-xs text-muted">
             <Link href="/customers?marketing=subscribed" prefetch={false} className={actionLink}>
@@ -155,11 +158,10 @@ export default async function MarketingPage({
         <div className={card}>
           <div className="text-xs text-muted">Abandoned checkouts recovered</div>
           <div className="mt-1 text-xl font-semibold tabular-nums text-fg">
-            {abandonedCounts.recovered}{" "}
-            <span className="text-xs font-normal text-muted">of {abandonedCounts.all}</span>
+            {recovery.summary}
           </div>
           <div className="mt-1 text-xs text-muted">
-            {recoveryRate !== null ? `${recoveryRate}% recovery rate` : "No abandoned checkouts yet"}
+            {recovery.rate}
           </div>
         </div>
       </div>
@@ -181,7 +183,9 @@ export default async function MarketingPage({
               Report <ArrowRight className="size-3" aria-hidden />
             </Link>
           </div>
-          {channels.length === 0 ? (
+          {channels === null ? (
+            <p className="mt-4 text-sm text-muted">Channel sales unavailable.</p>
+          ) : channels.length === 0 ? (
             <p className="mt-4 text-sm text-muted">No channel sales recorded in this date range.</p>
           ) : (
             <div className="relative mt-3 min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
@@ -197,8 +201,8 @@ export default async function MarketingPage({
                   {channels.map((row) => (
                     <tr key={row.channel}>
                       <td className="py-2 pr-3 font-medium text-fg">{row.channel}</td>
-                      <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders}</td>
-                      <td className="whitespace-nowrap py-2 pl-2 text-right tabular-nums text-fg">{formatMoney(row.net_sales, currency)}</td>
+                      <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders ?? "Unavailable"}</td>
+                      <td className="whitespace-nowrap py-2 pl-2 text-right tabular-nums text-fg">{channelCurrency ? formatMoney(row.net_sales, channelCurrency) : "Unavailable"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -214,7 +218,8 @@ export default async function MarketingPage({
                 Promotions &amp; discount attribution
               </h2>
               <p className="text-xs text-muted">
-                {campaigns.activeCount} active · {campaigns.scheduledCount} scheduled · tracked via discount codes and automatic offers.
+                {discounts ? `${campaigns.activeCount} active · ${campaigns.scheduledCount} scheduled among ${discounts.length} loaded discounts.` : "Discount list unavailable."}
+                {!discountRows && " Sales and orders unavailable."}
               </p>
             </div>
             <Link
@@ -226,7 +231,9 @@ export default async function MarketingPage({
             </Link>
           </div>
 
-          {campaigns.rows.length === 0 ? (
+          {campaigns.rows.length === 0 && (!discounts || !discountRows) ? (
+            <p className="mt-4 text-sm text-muted">Promotion data incomplete. Check again later.</p>
+          ) : campaigns.rows.length === 0 ? (
             <div className="mt-4 rounded-[var(--radius-md)] border border-dashed border-line p-4 text-center">
               <Percent className="mx-auto size-5 text-muted" aria-hidden />
               <p className="mt-1.5 text-sm font-medium text-fg">No active promotions yet</p>
@@ -267,13 +274,13 @@ export default async function MarketingPage({
                       </td>
                       <td className="py-2 px-2">
                         <PlainBadge
-                          label={row.status === "active" ? "Active" : row.status === "scheduled" ? "Scheduled" : "Expired"}
+                          label={row.status === null ? "Unavailable" : row.status === "active" ? "Active" : row.status === "scheduled" ? "Scheduled" : "Expired"}
                           tone={row.status === "active" ? "success" : row.status === "scheduled" ? "warning" : "neutral"}
                         />
                       </td>
-                      <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders}</td>
+                      <td className="py-2 px-2 text-right tabular-nums text-muted">{row.orders ?? "Unavailable"}</td>
                       <td className="whitespace-nowrap py-2 pl-2 text-right tabular-nums text-fg">
-                        {formatMoney(row.netSalesMinor, currency)}
+                        {row.netSalesMinor === null || !discountCurrency ? "Unavailable" : formatMoney(row.netSalesMinor, discountCurrency)}
                       </td>
                     </tr>
                   ))}
@@ -301,12 +308,12 @@ export default async function MarketingPage({
                   Abandoned checkout recovery
                 </span>
                 <PlainBadge
-                  label={abandonedTemplate?.enabled ? "Enabled" : "Disabled"}
-                  tone={abandonedTemplate?.enabled ? "success" : "neutral"}
+                  label={recovery.status}
+                  tone={recovery.status === "Enabled" ? "success" : "neutral"}
                 />
               </div>
               <p className="mt-1.5 text-xs text-muted">
-                {abandonedCounts.notRecovered} incomplete and {abandonedCounts.recovered} recovered checkouts tracked.
+                {recovery.detail}
               </p>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
@@ -327,12 +334,12 @@ export default async function MarketingPage({
                   Events and pixels
                 </span>
                 <PlainBadge
-                  label={`${activePixelCount} active`}
-                  tone={activePixelCount > 0 ? "success" : "neutral"}
+                  label={audience.activePixels}
+                  tone={audience.tracking ? "success" : "neutral"}
                 />
               </div>
               <p className="mt-1.5 text-xs text-muted">
-                {pixelCount} {pixelCount === 1 ? "pixel" : "pixels"} configured for storefront conversion tracking.
+                {audience.pixelSummary}
               </p>
             </div>
             <div className="mt-3">
@@ -349,7 +356,7 @@ export default async function MarketingPage({
                   <Users className="size-3.5 text-muted" aria-hidden />
                   Audience segments
                 </span>
-                <PlainBadge label={`${subscriberCount}${hasMoreSubscribers ? "+" : ""} opted in`} tone="info" />
+                <PlainBadge label={audience.optedIn} tone="info" />
               </div>
               <p className="mt-1.5 text-xs text-muted">
                 Build reusable customer segments from marketing consent, tags, and search filters.

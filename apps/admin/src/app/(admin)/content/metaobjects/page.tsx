@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../../components/page.tsx";
@@ -17,6 +18,11 @@ export default async function ContentMetaobjectsPage({
   searchParams: Promise<{ view?: string; type?: string; status?: string; q?: string }>;
 }) {
   const session = await requireServerSession();
+  // A refresh keeps the last result only for the same store, operator and grants.
+  const { principal } = session;
+  const scope = createHash("sha256").update(JSON.stringify([
+    principal.orgId, principal.consoleStoreId, principal.id, principal.role, principal.scopes,
+  ])).digest("hex");
   const params = await searchParams;
 
   const [defsRes, entriesRes, timeZone] = await Promise.all([
@@ -55,6 +61,7 @@ export default async function ContentMetaobjectsPage({
         </div>
       )}
       <MetaobjectsDashboard
+        key={scope}
         definitions={definitions}
         entries={entries}
         timeZone={timeZone}

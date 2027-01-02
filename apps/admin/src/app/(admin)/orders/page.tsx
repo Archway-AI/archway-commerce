@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Metadata } from "next";
 import { Page } from "../../../components/page.tsx";
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
@@ -44,6 +45,11 @@ function orderCue(order: OrderSummary) {
 
 export default async function OrdersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
+  // Keep selection and approval notices only for the same store, operator and grants.
+  const { principal } = session;
+  const tableScope = createHash("sha256").update(JSON.stringify([
+    principal.orgId, principal.consoleStoreId, principal.id, principal.role, principal.scopes,
+  ])).digest("hex");
   const params = flat(await searchParams);
   const now = new Date();
   const query = new URLSearchParams({ limit: "20" });
@@ -165,6 +171,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       {orderTasks && <OrderMetrics summary={summary} range={range.label} {...orderTasks} />}
       <MetricsStrip range={range.key} ranges={RANGES} basePath="/orders" params={params} metrics={metrics} />
       <IndexTable
+        key={tableScope}
         resource="orders"
         staffId={session.principal.id}
         serverSort
@@ -284,7 +291,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             path: "/orders/{id}/cancel",
             body: { reason: "other", restock: true, by: session.principal.name, cancelSubscription: false },
             tone: "danger",
-            confirm: "Cancel {n} order(s) and restock their items?",
+            confirm: "Cancel selected orders ({n}) and restock their items? This won’t cancel subscriptions. Check refund status separately.",
             overflow: true,
           },
         ]}

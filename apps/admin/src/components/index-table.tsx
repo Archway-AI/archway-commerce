@@ -7,9 +7,10 @@ import {
   ArrowDownUp, Boxes, ChevronDown, ChevronLeft, ChevronRight, Columns3, FileEdit, FileText, Gift, Link2, ListFilter, Menu as MenuIcon, MoreHorizontal, Package, Percent, Plus, Repeat, RotateCcw, Search, ShieldCheck,
   ShoppingBag, Users, X, Landmark, ShieldAlert,
 } from "lucide-react";
-import { GovernedFeedback, callAdminApi, type ActionFeedback } from "./governed-notice.tsx";
 import { captureReport, CaptureResults, type CaptureReport } from "./capture-results.tsx";
 import type { Answer } from "../lib/action-outcome.ts";
+import { APPROVER_HINT } from "../lib/format.ts";
+import { GovernedFeedback, callAdminApi, type ActionFeedback } from "./governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "./page.tsx";
 import { Badge } from "./ui/badge.tsx";
 import { Button } from "./ui/button.tsx";
@@ -149,6 +150,15 @@ export function IndexTable(props: IndexTableProps) {
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [result, setFeedback] = useState<ActionFeedback | CaptureReport | null>(null);
   const feedback = result?.kind === "captures" ? null : result;
+  // Orders is keyed by store, staff and grants. A fresh marker prevents a
+  // remount from resuming the old batch. Leave any request already sent alone.
+  const captureView = useRef<AbortSignal | null>(null);
+  useLayoutEffect(() => {
+    if (resource !== "orders") return;
+    const view = new AbortController();
+    captureView.current = view.signal;
+    return () => view.abort();
+  }, [resource, staffId]);
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -268,7 +278,7 @@ export function IndexTable(props: IndexTableProps) {
     const request = new AbortController();
     selectionRequest.current = request;
     setSelectingStore(true);
-    setFeedback(null);
+    if (result?.kind !== "captures") setFeedback(null);
     const pageItems = rows.map((r) => ({
       id: r.id,
       version: r.version ?? 1,
@@ -303,7 +313,6 @@ export function IndexTable(props: IndexTableProps) {
   const filterOnly = (): Record<string, string> => Object.fromEntries(new URLSearchParams(current));
 
   function requestBulk(a: BulkAction) {
-    if (result?.kind === "captures" && a.action !== "cm.orders.capture") setFeedback(null);
     if (a.kind === "tags") {
       setTagInput("");
       setTagFilter("");
@@ -325,6 +334,9 @@ export function IndexTable(props: IndexTableProps) {
   }
 
   async function executeBulk(a: BulkAction, tagsList?: string[], pickedCollection?: CollectionOption) {
+    const capture = resource === "orders" && a.action === "cm.orders.capture";
+    const view = capture ? captureView.current : null;
+    if (capture && (!view || view.aborted)) return;
     setBusy(true);
     setFeedback(null);
     const activeItems: StoreSelectedItem[] = storeSelection
@@ -334,7 +346,7 @@ export function IndexTable(props: IndexTableProps) {
           return { id, version: row?.version ?? 1, ...(row?.linkValue ? { linkValue: row.linkValue } : {}) };
         });
     const ids = activeItems.map((x) => x.id);
-    const captureReplies: Answer[] | null = resource === "orders" && a.action === "cm.orders.capture" ? [] : null;
+    const captureReplies: Answer[] | null = capture ? [] : null;
     let done = false;
 
     try {
@@ -404,6 +416,7 @@ export function IndexTable(props: IndexTableProps) {
             ...(a.body !== undefined ? { body: a.body } : {}),
             idempotencyKey: `ui-bulk-${a.action}-${item.id}-${crypto.randomUUID()}`,
           });
+          if (view?.aborted) return;
           captureReplies?.push(res);
           if (res.pending) {
             pending += 1;
@@ -418,6 +431,7 @@ export function IndexTable(props: IndexTableProps) {
         done = errors.length === 0;
       }
     } catch {
+      if (view?.aborted) return;
       // The request never got an answer (the network dropped): say so, and keep the selection so a retry does not mean picking the rows again.
       if (captureReplies) setFeedback(captureReport(staffId, activeItems, captureReplies));
       else setFeedback({ kind: "error", message: `${a.label} did not get an answer. Check the list before you try again: some rows may have changed.` });
@@ -426,11 +440,13 @@ export function IndexTable(props: IndexTableProps) {
       setConfirmAction(null);
       setTagAction(null);
       setCollectionAction(null);
-      if (done) {
-        clearAllSelection();
+      if (!view?.aborted) {
+        if (done) clearAllSelection();
+        router.refresh();
+        requestAnimationFrame(() => {
+          if (!view?.aborted) feedbackRef.current?.focus();
+        });
       }
-      router.refresh();
-      requestAnimationFrame(() => feedbackRef.current?.focus());
     }
   }
 
@@ -738,7 +754,7 @@ export function IndexTable(props: IndexTableProps) {
       {result?.kind === "captures" && resource === "orders" && result.staffId === staffId &&
         bulkActions.some(a => a.action === "cm.orders.capture") && (
           <div ref={feedbackRef} tabIndex={-1} className="m-3 outline-none">
-            <CaptureResults report={result} />
+            <CaptureResults report={result} approverHint={APPROVER_HINT} />
           </div>
         )}
 
