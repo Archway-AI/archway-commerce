@@ -12,7 +12,7 @@
 // Exit codes: 0 overall pass; 1 fail or incomplete; 2 usage error or refusal (a live Stripe key in the environment).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,17 @@ import { scenarioIds } from "./chaos/scenarios.ts";
 import { RELEASE, SUITES, SUITE_NAMES } from "./suites/index.ts";
 import { resolveDefaultBase, tryResolveDefaultBase } from "./suites/steps.ts";
 import { TOXIPROXY_BIN } from "./suites/chaos.ts";
-import { exitCodeOf, overallOf, renderReport, type StepResult, type Verdict } from "./verdict.ts";
+import {
+  attachComparisons,
+  attachNestedTests,
+  exitCodeOf,
+  overallOf,
+  renderReport,
+  summarizeComparisons,
+  summarizeNestedTests,
+  type StepResult,
+  type Verdict,
+} from "./verdict.ts";
 
 export { resolveDefaultBase, tryResolveDefaultBase };
 
@@ -189,10 +199,30 @@ async function printPlan(opts: Options, runid: string, env: Env) {
   }
 }
 
+function readJsonFile(path: string): unknown | undefined {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /** An interrupted run records the exit code the process ends with, 130. */
-export function buildVerdict(input: Omit<Verdict, "schema" | "overall" | "exitCode">, interrupted = false): Verdict {
+export function buildVerdict(
+  input: Omit<Verdict, "schema" | "overall" | "exitCode" | "nestedTests" | "comparisons">,
+  interrupted = false,
+): Verdict {
   const overall = overallOf(input.steps);
-  return { schema: 1, ...input, overall, exitCode: interrupted ? 130 : exitCodeOf(overall) };
+  const nestedTests = summarizeNestedTests(input.steps);
+  const comparisons = summarizeComparisons(input.steps);
+  return {
+    schema: 1,
+    ...input,
+    ...(nestedTests ? { nestedTests } : {}),
+    ...(comparisons ? { comparisons } : {}),
+    overall,
+    exitCode: interrupted ? 130 : exitCodeOf(overall),
+  };
 }
 
 async function run(opts: Options, env: Env): Promise<number> {
@@ -208,11 +238,15 @@ async function run(opts: Options, env: Env): Promise<number> {
   let interrupted: NodeJS.Signals | undefined;
 
   const finish = async (): Promise<number> => {
+    const steps = attachComparisons(
+      attachNestedTests(results, (log) => tail(join(out, log), 2000)),
+      (file) => readJsonFile(join(out, file)),
+    );
     const verdict = buildVerdict({
       suite: opts.suite, runid, startedAt, finishedAt: new Date().toISOString(), git: gitState(), node: process.versions.node,
-      postgres: (await serverVersion(env.DATABASE_URL)) ?? null, databases: { created: [...created], dropped, kept: opts.keepDb }, steps: results,
+      postgres: (await serverVersion(env.DATABASE_URL)) ?? null, databases: { created: [...created], dropped, kept: opts.keepDb }, steps,
     }, interrupted !== undefined);
-    const tails = new Map(results.filter((s) => s.status === "fail" && s.log).map((s) => [s.log!, tail(join(out, s.log!), 60)]));
+    const tails = new Map(steps.filter((s) => s.status === "fail" && s.log).map((s) => [s.log!, tail(join(out, s.log!), 60)]));
     writeFileSync(join(out, "VERDICT.json"), redact(JSON.stringify(verdict, null, 2)) + "\n");
     writeFileSync(join(out, "REPORT.md"), renderReport(verdict, tails));
     console.log(`\n[verify] ${opts.suite}: ${verdict.overall.toUpperCase()} (exit ${verdict.exitCode}). ${join(out, "VERDICT.json")} and REPORT.md`);

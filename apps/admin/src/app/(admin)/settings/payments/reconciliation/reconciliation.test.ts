@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { proxyPathProblem } from "../../../../../lib/proxy-prefixes.ts";
 import { unknownOutcomeMessage } from "../../../../../lib/settings-write.ts";
 import {
+  LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
   RESOLUTION_OPTIONS,
   RESOLVED_BIND_CANDIDATE_STATUSES,
   RESOLVED_CONFIRM_STATUSES,
@@ -19,6 +20,7 @@ import {
   isResolutionFullyResolved,
   kindLabel,
   normalizeReconciliationCounts,
+  normalizeReconciliationItem,
   parseResolveReconciliationResponse,
   providerLabel,
   recomputeReconciliationCounts,
@@ -1233,13 +1235,53 @@ describe("payment reconciliation helpers", () => {
     }
     expect(allowedResolutionsFor(makeItem("stripe", "external_refund")), "stripe:external_refund").toEqual([]);
     expect(allowedResolutionsFor(makeItem("adyen", "external_refund")), "adyen:external_refund").toEqual([]);
-    // PayPal & Braintree refund allows bind_candidate; external_refund allows confirm/mark_failed; refund_poll/credit allow mark_failed only
+    // PayPal refund allows confirm, bind_candidate, mark_failed; ordinary Braintree refund hides unsupported confirm (P2-4);
+    // Braintree late-credit exception allows confirm, bind_candidate, mark_failed; external_refund allows confirm/mark_failed; refund_poll/credit allow mark_failed only.
+    expect(allowedResolutionsFor(makeItem("paypal", "refund")), "paypal:refund").toEqual([
+      "confirm",
+      "bind_candidate",
+      "mark_failed",
+    ]);
+    expect(allowedResolutionsFor(makeItem("braintree", "refund")), "braintree:refund (ordinary)").toEqual([
+      "bind_candidate",
+      "mark_failed",
+    ]);
+    expect(
+      allowedResolutionsFor(makeItem("braintree", "refund", { lastErrorCode: "braintree_ambiguous_refund" })),
+      "braintree:refund (non-late-credit error code)",
+    ).toEqual(["bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("braintree", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR })),
+      "braintree:refund (late credit exception)",
+    ).toEqual(["confirm", "bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("stripe", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR })),
+      "stripe:refund (stays mark_failed only)",
+    ).toEqual(["mark_failed"]);
+    // Server-provided allowedResolutions takes precedence after filtering to known valid resolutions.
+    expect(
+      allowedResolutionsFor(
+        makeItem("braintree", "refund", {
+          allowedResolutions: ["bind_candidate", "bogus_action" as never, "mark_failed", "bind_candidate"],
+        }),
+      ),
+      "server-provided allowedResolutions filtered and deduplicated",
+    ).toEqual(["bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("paypal", "confirm", { allowedResolutions: [] })),
+      "server-provided empty allowedResolutions respected",
+    ).toEqual([]);
+    expect(
+      normalizeReconciliationItem({
+        ...makeItem("braintree", "refund"),
+        allowedResolutions: ["confirm", "unknown_op" as never, "confirm"],
+        lastErrorCode: "  late_credit_after_failed_refund  ",
+      }),
+    ).toMatchObject({
+      allowedResolutions: ["confirm"],
+      lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+    });
     for (const provider of ["paypal", "braintree"] as const) {
-      expect(allowedResolutionsFor(makeItem(provider, "refund")), `${provider}:refund`).toEqual([
-        "confirm",
-        "bind_candidate",
-        "mark_failed",
-      ]);
       expect(allowedResolutionsFor(makeItem(provider, "external_refund")), `${provider}:external_refund`).toEqual([
         "confirm",
         "mark_failed",
@@ -1266,7 +1308,17 @@ describe("payment reconciliation helpers", () => {
     expect(bindOpt!.description.toLowerCase()).not.toContain("stripe");
     expect(bindOpt!.label.toLowerCase()).not.toContain("stripe");
 
-    // defaultResolutionFor never selects an option unsupported by (provider, kind) even if candidates/reason suggest it.
+    // defaultResolutionFor never selects an option unsupported by (provider, kind, lastErrorCode) even without candidates.
+    expect(
+      defaultResolutionFor(makeItem("braintree", "refund", { candidates: [] })),
+      "ordinary Braintree refund without candidates defaults to bind_candidate, never confirm",
+    ).toBe("bind_candidate");
+    expect(
+      defaultResolutionFor(
+        makeItem("braintree", "refund", { candidates: [], lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR }),
+      ),
+      "late-credit Braintree refund without candidates allows confirm",
+    ).toBe("confirm");
     expect(
       defaultResolutionFor(
         makeItem("stripe", "refund", {
@@ -1279,7 +1331,19 @@ describe("payment reconciliation helpers", () => {
     ).toBe("confirm");
     expect(resolutionOptionsFor(makeItem("stripe", "refund")).map((o) => o.value)).toEqual(["mark_failed"]);
 
-    // buildResolutionPayload rejects disallowed resolutions.
+    // buildResolutionPayload rejects disallowed resolutions (including confirm on ordinary Braintree refund).
+    expect(
+      buildResolutionPayload(makeItem("braintree", "refund"), {
+        resolution: "confirm",
+        reason: "Trying generic confirm on ordinary Braintree refund",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      buildResolutionPayload(makeItem("braintree", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR }), {
+        resolution: "confirm",
+        reason: "Confirming verified Braintree late credit",
+      }),
+    ).toMatchObject({ ok: true });
     expect(
       buildResolutionPayload(makeItem("stripe", "refund"), {
         resolution: "bind_candidate",
@@ -1295,7 +1359,74 @@ describe("payment reconciliation helpers", () => {
     ).toMatchObject({ ok: false });
   });
 
-  it("matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses + 22 allowed resolutions)", () => {
+  it("P1-16: rejects HTTP 200 envelope errors (top-level and nested userErrors, error, errors, success=false, applied=false) and mismatched resolution/operationId in validator and HTTP client", async () => {
+    const validBase = {
+      ok: true,
+      operationId: "op-admin-1",
+      operation: "confirm",
+      provider: "stripe",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "paid",
+      nextDueAt: null,
+    };
+
+    for (const [label, extra] of [
+      ["non-empty userErrors", { userErrors: [{ field: null, message: "Operation locked", code: "CONFLICT" }] }],
+      ["non-empty error", { error: "downstream write failed" }],
+      ["non-empty errors", { errors: [{ message: "ledger failed" }] }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["nested data.userErrors", { data: { userErrors: [{ field: null, message: "Nested lock", code: "CONFLICT" }] } }],
+      ["nested result.error", { result: { error: "nested capture failure" } }],
+      ["nested payload.error", { payload: { error: "payload capture failure" } }],
+      ["nested response.userErrors", { response: { userErrors: [{ field: null, message: "response conflict", code: "CONFLICT" }] } }],
+      ["nested data.ok=false", { data: { ok: false } }],
+      ["nested result.success=false", { result: { success: false } }],
+    ] as const) {
+      const payload = { ...validBase, ...extra };
+      expect(parseResolveReconciliationResponse(payload, "op-admin-1", "confirm", "confirm"), label).toBeNull();
+      expect(reconciliationResponseContradiction(payload as unknown as ResolveReconciliationResponse), label).not.toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-admin-1",
+          { resolution: "confirm", reason: "Verify" },
+          "recon-env-err",
+          "confirm",
+        );
+        expect(res.kind, `${label} (HTTP client)`).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // Mismatched operationId and resolution rejected in validator and HTTP client.
+    expect(parseResolveReconciliationResponse(validBase, "op-other", "confirm", "confirm")).toBeNull();
+    expect(parseResolveReconciliationResponse(validBase, "op-admin-1", "confirm", "mark_failed")).toBeNull();
+    const mismatchCases: readonly [string, string, "confirm" | "mark_failed"][] = [
+      ["mismatched operationId", "op-other", "confirm"],
+      ["mismatched resolution", "op-admin-1", "mark_failed"],
+    ];
+    for (const [label, reqOpId, reqRes] of mismatchCases) {
+      vi.stubGlobal("fetch", async () => Response.json(validBase, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          reqOpId,
+          { resolution: reqRes, reason: "Verify" },
+          `recon-mm-${reqOpId}-${reqRes}`,
+          "confirm",
+        );
+        expect(res.kind, label).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("matches 100% of shared src/payments/reconciliation-contract.fixtures.json across validator and HTTP client (P1-16 & P2-4)", async () => {
     const fixturePath = fileURLToPath(
       new URL("../../../../../../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url),
     );
@@ -1307,47 +1438,212 @@ describe("payment reconciliation helpers", () => {
         description: string;
         provider: string;
         operation: string;
+        lastErrorCode?: string | null;
         expected: string[];
       }[];
       resolveResponseCases: {
         id: string;
         description: string;
         expectValid: boolean;
-        payload: Record<string, unknown> & { operationId: string; resolved: boolean };
+        envelopeError?: boolean;
+        request?: { operationId?: string; resolution?: string };
+        payload: Record<string, unknown> & { operationId: string; resolution?: string; resolved: boolean };
       }[];
     };
 
-    expect(fixtures.allowedResolutionsCases.length).toBeGreaterThanOrEqual(22);
+    expect(fixtures.allowedResolutionsCases.length).toBeGreaterThanOrEqual(25);
     const seenAllowed = new Set<string>();
     for (const tc of fixtures.allowedResolutionsCases) {
       expect(seenAllowed.has(tc.id), `duplicate allowedResolutionsCases id: ${tc.id}`).toBe(false);
       seenAllowed.add(tc.id);
       expect(
-        allowedResolutionsFor({ provider: tc.provider as ReconciliationItem["provider"], kind: tc.operation }),
+        allowedResolutionsFor({
+          provider: tc.provider as ReconciliationItem["provider"],
+          kind: tc.operation,
+          ...(tc.lastErrorCode !== undefined ? { lastErrorCode: tc.lastErrorCode } : {}),
+        }),
         `${tc.id}: ${tc.description}`,
       ).toEqual(tc.expected);
     }
 
-    expect(fixtures.resolveResponseCases.length).toBeGreaterThanOrEqual(67);
+    expect(fixtures.resolveResponseCases.length).toBeGreaterThanOrEqual(75);
+    const knownResolutions = new Set(["confirm", "bind_candidate", "refund_or_void", "mark_failed"]);
     const seenResolve = new Set<string>();
     for (const tc of fixtures.resolveResponseCases) {
       expect(seenResolve.has(tc.id), `duplicate resolveResponseCases id: ${tc.id}`).toBe(false);
       seenResolve.add(tc.id);
-      const parsed = parseResolveReconciliationResponse(tc.payload, tc.payload.operationId);
-      const contradiction = reconciliationResponseContradiction(tc.payload as unknown as ResolveReconciliationResponse);
+      const reqOperationId = tc.request?.operationId ?? (typeof tc.payload.operationId === "string" ? tc.payload.operationId : "op_1");
+      const reqResolution = (
+        tc.request?.resolution ??
+        (typeof tc.payload.resolution === "string" && knownResolutions.has(tc.payload.resolution)
+          ? tc.payload.resolution
+          : "confirm")
+      ) as ReconciliationItem["provider"] extends string ? "confirm" | "bind_candidate" | "refund_or_void" | "mark_failed" : never;
+
+      const parsed = parseResolveReconciliationResponse(
+        tc.payload,
+        reqOperationId,
+        undefined,
+        tc.request?.resolution,
+      );
+      const contradiction = reconciliationResponseContradiction(
+        tc.payload as unknown as ResolveReconciliationResponse,
+        undefined,
+        tc.request?.resolution,
+        reqOperationId,
+      );
+
+      vi.stubGlobal("fetch", async () => Response.json(tc.payload, { status: 200 }));
+      let httpResult: Awaited<ReturnType<typeof resolveReconciliationOperation>>;
+      try {
+        httpResult = await resolveReconciliationOperation(
+          reqOperationId,
+          {
+            resolution: reqResolution,
+            ...(reqResolution === "bind_candidate" ? { providerReferenceId: "ref_1" } : {}),
+            reason: "shared fixture verification",
+          },
+          `fixture-${tc.id}`,
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
       if (tc.expectValid) {
         expect(parsed, `${tc.id}: ${tc.description}`).not.toBeNull();
         expect(contradiction, `${tc.id}: ${tc.description}`).toBeNull();
         expect(isResolutionFullyResolved(parsed!), `${tc.id}: ${tc.description}`).toBe(tc.payload.resolved === true);
+        expect(httpResult.kind, `${tc.id} (HTTP): ${tc.description}`).toBe("ok");
+        if (httpResult.kind === "ok") {
+          expect(isResolutionFullyResolved(httpResult.data), `${tc.id} (HTTP): ${tc.description}`).toBe(tc.payload.resolved === true);
+        }
       } else {
         expect(parsed, `${tc.id} (${tc.description}) must be rejected`).toBeNull();
         expect(contradiction, `${tc.id} (${tc.description}) must report contradiction`).not.toBeNull();
-        expect(
-          isResolutionFullyResolved(tc.payload as unknown as ResolveReconciliationResponse),
-          `${tc.id} (${tc.description}) must never be considered resolved`,
-        ).toBe(false);
+        expect(httpResult.kind, `${tc.id} (HTTP: ${tc.description}) must be rejected`).toBe("error");
+        if (!tc.request) {
+          expect(
+            isResolutionFullyResolved(tc.payload as unknown as ResolveReconciliationResponse),
+            `${tc.id} (${tc.description}) must never be considered resolved`,
+          ).toBe(false);
+        }
       }
     }
+  });
+
+  it("matches Server contract on 2,500+ adversarial reconciliation mutations with 0 discrepancies (P1-16)", async () => {
+    const fixturePath = fileURLToPath(
+      new URL("../../../../../../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url),
+    );
+    const serverContractUrl = new URL(
+      "../../../../../../../../src/payments/reconciliation-contract.ts",
+      import.meta.url,
+    ).href;
+    const { validateReconciliationResolveResponse } = (await import(/* @vite-ignore */ serverContractUrl)) as {
+      validateReconciliationResolveResponse: (
+        raw: unknown,
+        expected?: { operationId?: string | null; resolution?: string | null },
+      ) => { ok: boolean };
+    };
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: { id: string; expectValid: boolean; payload: Record<string, unknown> }[];
+    };
+    const validBases = fixtures.resolveResponseCases.filter((tc) => tc.expectValid);
+    expect(validBases.length).toBeGreaterThanOrEqual(28);
+
+    const flipCase = (s: string): string => (s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase());
+    const titleCase = (s: string): string => (s.length > 0 ? s[0]!.toUpperCase() + s.slice(1).toLowerCase() : s);
+    const knownResolutions = new Set(["confirm", "refund_or_void", "bind_candidate", "mark_failed"]);
+    const stringEnumFields = ["operation", "provider", "resolution", "state", "resolutionStatus", "providerStatus", "nextDueAt", "operationId"] as const;
+    const requiredFields = ["ok", "operationId", "resolution", "state", "resolutionStatus", "resolved", "providerStatus", "nextDueAt"] as const;
+    const invalidDates: unknown[] = ["not-a-date", "2027-99-99", "2027-02-30T00:00:00Z", " 2027-01-02T00:00:00Z ", "2027-01-02", 12345, ""];
+    const flagMutations: [string, Record<string, unknown>][] = [
+      ["unknown=true", { unknown: true }],
+      ["uncertain=true", { uncertain: true }],
+      ["failed=true", { failed: true }],
+      ["refused=true", { refused: true }],
+      ["declined=true", { declined: true }],
+      ["rejected=true", { rejected: true }],
+      ["error=true", { error: true }],
+      ["pending=true", { pending: true }],
+      ["approvalId", { approvalId: "appr_1" }],
+      ["approvalRequired=true", { approvalRequired: true }],
+      ["requiresApproval=true", { requiresApproval: true }],
+      ["ok=false", { ok: false }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["error=str", { error: "downstream failure" }],
+      ["errors=arr", { errors: [{ message: "err" }] }],
+      ["userErrors=arr", { userErrors: [{ message: "uerr" }] }],
+      ["errorMessage=str", { errorMessage: "emsg" }],
+      ["failureReason=str", { failureReason: "declined" }],
+    ];
+    const statusOutcomeValues = ["failed", "declined", "pending", "unknown", "error", "processing", "requires_action", "needs_approval"] as const;
+
+    let totalMutations = 0;
+    const discrepancies: string[] = [];
+    const check = (label: string, payload: Record<string, unknown>, reqOpId: string, reqResolution: string) => {
+      totalMutations++;
+      const serverValid = validateReconciliationResolveResponse(payload, { operationId: reqOpId, resolution: reqResolution }).ok;
+      const adminValid = parseResolveReconciliationResponse(payload, reqOpId, undefined, reqResolution) !== null;
+      if (serverValid !== adminValid) {
+        discrepancies.push(`${label}: server=${serverValid} admin=${adminValid}`);
+      }
+    };
+
+    for (const tc of validBases) {
+      const base = tc.payload;
+      const reqOpId = String(base.operationId);
+      const reqResolution = typeof base.resolution === "string" && knownResolutions.has(base.resolution) ? base.resolution : "confirm";
+
+      check(`${tc.id}::base`, { ...base }, reqOpId, reqResolution);
+      for (const field of stringEnumFields) {
+        const val = base[field];
+        if (typeof val !== "string") continue;
+        check(`${tc.id}::pad-both:${field}`, { ...base, [field]: ` ${val} ` }, reqOpId, reqResolution);
+        check(`${tc.id}::pad-lead:${field}`, { ...base, [field]: ` ${val}` }, reqOpId, reqResolution);
+        check(`${tc.id}::pad-trail:${field}`, { ...base, [field]: `${val} ` }, reqOpId, reqResolution);
+        check(`${tc.id}::flip-case:${field}`, { ...base, [field]: flipCase(val) }, reqOpId, reqResolution);
+        check(`${tc.id}::title-case:${field}`, { ...base, [field]: titleCase(val) }, reqOpId, reqResolution);
+      }
+      for (const wrapKey of ["data", "result", "payload"] as const) {
+        check(`${tc.id}::wrap-clean:${wrapKey}`, { [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-status-failed:${wrapKey}`, { status: "failed", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-ok-false:${wrapKey}`, { ok: false, [wrapKey]: { ...base } }, reqOpId, reqResolution);
+        check(`${tc.id}::wrap-status-pending:${wrapKey}`, { status: "pending", [wrapKey]: { ...base } }, reqOpId, reqResolution);
+      }
+      for (const badDate of invalidDates) {
+        check(`${tc.id}::bad-nextDueAt:${String(badDate)}`, { ...base, nextDueAt: badDate }, reqOpId, reqResolution);
+      }
+      for (const [fLabel, patch] of flagMutations) {
+        check(`${tc.id}::root-flag:${fLabel}`, { ...base, ...patch }, reqOpId, reqResolution);
+        check(`${tc.id}::data-flag:${fLabel}`, { ...base, data: { ...patch } }, reqOpId, reqResolution);
+        check(`${tc.id}::result-flag:${fLabel}`, { ...base, result: { ...patch } }, reqOpId, reqResolution);
+      }
+      check(`${tc.id}::data-opposite-resolved`, { ...base, data: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      check(`${tc.id}::result-opposite-resolved`, { ...base, result: { resolved: !base.resolved } }, reqOpId, reqResolution);
+      for (const st of statusOutcomeValues) {
+        check(`${tc.id}::root-status:${st}`, { ...base, status: st }, reqOpId, reqResolution);
+        check(`${tc.id}::root-outcome:${st}`, { ...base, outcome: st }, reqOpId, reqResolution);
+        check(`${tc.id}::data-status:${st}`, { ...base, data: { status: st } }, reqOpId, reqResolution);
+        check(`${tc.id}::result-outcome:${st}`, { ...base, result: { outcome: st } }, reqOpId, reqResolution);
+      }
+      for (const field of requiredFields) {
+        const clone = { ...base };
+        delete clone[field];
+        check(`${tc.id}::missing:${field}`, clone, reqOpId, reqResolution);
+      }
+      check(`${tc.id}::wrong-type:ok-str`, { ...base, ok: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:resolved-str`, { ...base, resolved: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:checkoutReleased-str`, { ...base, checkoutReleased: "true" }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:operation-null`, { ...base, operation: null }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:provider-null`, { ...base, provider: null }, reqOpId, reqResolution);
+      check(`${tc.id}::wrong-type:operationId-num`, { ...base, operationId: 12345 }, reqOpId, reqResolution);
+    }
+
+    expect(totalMutations).toBeGreaterThanOrEqual(2500);
+    expect(discrepancies).toEqual([]);
   });
 });
 
@@ -1557,6 +1853,19 @@ describe("ReconciliationQueue component", () => {
       ...BRAINTREE_AMBIGUOUS,
       operationId: "op-bt-refund",
     };
+    const braintreeRefundNoCandidates: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-refund-empty",
+      candidates: [],
+    };
+    const braintreeLateCredit: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-late-credit",
+      reason: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      allowedResolutions: ["confirm", "bind_candidate", "mark_failed"],
+      candidates: [],
+    };
     const manualVoid: ReconciliationItem = {
       ...STRIPE_PENDING,
       operationId: "op-void-1",
@@ -1564,7 +1873,16 @@ describe("ReconciliationQueue component", () => {
       kind: "order_void",
       reason: "void_unknown",
     };
-    const matrix = [stripeCapture, stripeConfirm, stripeRefund, paypalRefund, braintreeRefund, manualVoid];
+    const matrix = [
+      stripeCapture,
+      stripeConfirm,
+      stripeRefund,
+      paypalRefund,
+      braintreeRefund,
+      braintreeRefundNoCandidates,
+      braintreeLateCredit,
+      manualVoid,
+    ];
 
     hooks.active = true;
     const render = () => {
@@ -1585,7 +1903,9 @@ describe("ReconciliationQueue component", () => {
     };
 
     const cases: [string, string[], string][] = [
-      ["op-bt-refund", ["confirm", "bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-refund", ["bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-refund-empty", ["bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-late-credit", ["confirm", "bind_candidate", "mark_failed"], "confirm"],
       ["op-st-refund", ["mark_failed"], "mark_failed"],
       ["op-pp-refund", ["confirm", "bind_candidate", "mark_failed"], "confirm"],
       ["op-st-cap", ["confirm", "mark_failed"], "confirm"],

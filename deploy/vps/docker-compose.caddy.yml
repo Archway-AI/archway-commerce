@@ -1,6 +1,6 @@
 # Single-VPS Compose stack with Caddy TLS (see deploy/vps/README.md and docs/self-hosting.md).
 # Set ARCHWAY_IMAGE_TAG (or COMMERCE_IMAGE_TAG) in .env to pin a release tag without a leading `v`
-# (for example 0.1.0-beta.14). To pin immutable image digests instead, set ARCHWAY_ENGINE_IMAGE
+# (for example 0.1.0-beta.20). To pin immutable image digests instead, set ARCHWAY_ENGINE_IMAGE
 # and ARCHWAY_ADMIN_IMAGE to full `@sha256:...` references (engine and admin have distinct digests).
 services:
   db:
@@ -20,7 +20,7 @@ services:
 
   # Only this job uses the database owner to migrate and provision the runtime login.
   db-init:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.14}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.20}}}"
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
@@ -34,7 +34,7 @@ services:
       disable: true
 
   app:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.14}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.20}}}"
     restart: unless-stopped
     depends_on:
       db:
@@ -89,7 +89,7 @@ services:
       ARCHWAY_OPS_SLACK_CHANNEL: "${ARCHWAY_OPS_SLACK_CHANNEL:-}"
 
   admin:
-    image: "${ARCHWAY_ADMIN_IMAGE:-ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.14}}}"
+    image: "${ARCHWAY_ADMIN_IMAGE:-ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.20}}}"
     restart: unless-stopped
     depends_on:
       app:
@@ -107,7 +107,7 @@ services:
       ARCHWAY_MEDIA_ORIGINS: "${ARCHWAY_MEDIA_ORIGINS:-}"
 
   cron:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.14}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.20}}}"
     command: ["node", "scripts/docker-cron.ts"]
     restart: on-failure
     depends_on:

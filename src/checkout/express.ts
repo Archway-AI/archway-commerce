@@ -19,11 +19,12 @@ import { currentShopSettings, type ExpressWallet, type ShopSettings } from "../s
 import { adyenExpressEnabled, adyenReturnUrl, adyenWallets } from "./adyen.ts";
 import { isEmail } from "./assets/fields.js";
 import { revisionOf } from "./braintree.ts";
+import { isBraintreeUnproven3dsMarket } from "./braintree-3ds.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { checkoutFraudDevice } from "./checkout-page.ts";
 import { quoteSnapshotRates } from "./live-quote.ts";
 import { createSession } from "./core.ts";
-import { canCapturePayment, checkoutPolicy, checkoutTaxProvider, CheckoutRefused, previewCart, previewCheckout, quoteTender, type Created } from "./start.ts";
+import { braintreeRouteHasProven3ds, canCapturePayment, checkoutPolicy, checkoutTaxProvider, CheckoutRefused, previewCart, previewCheckout, quoteTender, type Created } from "./start.ts";
 
 const capabilities: Record<PaymentProviderId, readonly ExpressWallet[]> = {
   paypal: ["paypal", "venmo"],
@@ -73,6 +74,11 @@ async function configuration(db: Db, deps: CheckoutDeps, orgId: string, settings
       const connected = candidates.filter(r => r.connected);
       if (primary === "stripe" && (connected.length !== 1 || connected[0].merchantAccountId !== route.merchantAccountId ||
           (connected[0].stripeAccount ?? undefined) !== deps.stripeAccount)) provider = null;
+      if (
+        primary === "braintree" &&
+        !isBraintreeUnproven3dsMarket({ shopCountry: policy.country, shippingCountry: countryCode }) &&
+        !((deps.braintreeThreeDSecure ?? "off") !== "off" && braintreeRouteHasProven3ds(db, deps, route, currency))
+      ) provider = null;
       if (policy.captureMethod !== "automatic" && canCapturePayment(db, deps, route, currency)) captureMethod = policy.captureMethod;
     } catch { provider = null; }
   } else if (primary !== "stripe" || deps.stripeAccount) provider = null;

@@ -68,7 +68,7 @@ export const contract: Suite = {
     ]);
     return [
       resetDatabase(ctx),
-      { kind: "run", name: "public reference conformance (no database)", command: ["node", "conformance/reference/run.ts", "--report", join(ctx.out, "reference-conformance.json")] },
+      { kind: "run", name: "public reference conformance (no database)", command: ["node", "conformance/reference/run.ts", "--report", join(ctx.out, "reference-conformance.json")], expect: /^PASS: reference\b/m },
       { kind: "run", name: "seed shop A (mock.shop)", command: ["node", "scripts/seed-mockshop.ts"], env: withMain, gate: true, timeoutMs: 10 * 60_000 },
       { kind: "run", name: "seed shop B (mock.shop, --second-shop)", command: ["node", "scripts/seed-mockshop.ts", "--second-shop"], env: withMain, gate: true, timeoutMs: 10 * 60_000 },
       { kind: "run", name: "register the dev customer-account client", command: ["node", "scripts/seed-customer-account.ts"], env: withMain, gate: true },

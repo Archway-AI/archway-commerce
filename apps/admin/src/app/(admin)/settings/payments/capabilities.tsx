@@ -63,7 +63,12 @@ export function ProviderCapabilities({
   taxMode?: TaxModeResponse["taxMode"] | null;
 }) {
   const notices = paymentCapabilityNotices({ payments, routingTargets, taxMode });
-  const validation = validatePaymentsViewConfiguration({ payments, routingTargets, taxMode });
+  const validation = validatePaymentsViewConfiguration({
+    payments,
+    routingTargets,
+    taxMode,
+    shopCountry: payments.shopCountry ?? null,
+  });
   const blockingIssues = validation.issues.filter((i) => i.severity === "block");
 
   return (

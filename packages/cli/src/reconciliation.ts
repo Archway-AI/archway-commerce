@@ -118,21 +118,19 @@ const BINDABLE_REFUND_RESOLUTIONS: readonly Resolution[] = Object.freeze(["confi
 const MARK_FAILED_ONLY_RESOLUTIONS: readonly Resolution[] = Object.freeze(["mark_failed"]);
 
 function allowedResolutionsForReconciliation(provider: string, operation: string): readonly Resolution[] {
-  const normalizedProvider = provider.trim().toLowerCase();
-  const normalizedOperation = operation.trim();
-  if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider) || !normalizedOperation) {
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(provider) || !operation) {
     return EMPTY_RESOLUTIONS;
   }
-  if (normalizedOperation === "external_refund") {
-    return BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+  if (operation === "external_refund") {
+    return BIND_CANDIDATE_PROVIDERS.has(provider)
       ? CONFIRM_AND_FAIL_RESOLUTIONS
       : EMPTY_RESOLUTIONS;
   }
-  switch (normalizedOperation) {
+  switch (operation) {
     case "confirm":
       return CHECKOUT_CONFIRM_RESOLUTIONS;
     case "refund":
-      return BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+      return BIND_CANDIDATE_PROVIDERS.has(provider)
         ? BINDABLE_REFUND_RESOLUTIONS
         : MARK_FAILED_ONLY_RESOLUTIONS;
     case "refund_poll":
@@ -234,11 +232,10 @@ function isAllowedResolvedProviderStatus(
     return false;
   }
   if (operation !== undefined && operation !== null) {
-    const op = operation.trim();
-    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
       return false;
     }
-    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution];
     return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
   }
   return true;
@@ -393,12 +390,294 @@ async function readJsonBody(res: Response, url: string, token: string, retryHint
   }
 }
 
-function errorDetail(body: unknown): string {
-  if (isPlainObject(body)) {
-    const msg = body.error ?? body.message;
-    if (typeof msg === "string" && msg.trim()) return `: ${msg.trim()}`;
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const m = ISO_TIMESTAMP_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
   }
-  return "";
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
+function isCanonicalNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value === value.trim();
+}
+
+const RECON_FAILURE_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "failed",
+  "error",
+  "refused",
+  "declined",
+  "rejected",
+  "denied",
+  "cancelled",
+  "canceled",
+  "expired",
+  "provider_failed",
+  "payment_failed",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "authorization_expired",
+]);
+
+const RECON_CONTRADICTORY_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "pending",
+  "processing",
+  "unknown",
+  "uncertain",
+  "requires_action",
+  "requires_confirmation",
+  "requires_capture",
+  "requires_payment_method",
+  "requires_review",
+  "pending_approval",
+  "needs_approval",
+  "approved",
+  "reconciling",
+  "needs_manual_resolution",
+  "queued",
+  "in_progress",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "pending_settlement",
+  "pending_provider",
+  "ownership_bound_pending",
+  "provider_pending",
+  "local_settlement_pending",
+  "checkout_release_pending",
+  "action",
+  "authorizing",
+  "open",
+  "due",
+  "unpaid",
+  "overdue",
+]);
+
+const RECON_POSITIVE_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "resolved",
+  "confirmed",
+  "applied",
+  "succeeded",
+  "paid",
+  "completed",
+  "settled",
+  "captured",
+]);
+
+const RECON_APPROVAL_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "pending_approval",
+  "needs_approval",
+  "required",
+]);
+
+function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasEnvelopeErrorList(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyEnvelopeErrorValue(value);
+}
+
+function hasBasicEnvelopeError(body: Record<string, unknown>): boolean {
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (
+      obj.ok === false
+      || obj.success === false
+      || obj.applied === false
+      || obj.failed === true
+      || obj.refused === true
+      || obj.declined === true
+      || obj.rejected === true
+      || isNonEmptyEnvelopeErrorValue(obj.error)
+      || hasEnvelopeErrorList(obj.errors)
+      || hasEnvelopeErrorList(obj.userErrors)
+      || isNonEmptyEnvelopeErrorValue(obj.errorMessage)
+      || isNonEmptyEnvelopeErrorValue(obj.failureReason)
+    ) {
+      return true;
+    }
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(body, 0);
+}
+
+function inspectReconciliationEnvelope(body: Record<string, unknown>): "none" | "envelope_error" | "contradiction" {
+  const visited = new WeakSet<object>();
+  let sawEnvelopeError = false;
+  let sawContradiction = false;
+  const rootResolved = body.resolved === true;
+  const rootUnresolved = body.resolved === false;
+
+  const walk = (value: unknown, depth: number): void => {
+    if (sawEnvelopeError || depth > 5 || value === null || typeof value !== "object") return;
+    if (visited.has(value)) return;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        walk(item, depth + 1);
+        if (sawEnvelopeError) return;
+      }
+      return;
+    }
+    const obj = value as Record<string, unknown>;
+    if (
+      obj.ok === false
+      || obj.success === false
+      || obj.applied === false
+      || obj.failed === true
+      || obj.refused === true
+      || obj.declined === true
+      || obj.rejected === true
+      || isNonEmptyEnvelopeErrorValue(obj.error)
+      || hasEnvelopeErrorList(obj.errors)
+      || hasEnvelopeErrorList(obj.userErrors)
+      || isNonEmptyEnvelopeErrorValue(obj.errorMessage)
+      || isNonEmptyEnvelopeErrorValue(obj.failureReason)
+    ) {
+      sawEnvelopeError = true;
+      return;
+    }
+    if (
+      obj.unknown === true
+      || obj.uncertain === true
+      || obj.requiresApproval === true
+      || obj.approvalRequired === true
+      || (typeof obj.approvalId === "string" && obj.approvalId.trim().length > 0)
+      || ((rootResolved || obj.resolved === true) && obj.pending === true)
+      || (rootResolved && obj.resolved === false)
+      || (rootUnresolved && obj.resolved === true)
+    ) {
+      sawContradiction = true;
+    }
+    if (isPlainObject(obj.approval)) {
+      const appr = obj.approval;
+      const apprStatus = typeof appr.status === "string" ? appr.status.trim().toLowerCase() : null;
+      if (
+        (typeof appr.id === "string" && appr.id.trim().length > 0)
+        || (typeof appr.approvalId === "string" && appr.approvalId.trim().length > 0)
+        || appr.required === true
+        || appr.approvalRequired === true
+        || appr.requiresApproval === true
+        || (apprStatus !== null && RECON_APPROVAL_PENDING_STATUSES.has(apprStatus))
+      ) {
+        sawContradiction = true;
+      }
+    }
+    for (const key of ["status", "outcome"] as const) {
+      if (!(key in obj) || obj[key] === undefined || obj[key] === null) continue;
+      const raw = obj[key];
+      if (typeof raw === "string") {
+        const norm = raw.trim().toLowerCase();
+        if (RECON_FAILURE_STATUS_OR_OUTCOME.has(norm)) {
+          sawEnvelopeError = true;
+          return;
+        }
+        if (
+          RECON_CONTRADICTORY_STATUS_OR_OUTCOME.has(norm)
+          || (rootUnresolved && RECON_POSITIVE_STATUS_OR_OUTCOME.has(norm))
+        ) {
+          sawContradiction = true;
+        }
+      } else if (key === "status" && typeof raw === "number") {
+        if (raw >= 400 && raw < 500 && raw !== 408) {
+          sawEnvelopeError = true;
+          return;
+        }
+        if (raw >= 500 || raw === 408 || raw === 202 || raw < 200 || raw >= 300) {
+          sawContradiction = true;
+        }
+      }
+    }
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object") {
+        walk(child, depth + 1);
+        if (sawEnvelopeError) return;
+      }
+    }
+  };
+
+  walk(body, 0);
+  if (sawEnvelopeError) return "envelope_error";
+  if (sawContradiction) return "contradiction";
+  return "none";
+}
+
+function extractErrorMessage(value: unknown, depth = 0, visited = new WeakSet<object>()): string | null {
+  if (depth > 5 || value === null || typeof value !== "object") return null;
+  if (visited.has(value)) return null;
+  visited.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractErrorMessage(item, depth + 1, visited);
+      if (found) return found;
+    }
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of ["error", "errorMessage", "failureReason", "message"] as const) {
+    const candidate = obj[key];
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (isPlainObject(candidate) && typeof candidate.message === "string" && candidate.message.trim()) {
+      return candidate.message.trim();
+    }
+  }
+  for (const listKey of ["userErrors", "errors"] as const) {
+    const list = obj[listKey];
+    if (Array.isArray(list) && list.length > 0) {
+      const first = list[0];
+      if (typeof first === "string" && first.trim()) return first.trim();
+      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
+        return first.message.trim();
+      }
+    }
+  }
+  for (const child of Object.values(obj)) {
+    if (child !== null && typeof child === "object") {
+      const found = extractErrorMessage(child, depth + 1, visited);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function errorDetail(body: unknown): string {
+  const msg = extractErrorMessage(body);
+  return msg ? `: ${msg}` : "";
 }
 
 export async function listReconciliation(o: ListReconciliationOptions): Promise<ReconciliationListResponse> {
@@ -467,10 +746,16 @@ function isPendingApprovalResponse(value: ReconciliationResolveResponse): value 
   return !("resolutionStatus" in value) && (value.status === "pending_approval" || value.status === "approved");
 }
 
+export type ExpectedReconciliationIdentity = {
+  operationId?: string | null;
+  resolution?: string | null;
+};
+
 export function parseReconciliationResolveResponse(
   body: unknown,
   httpStatus = 200,
   retryHint?: string,
+  expected?: ExpectedReconciliationIdentity,
 ): ReconciliationResolveResponse {
   const suffix = retryHint ? ` ${retryHint}` : "";
   if (!isPlainObject(body)) {
@@ -479,7 +764,14 @@ export function parseReconciliationResolveResponse(
   if (body.ok === false) {
     throw new Error(`the engine rejected the reconciliation resolution (ok=false)${errorDetail(body)}.${suffix}`);
   }
-  if (httpStatus === 202 || body.status === "pending_approval" || body.status === "approved") {
+  const hasReconWireFields = "resolutionStatus" in body || "resolved" in body;
+  if (
+    !hasReconWireFields
+    && (httpStatus === 202 || body.status === "pending_approval" || body.status === "approved")
+  ) {
+    if (hasBasicEnvelopeError(body)) {
+      throw new Error(`the engine rejected the reconciliation resolution (response contains error)${errorDetail(body)}.${suffix}`);
+    }
     if (body.status !== "pending_approval" && body.status !== "approved") {
       throw new Error(`the engine answered HTTP ${httpStatus} without a valid approval status.${suffix}`);
     }
@@ -490,11 +782,22 @@ export function parseReconciliationResolveResponse(
     return body as ReconciliationPendingApprovalResponse;
   }
 
-  const rawState = nonEmptyString(body.state)?.toLowerCase() ?? null;
+  const envelope = inspectReconciliationEnvelope(body);
+  if (envelope === "envelope_error") {
+    throw new Error(`the engine rejected the reconciliation resolution (response contains error)${errorDetail(body)}.${suffix}`);
+  }
+  if (envelope === "contradiction") {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with a contradictory reconciliation response (contradictory execution flag, approval metadata, or status/outcome).${suffix}`,
+    );
+  }
+
+  const rawState = typeof body.state === "string" ? body.state : null;
   const nonTerminalResolvedState = body.resolved === true && rawState !== null && NON_TERMINAL_STATES.has(rawState);
   const missingOrInvalid: string[] = [];
   if (body.ok !== true) missingOrInvalid.push("ok=true");
-  if (!nonEmptyString(body.operationId)) missingOrInvalid.push("operationId (non-empty string)");
+  const operationId = isCanonicalNonEmptyString(body.operationId) ? body.operationId : null;
+  if (!operationId) missingOrInvalid.push("operationId (non-empty canonical string)");
   if (typeof body.resolution !== "string" || !(RESOLUTIONS as readonly string[]).includes(body.resolution)) {
     missingOrInvalid.push(`resolution (${RESOLUTIONS.join("|")})`);
   }
@@ -513,24 +816,24 @@ export function parseReconciliationResolveResponse(
   if (typeof body.resolved !== "boolean") missingOrInvalid.push("resolved (boolean)");
   if (
     !("providerStatus" in body)
-    || (body.providerStatus !== null && !nonEmptyString(body.providerStatus))
+    || (body.providerStatus !== null && !isCanonicalNonEmptyString(body.providerStatus))
   ) {
-    missingOrInvalid.push("providerStatus (non-empty string|null)");
+    missingOrInvalid.push("providerStatus (non-empty canonical string|null)");
   }
   if (
     !("nextDueAt" in body)
-    || (body.nextDueAt !== null && !nonEmptyString(body.nextDueAt))
+    || (body.nextDueAt !== null && !isValidIsoTimestamp(body.nextDueAt))
   ) {
-    missingOrInvalid.push("nextDueAt (non-empty string|null)");
+    missingOrInvalid.push("nextDueAt (ISO-8601 timestamp|null)");
   }
   if ("checkoutReleased" in body && body.checkoutReleased !== undefined && typeof body.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased (boolean)");
   }
-  if ("operation" in body && body.operation !== undefined && !nonEmptyString(body.operation)) {
-    missingOrInvalid.push("operation (non-empty string)");
+  if ("operation" in body && body.operation !== undefined && (typeof body.operation !== "string" || !Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, body.operation))) {
+    missingOrInvalid.push("operation (canonical reconciliation operation)");
   }
-  if ("provider" in body && body.provider !== undefined && !nonEmptyString(body.provider)) {
-    missingOrInvalid.push("provider (non-empty string)");
+  if ("provider" in body && body.provider !== undefined && (typeof body.provider !== "string" || !KNOWN_RECONCILIATION_PROVIDERS.has(body.provider))) {
+    missingOrInvalid.push("provider (canonical lowercase provider)");
   }
   if (missingOrInvalid.length > 0) {
     throw new Error(
@@ -545,17 +848,24 @@ export function parseReconciliationResolveResponse(
   const providerStatus = body.providerStatus as string | null;
   const nextDueAt = body.nextDueAt as string | null;
   const checkoutReleased = body.checkoutReleased as boolean | undefined;
-  const operation = nonEmptyString(body.operation);
-  const provider = nonEmptyString(body.provider);
+  const operation = typeof body.operation === "string" ? body.operation : null;
+  const provider = typeof body.provider === "string" ? body.provider : null;
 
-  const normalizedProviderStatus = providerStatus === null ? null : providerStatus.trim().toLowerCase();
-  const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
-  const normalizedProvider = provider === null ? null : provider.toLowerCase();
+  const normalizedProviderStatus = providerStatus === null ? null : providerStatus.toLowerCase();
+  const hasNextDueAt = isValidIsoTimestamp(nextDueAt);
   const contradictions: string[] = [];
-  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+  const expectedOperationId = nonEmptyString(expected?.operationId);
+  const expectedResolution = nonEmptyString(expected?.resolution);
+  if (expectedOperationId && operationId !== expectedOperationId) {
+    contradictions.push(`operationId=${operationId} does not match requested operationId=${expectedOperationId}`);
+  }
+  if (expectedResolution && resolution !== expectedResolution) {
+    contradictions.push(`resolution=${resolution} does not match requested resolution=${expectedResolution}`);
+  }
+  if (provider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(provider)) {
     contradictions.push(`unknown provider=${provider}`);
   }
-  if (resolution === "bind_candidate" && (normalizedProvider === null || !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))) {
+  if (resolution === "bind_candidate" && (provider === null || !BIND_CANDIDATE_PROVIDERS.has(provider))) {
     contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider ?? "missing"})`);
   }
   if (operation !== null) {
@@ -564,11 +874,11 @@ export function parseReconciliationResolveResponse(
     } else if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution]) {
       contradictions.push(`resolution=${resolution} is not allowed for operation=${operation}`);
     } else if (
-      normalizedProvider !== null
-      && KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)
-      && !allowedResolutionsForReconciliation(normalizedProvider, operation).includes(resolution)
+      provider !== null
+      && KNOWN_RECONCILIATION_PROVIDERS.has(provider)
+      && !allowedResolutionsForReconciliation(provider, operation).includes(resolution)
     ) {
-      contradictions.push(`resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${operation}`);
+      contradictions.push(`resolution=${resolution} is not allowed for provider=${provider} operation=${operation}`);
     }
   }
   if (resolved) {
@@ -690,7 +1000,7 @@ export async function resolveReconciliation(
     throw new Error(scrub(`the engine answered ${res.status}${errorDetail(body)}${suffix}`, o.token));
   }
   try {
-    const parsed = parseReconciliationResolveResponse(body, res.status, retryHint);
+    const parsed = parseReconciliationResolveResponse(body, res.status, retryHint, { operationId, resolution });
     return { idempotencyKey, httpStatus: res.status, response: parsed };
   } catch (e) {
     throw new Error(scrub((e as Error).message, o.token));
@@ -815,7 +1125,10 @@ export function formatReconciliationResolution(
   result: { idempotencyKey: string; httpStatus?: number; response: ReconciliationResolveResponse },
   fallback: { operationId: string; resolution: string; providerReferenceId?: string },
 ): string {
-  const parsed = parseReconciliationResolveResponse(result.response, result.httpStatus ?? 200);
+  const parsed = parseReconciliationResolveResponse(result.response, result.httpStatus ?? 200, undefined, {
+    operationId: fallback.operationId,
+    resolution: fallback.resolution,
+  });
 
   if (isPendingApprovalResponse(parsed)) {
     const id = parsed.operationId ?? parsed.operationKey ?? fallback.operationId;

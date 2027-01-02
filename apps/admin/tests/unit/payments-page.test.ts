@@ -143,3 +143,68 @@ it("highlights open reconciliation count on /settings/payments when unresolved o
   expect(html).toContain("Review queue (3)");
   expect(html).toContain('href="/settings/payments/reconciliation"');
 });
+
+it("shows Not accepting payments and a blocking Braintree 3DS conflict for a non-US/CA store", async () => {
+  stubPaymentsFetch({
+    shopCountry: "AU",
+    provider: {
+      id: "braintree",
+      name: "Braintree",
+      connected: true,
+      mode: "test",
+      livePaymentsAllowed: false,
+      usable: false,
+      problems: [
+        "Braintree requires a US or CA store and shipping destination while 3DS linkage is unproven (store country is AU). Switch to Stripe or update your store country.",
+      ],
+    },
+    methods: [
+      { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards are unavailable." },
+      { id: "paypal", name: "PayPal", enabled: false, detail: "Through Braintree." },
+      { id: "venmo", name: "Venmo", enabled: false, detail: "Through Braintree, for eligible US shoppers." },
+      { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." },
+      { id: "manual", name: "Manual payments", enabled: true, detail: "Staff can mark a draft order as paid." },
+    ],
+    capture: { method: "automatic", options: ["automatic", "manual", "manual_on_fulfill"], detail: "Capture payment at checkout." },
+  });
+
+  const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(html).toContain("Not accepting payments");
+  expect(html).not.toContain("Accepting payments");
+  expect(html).toContain("No payment method is active");
+  expect(html).toContain("Braintree requires a US or CA store and shipping destination while 3DS linkage is unproven (store country is AU)");
+  expect(html).toContain('data-testid="provider-compatibility-conflicts"');
+  expect(html).toContain('data-testid="compatibility-issue-braintree_3ds_restriction"');
+});
+
+it("shows wallets active and cards blocked when a US Braintree store sets 3DS policy to required", async () => {
+  stubPaymentsFetch({
+    shopCountry: "US",
+    provider: {
+      id: "braintree",
+      name: "Braintree",
+      connected: true,
+      mode: "test",
+      livePaymentsAllowed: false,
+      usable: true,
+      problems: [
+        "Braintree card payments are blocked while 3D Secure 2 is set to required without proven 3DS linkage. Eligible Braintree wallets remain available, or switch to Stripe for 3DS cards.",
+      ],
+    },
+    methods: [
+      { id: "braintree", name: "Cards through Braintree", enabled: false, detail: "Cards are blocked." },
+      { id: "paypal", name: "PayPal", enabled: true, detail: "Through Braintree." },
+      { id: "venmo", name: "Venmo", enabled: true, detail: "Through Braintree, for eligible US shoppers." },
+      { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." },
+      { id: "manual", name: "Manual payments", enabled: true, detail: "Staff can mark a draft order as paid." },
+    ],
+    capture: { method: "automatic", options: ["automatic", "manual", "manual_on_fulfill"], detail: "Capture payment at checkout." },
+  });
+
+  const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(html).toContain("Accepting payments");
+  expect(html).toContain("PayPal, Venmo");
+  expect(html).not.toContain("Cards through Braintree, PayPal");
+  expect(html).toContain("Braintree card payments are blocked while 3D Secure 2 is set to required");
+  expect(html).toContain('data-testid="capability-notice-braintree-cards-blocked"');
+});

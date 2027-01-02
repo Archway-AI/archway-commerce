@@ -7,6 +7,229 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.20] - 2027-01-02
+
+### Fixed
+
+- Hardened Playwright E2E strict-mode locator determinism in
+  `apps/admin/tests/e2e/custui1.spec.ts` (exact text match on persisted
+  `Data export recorded` privacy request row so fast `router.refresh()` never
+  collides with the `Privacy data export recorded.` feedback banner) and
+  `apps/admin/tests/e2e/set2.spec.ts` / `setx.spec.ts` (scoped secret
+  replacement controls to `<main>` with `{ exact: true }` on `"Secret key"`
+  so Next.js streaming SSR `<div hidden id="S:0">` templates never collide
+  with `"Replace secret key"`).
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.20`.
+
+## [0.1.0-beta.19] - 2027-01-02
+
+### Fixed
+
+- Carried `shopCountry` from `base.cm__shops` through `loadPaymentRouteState`,
+  `checkoutPaymentReadiness`, `buildPaymentsView`, `PaymentsView`, and
+  Merchant Admin Settings (`capabilities.ts`, `capabilities.tsx`,
+  `page.tsx`, `routing-rules.tsx`) so Merchant Admin Braintree readiness,
+  card availability, and routing-rule validation match actual checkout
+  geographic and 3DS enforcement across US, Canada, Australia, EEA, UK, and
+  unknown store countries.
+- Prevented explicit mixed-ID lists in approval outcomes or refund plans
+  (`body.refundIds`, `body.legs`, `body.refunds`, `refundPlan.refundIds`)
+  from latching unresolved alias counts into `summaryExpectedLegCount` or
+  `expectedLegCount` in `apps/admin/src/lib/refund-exec.ts`, while keeping
+  missing-row fail-closed guards intact across reloads.
+- Bound `cm.order.collect_balance` response validation to the requested
+  `idOrNumber` order identity across both `src/governance/http.ts` and
+  `packages/mcp/src/tools.ts`, and gave explicit `approvalId` /
+  `approvalRequired` metadata identical precedence ahead of financial success
+  classification across direct and governed paths (0 discrepancies across 69
+  shared fixtures and 114 adversarial mutations).
+- Unified flat wire-payload parsing, untrimmed exact enum/identifier
+  matching, strict ISO-8601 `nextDueAt` validation, and deep contradictory
+  flag/envelope inspection across Server, Governance, Admin, CLI, Direct MCP,
+  and Governed MCP reconciliation validators (0 discrepancies across 118
+  shared resolve fixtures, 25 option fixtures, and 2,500+ adversarial
+  mutations).
+- Surfaced executed/passed/skipped/failed conformance comparison counts in
+  `VERDICT.json` and `REPORT.md`, required nonempty parseable Playwright
+  summaries across separated summary lines for every required browser family,
+  and added `src/checkout/braintree-3ds.test.ts`,
+  `src/shop/payments-usable.test.ts`, and `src/shop/payments-admin.test.ts`
+  to `RELEASE_SAFETY_TESTS` in `scripts/verify/suites/money.ts`.
+
+### Changed
+
+- Narrowed `README.md` wording for GitHub Codespaces startup and
+  `pnpm verify release` public release verification vs separate external
+  Shopify oracle and credentialed provider qualification.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.19`.
+
+## [0.1.0-beta.18] - 2027-01-02
+
+### Fixed
+
+- Kept the persisted `expectedLegCount` floor separate from transient
+  unresolved alias observations in `apps/admin/src/lib/refund-exec.ts` so
+  serialized legacy mixed-ID coordinated refund receipts no longer latch
+  inflated leg counts (`2 -> 3` or `18 -> 19`) when a bridging refund row is
+  temporarily absent, while preserving missing-row fail-closed guards across
+  reloads.
+- Unified `cm.order.collect_balance` outcome and schedule classification
+  across direct MCP (`packages/mcp/src/tools.ts`) and redacted Governance
+  summaries (`src/governance/http.ts`) so nested contradictory schedule lists
+  and conflicting `status`/`state`/`outcome` combinations never produce
+  governed `Applied` outcomes (verified across 49 shared fixtures in
+  `src/governance/balance-collection-contract.fixtures.json` with 0
+  discrepancies).
+- Unified recursive envelope error detection (`ok: false`, `success: false`,
+  `applied: false`, and nested `error`/`errors`/`userErrors`/`errorMessage`/
+  `failureReason` fields) across Server, Merchant Admin, CLI, Direct MCP, and
+  Governed MCP reconciliation validators (verified across 97 resolve-response
+  fixtures and 25 option fixtures in
+  `src/payments/reconciliation-contract.fixtures.json` with 0 discrepancies).
+- Aligned Braintree checkout routing, card selection, express quotes, and
+  Merchant Admin payment capability validation (`src/checkout/core.ts`,
+  `start.ts`, `routing.ts`, `braintree-3ds.ts`, `express.ts`,
+  `src/payments/braintree-sdk.ts`,
+  `apps/admin/src/app/(admin)/settings/payments/capabilities.ts`) to require
+  both shop country and shipping destination in `US` or `CA` whenever
+  `threeDSecureLinkageProven` is false, regardless of 3DS policy mode.
+- Required all 22 provider matrix scenarios (including all 3 PostgreSQL-backed
+  scenarios and their `backing === "postgres"` metadata) in
+  `scripts/verify/provider-matrix-harness.ts`, `stripe-sandbox-harness.ts`,
+  and `scripts/verify/suites/money.ts`.
+- Fixed the `REPORT.md` single-step rerun example in `scripts/verify/verdict.ts`
+  to pair the example step with its own suite, and marked aggregate verdicts
+  `incomplete` (exit 1) when required browser steps report unexpected nested
+  skips, interruptions, or did-not-run tests.
+- Auto-derived GitHub Codespaces forwarded checkout and Admin URLs in
+  `examples/demo-storefront/server.ts` and
+  `examples/demo-storefront/docker-compose.storefront.yml` from Codespaces
+  environment variables or strictly validated forwarded host headers.
+
+### Changed
+
+- Added source-vs-restored count-equality assertions to the Day-2 backup and
+  restore drill in `docs/self-hosting.md` before dropping
+  `commerce_restore_check`.
+- Disclosed `src/orders/fence.ts` order-edit, exchange, and item-refund
+  restrictions in `README.md` and `docs/shopify-compatibility.md`.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.18`.
+
+## [0.1.0-beta.17] - 2027-01-02
+
+### Fixed
+
+- Canonicalized local and provider refund ID aliases (`id`, `stripeRefundId`,
+  `providerRefundId`, `giftTransactionId`) and separated the authoritative
+  `summaryExpectedLegCount` floor in `apps/admin/src/lib/refund-exec.ts` so
+  coordinated refund recovery never inflates expected leg counts or stalls
+  when a local refund ID acquires a provider refund ID mid-recovery.
+- Enforced owning-operation fences and current-attempt attribution under PG18
+  locks on direct pending PayPal refund resolution in
+  `src/payments/reconciliation-api.ts` and `src/payments/paypal-adapter.ts`
+  so historical failed-attempt tags cannot settle or fail a retried PayPal
+  refund.
+- Bound `cm.order.collect_balance` success classification to the requested
+  `scheduleId` across both direct MCP responses (`packages/mcp/src/tools.ts`)
+  and redacted Governance summaries (`src/governance/http.ts`,
+  `requestedScheduleMatched`).
+- Validated raw exact-case reconciliation resolve payloads (rejecting
+  mixed-case tokens, `error`/`errors`/`userErrors`, and mismatched
+  `operationId`/`resolution`) before Governance summary projection and across
+  Server, Admin, CLI, MCP direct, and Governance-to-MCP approval paths (0
+  mismatches across 81 shared fixtures).
+- Derived per-item `allowedResolutions` and `lastErrorCode` on reconciliation
+  items so Merchant Admin hides unsupported generic `confirm` on ordinary
+  Braintree refunds while preserving it for `late_credit_after_failed_refund`
+  exceptions.
+- Aligned the Day-2 backup and restore drill in `docs/self-hosting.md` to use
+  one `BACKUP_FILE` variable and guard cleanup behind successful restore and
+  verification queries.
+- Seeded the offline Shopify taxonomy sample (`aa-2-1`) in
+  `apps/admin/scripts/e2e-engine.mjs` so all 491 Merchant Admin Playwright
+  browser tests execute with 0 conditional skips, and surfaced nested
+  Playwright pass/skip/fail counts in `scripts/verify/verdict.ts` and
+  `cli.ts`.
+
+### Changed
+
+- Added port `4321` (`Demo Storefront`) forwarding to
+  `.devcontainer/devcontainer.json`.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.17`.
+
+## [0.1.0-beta.16] - 2027-01-02
+
+### Fixed
+
+- Serialized immediate product-media mutations (`add`, `reorder`, `alt` text,
+  `remove`, and file uploads) through a FIFO commit queue with monotonic local
+  edit tracking in `apps/admin/src/lib/media-list.ts` and
+  `apps/admin/src/app/(admin)/products/product-editor.tsx` so an earlier
+  in-flight `PUT /products/:id/media` or refresh response cannot overwrite
+  newer local caption edits or fire premature saved feedback.
+- Scoped `adminparity1.spec.ts` refund-quote freshness assertions to `<main>`
+  so React 19 streaming SSR hidden nodes never collide with live refund
+  recalculation status locators.
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.16`.
+
+## [0.1.0-beta.15] - 2027-01-02
+
+### Fixed
+
+- Selected an open packable order (skipping cancelled, closed, fulfilled,
+  refunded, and voided orders) for the `/settings/packing-slips` template
+  preview in `apps/admin/src/app/(admin)/settings/packing-slips/page.tsx` and
+  `preview-order.ts`, preventing `"nothing left to pack"` preview errors when
+  the shop's newest order has already shipped or been cancelled.
+- Isolated the marketing-consent mutation test in
+  `apps/admin/tests/e2e/admin.spec.ts` onto a dedicated throwaway customer so
+  the full shared-shop `main` Playwright family keeps seeded customer state
+  clean across all 35 spec files.
+
+### Changed
+
+- Refreshed measured Apple Silicon benchmark observations in `README.md` and
+  `docs/architecture.md` with `v0.1.0-beta.14` (`bf4920d6`) measurements
+  (`19.9 s` prebuilt quickstart, `1.40 s` cold / `0.66 s` warm strict refund
+  tour, `123 ms` zero-warning `doctor --demo`).
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.15`.
+
 ## [0.1.0-beta.14] - 2027-01-02
 
 ### Added
@@ -605,7 +828,13 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.20...HEAD
+[0.1.0-beta.20]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.19...v0.1.0-beta.20
+[0.1.0-beta.19]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.18...v0.1.0-beta.19
+[0.1.0-beta.18]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...v0.1.0-beta.18
+[0.1.0-beta.17]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...v0.1.0-beta.17
+[0.1.0-beta.16]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...v0.1.0-beta.16
+[0.1.0-beta.15]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...v0.1.0-beta.12

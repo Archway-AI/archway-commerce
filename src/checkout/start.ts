@@ -66,6 +66,8 @@ import { checkoutRoute, observeSession, type CheckoutCandidate, type CheckoutRul
 import { activeCheckoutRuleWhereSql, isPrimaryProviderAllowed, paymentRoutesSql, selectCandidateRoute, stripeRouteBindingValid } from "./payment-readiness.ts";
 import type { Route } from "../payments/port.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
+import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
+import { isBraintreeUnproven3dsMarket } from "./braintree-3ds.ts";
 import { paymentsFor } from "../shop/payments.ts";
 import { assertStripeRoute } from "../payments/events.ts";
 import { checkoutSession, releaseCheckout, type CheckoutRoute } from "./release.ts";
@@ -287,6 +289,7 @@ type PrepareInputs = PrepareOptions & Pick<CheckoutDeps, "stripeAccount" | "stri
   storefrontFree?: Pick<Ctx, "language" | "country"> & { currency: string; step: StorefrontStep };
   liveQuote?: LiveQuote | null;
   canCapture?: (route: Route, currency: string) => boolean;
+  hasProvenBraintree3ds?: (route: Route, currency: string) => boolean;
 };
 export type Superseded = { route: CheckoutRoute; kind: "superseded"; orgId: string; checkoutId: string; stripeSessionId: string | null; createdAt: Date };
 
@@ -318,6 +321,24 @@ export function canCapturePayment(db: Db, deps: Pick<CheckoutDeps, "registry" | 
   return gateway.capabilities.supportsManualCapture && gateway.route.live === route.live &&
     gateway.route.orgId === orgId && gateway.route.accountId === route.accountId &&
     gateway.route.paymentProvider === paymentProvider && gateway.route.merchantAccountId === merchantAccountId;
+}
+
+export function braintreeRouteHasProven3ds(db: Db, deps: Pick<CheckoutDeps, "registry">, route: Route, currency: string): boolean {
+  if (route.paymentProvider !== "braintree" || !deps.registry) return false;
+  let gateway: CommerceBraintree | undefined;
+  try {
+    gateway = deps.registry(route.orgId, { db, route, currency }).get(route.merchantAccountId) as CommerceBraintree | undefined;
+  } catch {
+    return false;
+  }
+  return Boolean(
+    gateway?.threeDSecureLinkageProven === true &&
+      gateway.route.live === route.live &&
+      gateway.route.orgId === route.orgId &&
+      gateway.route.accountId === route.accountId &&
+      gateway.route.paymentProvider === "braintree" &&
+      gateway.route.merchantAccountId === route.merchantAccountId,
+  );
 }
 
 export async function previewCart<T>(db: Db, orgId: string, price: (tx: Tx) => Promise<T>): Promise<T> {
@@ -485,7 +506,16 @@ async function runPrepareCheckout(
   // Asked with no transaction open: no connection or lock waits on a carrier.
   const orgId = opts.agentSource || opts.selectedShippingOptionId ? undefined : deps.paymentsShop ?? orgInScope();
   const { liveQuote, tipping } = await checkoutQuoteInputs(db, orgId, deps.liveRates, token, keyHash, now());
-  const inputs: PrepareInputs = { ...opts, liveQuote, tipping, canCapture: (route, currency) => canCapturePayment(db, deps, route, currency), stripeAccount: deps.stripeAccount, stripeLiveAllowed: deps.stripeLiveAllowed, stripeLivemode: deps.stripeLivemode };
+  const inputs: PrepareInputs = {
+    ...opts,
+    liveQuote,
+    tipping,
+    canCapture: (route, currency) => canCapturePayment(db, deps, route, currency),
+    hasProvenBraintree3ds: (route, currency) => braintreeRouteHasProven3ds(db, deps, route, currency),
+    stripeAccount: deps.stripeAccount,
+    stripeLiveAllowed: deps.stripeLiveAllowed,
+    stripeLivemode: deps.stripeLivemode,
+  };
   try {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const runStart = pendingRuns.length;
@@ -1168,11 +1198,31 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   const primary = opts.hostedCard?.provider ?? (opts.paypalLive !== undefined ? "paypal" : opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
   const live = storefrontFree || skipProviderRouting ? false : opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
   const fixedPrice = !plans.size && !deferred && !inputs.giftCards.length && !useStoreCredit && taxProvider === "none" && !opts.agentSource;
-  const embeddedMarket = ["US", "CA"].includes(inputs.shopCountry) && ["US", "CA"].includes(inputs.destination.country);
+  const embeddedMarket = isBraintreeUnproven3dsMarket({ shopCountry: inputs.shopCountry, shippingCountry: inputs.destination.country });
   const hasAddress = !shipping || Boolean(cart.deliveryAddress?.address1 && cart.deliveryAddress.city && cart.deliveryAddress.countryCode);
   const modes = { ...opts.modes, [primary]: live };
+  const braintreeRouteProven = (candidateRoute: Route) =>
+    Boolean(opts.braintreeSCA && opts.hasProvenBraintree3ds?.(candidateRoute, cart.currency));
+  let ineligibleBraintreeIds: Set<string> | undefined;
   if (!fixedPrice || !hasAddress || !embeddedMarket) {
-    if (!fixedPrice || !hasAddress || !opts.braintreeSCA) delete modes.braintree;
+    if (!fixedPrice || !hasAddress || !opts.braintreeSCA) {
+      delete modes.braintree;
+    } else {
+      let anyProvenBraintree = false;
+      for (const candidateRoute of policy.routes) {
+        if (candidateRoute.provider !== "braintree" || candidateRoute.live !== live || candidateRoute.retired || !candidateRoute.accepting || !candidateRoute.active) continue;
+        const resolvedRoute: Route = {
+          orgId,
+          paymentProvider: "braintree",
+          accountId: candidateRoute.accountId,
+          merchantAccountId: candidateRoute.merchantAccountId,
+          live: candidateRoute.live,
+        };
+        if (braintreeRouteProven(resolvedRoute)) anyProvenBraintree = true;
+        else (ineligibleBraintreeIds ??= new Set()).add(candidateRoute.merchantAccountId);
+      }
+      if (!anyProvenBraintree) delete modes.braintree;
+    }
     delete modes.nmi;
     delete modes.authorizenet;
   }
@@ -1180,7 +1230,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (!fixedPrice || !hasAddress || !cart.buyerEmail) delete modes.adyen;
   const smart = !skipProviderRouting && totalMinor > 0n && policy.rules.length && !opts.agentSource
     ? checkoutRoute(orgId, policy.routes, policy.rules, modes, live, checkoutId,
-      { currency: cart.currency, amountMinor: totalMinor, country: cart.deliveryAddress?.countryCode })
+      { currency: cart.currency, amountMinor: totalMinor, country: cart.deliveryAddress?.countryCode }, ineligibleBraintreeIds)
     : undefined;
   const provider = smart?.paymentProvider ?? primary;
   if (opts.express && provider !== opts.express.provider) throw new CheckoutRefused("payments_unavailable", "The payment route changed.");
@@ -1223,6 +1273,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       throw new CheckoutRefused("unavailable", "Add your delivery address to the cart before paying.");
     }
     const selected = paymentRoute(unavailable);
+    if (provider === "braintree" && !embeddedMarket && !braintreeRouteProven(selected)) throw unavailable;
     if (provider === "braintree") braintreeRoute = selected;
     else if (provider === "paypal") paypalRoute = selected;
     else hostedCardRoute = selected;
