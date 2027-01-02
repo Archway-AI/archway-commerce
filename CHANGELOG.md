@@ -7,6 +7,63 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.18] - 2027-01-02
+
+### Fixed
+
+- Kept the persisted `expectedLegCount` floor separate from transient
+  unresolved alias observations in `apps/admin/src/lib/refund-exec.ts` so
+  serialized legacy mixed-ID coordinated refund receipts no longer latch
+  inflated leg counts (`2 -> 3` or `18 -> 19`) when a bridging refund row is
+  temporarily absent, while preserving missing-row fail-closed guards across
+  reloads.
+- Unified `cm.order.collect_balance` outcome and schedule classification
+  across direct MCP (`packages/mcp/src/tools.ts`) and redacted Governance
+  summaries (`src/governance/http.ts`) so nested contradictory schedule lists
+  and conflicting `status`/`state`/`outcome` combinations never produce
+  governed `Applied` outcomes (verified across 49 shared fixtures in
+  `src/governance/balance-collection-contract.fixtures.json` with 0
+  discrepancies).
+- Unified recursive envelope error detection (`ok: false`, `success: false`,
+  `applied: false`, and nested `error`/`errors`/`userErrors`/`errorMessage`/
+  `failureReason` fields) across Server, Merchant Admin, CLI, Direct MCP, and
+  Governed MCP reconciliation validators (verified across 97 resolve-response
+  fixtures and 25 option fixtures in
+  `src/payments/reconciliation-contract.fixtures.json` with 0 discrepancies).
+- Aligned Braintree checkout routing, card selection, express quotes, and
+  Merchant Admin payment capability validation (`src/checkout/core.ts`,
+  `start.ts`, `routing.ts`, `braintree-3ds.ts`, `express.ts`,
+  `src/payments/braintree-sdk.ts`,
+  `apps/admin/src/app/(admin)/settings/payments/capabilities.ts`) to require
+  both shop country and shipping destination in `US` or `CA` whenever
+  `threeDSecureLinkageProven` is false, regardless of 3DS policy mode.
+- Required all 22 provider matrix scenarios (including all 3 PostgreSQL-backed
+  scenarios and their `backing === "postgres"` metadata) in
+  `scripts/verify/provider-matrix-harness.ts`, `stripe-sandbox-harness.ts`,
+  and `scripts/verify/suites/money.ts`.
+- Fixed the `REPORT.md` single-step rerun example in `scripts/verify/verdict.ts`
+  to pair the example step with its own suite, and marked aggregate verdicts
+  `incomplete` (exit 1) when required browser steps report unexpected nested
+  skips, interruptions, or did-not-run tests.
+- Auto-derived GitHub Codespaces forwarded checkout and Admin URLs in
+  `examples/demo-storefront/server.ts` and
+  `examples/demo-storefront/docker-compose.storefront.yml` from Codespaces
+  environment variables or strictly validated forwarded host headers.
+
+### Changed
+
+- Added source-vs-restored count-equality assertions to the Day-2 backup and
+  restore drill in `docs/self-hosting.md` before dropping
+  `commerce_restore_check`.
+- Disclosed `src/orders/fence.ts` order-edit, exchange, and item-refund
+  restrictions in `README.md` and `docs/shopify-compatibility.md`.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.18`.
+
 ## [0.1.0-beta.17] - 2027-01-02
 
 ### Fixed
@@ -702,7 +759,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.18...HEAD
+[0.1.0-beta.18]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [0.1.0-beta.17]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [0.1.0-beta.16]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...v0.1.0-beta.16
 [0.1.0-beta.15]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...v0.1.0-beta.15
