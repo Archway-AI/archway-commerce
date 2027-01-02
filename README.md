@@ -4,6 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](docs/database.md)
 [![Rust/WASM](https://img.shields.io/badge/Functions-Rust%2FWASM-dea584.svg)](docs/functions.md)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1)
 
 Archway Commerce is a self-hostable, Apache-2.0 headless commerce engine. It includes hosted checkout, Merchant Admin, Rust/Wasm pricing in integer minor units, PostgreSQL tenant row-level security and governed MCP tools.
 
@@ -12,6 +13,10 @@ Archway Commerce is a self-hostable, Apache-2.0 headless commerce engine. It inc
 Liquid themes, most legacy REST resources and embedded App Bridge iframes are outside scope. B2B, POS and Flow-style automation are [Phase 2 plans](ROADMAP.md). Check the [workflow limits](docs/shopify-compatibility.md) or [compare engines](docs/comparison.md).
 
 Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's free Astro 7 starter themes at [archwayai.com/themes](https://www.archwayai.com/themes). Looking for managed hosting? **Archway Cloud** (managed Commerce, Console, and Growth Kit) is in invite-only Early Access at [archwayai.com/cloud](https://www.archwayai.com/cloud).
+
+[![Order #1001 checkout-to-refund demo](docs/assets/checkout-to-refund-demo.gif)](docs/assets/checkout-to-refund-demo.gif)
+
+*Live walkthrough captured on `v0.1.0-beta.12`: Order `#1001` hosted checkout (`PAID`) through Merchant Admin full refund (`REFUNDED`) and gift card balance restoration (`CA$100 -> CA$72.50 -> CA$100`).*
 
 | Merchant Admin orders | Merchant Admin products |
 | --- | --- |
@@ -80,24 +85,34 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 
 ## Quickstart
 
-Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run from the repository root:
+Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or launch in one click with [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1).
 
 ```sh
-# Boot from prebuilt GHCR images without a local build (37.5 s on Apple Silicon with warm postgres:18; see docs/architecture.md#startup-timing-breakdown)
-./scripts/quickstart.sh --prebuilt
-
-# Or build locally and boot the stack
-./scripts/quickstart.sh
-
-# Add --mcp to print ready-to-paste configs for Claude Code, Cursor, and Claude Desktop
-./scripts/quickstart.sh --prebuilt --mcp
+git clone https://github.com/Archway-AI/archway-commerce.git
+cd archway-commerce
+./scripts/quickstart.sh --prebuilt --tour
 ```
 
-Run the [Node 26 tour](examples/tour.ts) without installing dependencies or supplying Stripe keys. It checks discovery and readiness, then builds a cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`. The release tour opens the zero-balance checkout review with GET and confirms with an explicit POST. Older builds can place the order on GET. Supply the owner key for the Admin order read. Use the [release smoke check](scripts/release-smoke.ts) for strict assertions.
+`--prebuilt --tour` pulls the published GHCR images (`37.5 s` on Apple Silicon with warm `postgres:18`; see [docs/architecture.md#startup-timing-breakdown](docs/architecture.md#startup-timing-breakdown)), bootstraps PostgreSQL 18 with forced tenant RLS, seeds `mock.shop`, proves tenant isolation, mints a one-time demo owner key, and runs [`examples/tour.ts --strict --refund`](examples/tour.ts) in memory (without writing the owner key to disk or process arguments) to verify Order `#1001` from `$0` hosted checkout (`PAID`) through full refund (`REFUNDED`) and gift-card restoration.
+
+Add `--mcp` to also mint a 30-day agent key and print ready-to-paste MCP configs for Claude Code, Cursor, and Claude Desktop, or omit `--prebuilt` to build locally:
+
+```sh
+# Boot + live Order #1001 checkout-to-refund tour + ready-to-paste MCP configs
+./scripts/quickstart.sh --prebuilt --tour --mcp
+
+# Boot prebuilt images without running the tour
+./scripts/quickstart.sh --prebuilt
+
+# Build locally from source and boot the stack
+./scripts/quickstart.sh
+```
+
+To run the standalone [checkout-to-refund tour](examples/tour.ts) step-by-step on your host without installing npm dependencies or supplying Stripe keys, export the owner key printed by quickstart (works on Node 22.18+, Node 24 LTS, and Node 26; pass `--experimental-strip-types` on Node 22.6 to 22.17). When host Node is older than 22.6 or absent, `./scripts/quickstart.sh --prebuilt --tour` runs the tour automatically with Node 26 inside the `app` container. Use the [release smoke check](scripts/release-smoke.ts) for release-gate assertions.
 
 ```sh
 export ARCHWAY_OWNER_KEY='cmk_...' # Replace with the key printed by quickstart
-node examples/tour.ts
+node examples/tour.ts --strict --refund
 ```
 
 `scripts/quickstart.sh` creates a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It starts `db-init` once to bootstrap PostgreSQL 18 migrations, forced tenant RLS, and the `commerce_app` role before `app`, `admin`, and `cron` boot, seeds `mock.shop`, runs `scripts/runtime-proof.ts`, mints a demo owner `cmk_...` key, checks `/health` and `/ready`, and prints the discovery, GraphQL Playground, and Merchant Admin URLs. Stop the stack with `docker compose down` (or `docker compose -f docker-compose.prebuilt.yml down` for `--prebuilt`).

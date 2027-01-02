@@ -5,6 +5,7 @@ umask 077
 DEMO_ORG_ID="00000000-0000-4000-8000-000000000001"
 COMPOSE_FILE="docker-compose.yml"
 PREBUILT=0
+WITH_TOUR=0
 WITH_MCP=0
 ALLOW_LEGACY_IMAGE=0
 API_VERSION="2026-10"
@@ -13,13 +14,15 @@ REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ADMIN_SESSION_SEC
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--prebuilt] [--mcp] [--allow-legacy-image] [-h|--help]
+Usage: ./scripts/quickstart.sh [--prebuilt] [--tour] [--mcp] [--allow-legacy-image] [-h|--help]
 
 Boot Archway Commerce locally with Docker Compose, PostgreSQL 18 forced tenant
 RLS, seeded mock.shop catalog data, tenant-isolation proof, and a demo owner key.
 
 Options:
   --prebuilt            Use prebuilt GHCR images (docker-compose.prebuilt.yml) instead of building locally.
+  --tour                Run the strict checkout-to-refund tour right after boot using the minted
+                        demo owner key in memory (never written to disk or process arguments).
   --mcp                 Also mint a 30-day agent key and print ready-to-paste MCP configs
                         (claude mcp add, Cursor and Claude Desktop) with --toolsets core.
   --allow-legacy-image  Permit HTTP 404 from /ready when running an older image tag that predates /ready.
@@ -165,6 +168,116 @@ json_string() {
   printf '"%s"' "$value"
 }
 
+node_tour_mode() {
+  local raw="$1" major minor rest
+  raw="${raw#v}"
+  raw="${raw%%$'\r'*}"
+  raw="${raw%%$'\n'*}"
+  if [[ "$raw" != *.* ]]; then
+    printf 'unsupported:%s' "${raw:-unknown}"
+    return 0
+  fi
+  major="${raw%%.*}"
+  rest="${raw#*.}"
+  minor="${rest%%.*}"
+  if ! [[ "$major" =~ ^[0-9]+$ ]] || ! [[ "$minor" =~ ^[0-9]+$ ]]; then
+    printf 'unsupported:%s' "${raw:-unknown}"
+    return 0
+  fi
+  if [ "$major" -ge 24 ]; then
+    printf 'native'
+  elif [ "$major" -eq 23 ]; then
+    if [ "$minor" -ge 6 ]; then
+      printf 'native'
+    else
+      printf 'strip-types-flag'
+    fi
+  elif [ "$major" -eq 22 ]; then
+    if [ "$minor" -ge 18 ]; then
+      printf 'native'
+    elif [ "$minor" -ge 6 ]; then
+      printf 'strip-types-flag'
+    else
+      printf 'unsupported:v%s' "$raw"
+    fi
+  else
+    printf 'unsupported:v%s' "$raw"
+  fi
+}
+
+run_quickstart_tour() {
+  local api_url="$1" admin_url="$2" owner_key="$3" repo_root="$4" commerce_port="$5"
+  shift 5
+  local compose_cmd=("$@")
+  local tour_script="${repo_root}/examples/tour.ts"
+  if [ ! -f "$tour_script" ]; then
+    echo "Tour script not found at ${tour_script}." >&2
+    return 1
+  fi
+
+  local host_node_ver="" node_mode="missing"
+  if command -v node >/dev/null 2>&1; then
+    host_node_ver="$(node --version 2>/dev/null || true)"
+    host_node_ver="${host_node_ver%%$'\r'*}"
+    host_node_ver="${host_node_ver%%$'\n'*}"
+    node_mode="$(node_tour_mode "$host_node_ver")"
+  fi
+
+  case "$node_mode" in
+    native)
+      echo "Running the strict checkout-to-refund tour with host Node.js (${host_node_ver})..."
+      ARCHWAY_OWNER_KEY="$owner_key" \
+      ARCHWAY_API_URL="$api_url" \
+      ADMIN_BASE_URL="$admin_url" \
+      ARCHWAY_STOREFRONT_TOKEN="$DEMO_STOREFRONT_TOKEN" \
+      node "$tour_script" --strict --refund
+      return $?
+      ;;
+    strip-types-flag)
+      echo "Running the strict checkout-to-refund tour with host Node.js (${host_node_ver}, --experimental-strip-types)..."
+      ARCHWAY_OWNER_KEY="$owner_key" \
+      ARCHWAY_API_URL="$api_url" \
+      ADMIN_BASE_URL="$admin_url" \
+      ARCHWAY_STOREFRONT_TOKEN="$DEMO_STOREFRONT_TOKEN" \
+      node --experimental-strip-types "$tour_script" --strict --refund
+      return $?
+      ;;
+  esac
+
+  local public_url
+  public_url="${ARCHWAY_PUBLIC_URL:-$(read_env_value ARCHWAY_PUBLIC_URL "$api_url")}"
+  public_url="${public_url%/}"
+  if [ "$commerce_port" = "4318" ] && [ "$public_url" = "http://127.0.0.1:4318" ]; then
+    local reason="not installed"
+    if [ "${node_mode#unsupported:}" != "$node_mode" ]; then
+      local bad_ver="${node_mode#unsupported:}"
+      if [[ "$bad_ver" == v* ]]; then
+        reason="${bad_ver} is older than 22.6"
+      else
+        reason="unrecognized version: ${bad_ver}"
+      fi
+    fi
+    echo "Host Node.js >= 22.6 unavailable (${reason}); running the strict checkout-to-refund tour inside the app container (Node 26)..."
+    ARCHWAY_OWNER_KEY="$owner_key" \
+    ARCHWAY_API_URL="http://127.0.0.1:4318" \
+    ADMIN_BASE_URL="$admin_url" \
+    ARCHWAY_STOREFRONT_TOKEN="$DEMO_STOREFRONT_TOKEN" \
+    "${compose_cmd[@]}" exec -T \
+      -e ARCHWAY_OWNER_KEY \
+      -e ARCHWAY_API_URL \
+      -e ADMIN_BASE_URL \
+      -e ARCHWAY_STOREFRONT_TOKEN \
+      app node --input-type=module-typescript - --strict --refund < "$tour_script"
+    return $?
+  fi
+
+  {
+    echo "Cannot run --tour: host Node.js >= 22.6 is required when COMMERCE_PORT (${commerce_port}) or ARCHWAY_PUBLIC_URL (${public_url}) differs from http://127.0.0.1:4318."
+    echo "Install Node.js 22.18+, 24 LTS, or 26 on the host, or use the default port 4318 to run inside the app container."
+  } >&2
+  return 1
+}
+
 print_mcp_config() {
   local api_url="$1" org_id="$2" agent_key="$3" repo_root="$4"
   local cli_path="${repo_root}/packages/mcp/src/cli.ts"
@@ -250,6 +363,10 @@ main() {
       --prebuilt)
         COMPOSE_FILE="docker-compose.prebuilt.yml"
         PREBUILT=1
+        shift
+        ;;
+      --tour)
+        WITH_TOUR=1
         shift
         ;;
       --mcp)
@@ -351,6 +468,17 @@ main() {
       ;;
   esac
 
+  if [ "$WITH_TOUR" -eq 1 ]; then
+    if [ "$ready_missing" -eq 1 ]; then
+      echo "--tour requires a current image that exposes /ready and Discovery; rerun without --allow-legacy-image against a current release image." >&2
+      exit 1
+    fi
+    if ! run_quickstart_tour "$api_url" "$admin_url" "$owner_key" "$REPO_ROOT" "$commerce_port" "${compose_cmd[@]}"; then
+      echo "The --tour verification failed. Inspect logs with: ${compose_cmd[*]} logs app" >&2
+      exit 1
+    fi
+  fi
+
   agent_key=""
   if [ "$WITH_MCP" -eq 1 ]; then
     echo "Minting a 30-day MCP agent key that acts for the demo owner..."
@@ -388,6 +516,18 @@ main() {
   GraphQL Playground:   not available in this image tag"
   fi
 
+  if [ "$WITH_TOUR" -eq 1 ]; then
+    next_steps="  1. Open Merchant Admin:      ${admin_url}/sign-in
+  2. Open GraphQL Playground:  ${api_url}/playground
+  3. ${mcp_step}
+  4. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor"
+  else
+    next_steps="  1. node examples/tour.ts                     # 5-second zero-key end-to-end order tour (no pnpm install)
+  2. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
+  3. node examples/storefront-graphql/cart-checkout.ts
+  4. ${mcp_step}"
+  fi
+
   cat <<EOF
 
 Archway Commerce is running.
@@ -405,10 +545,7 @@ ARCHWAY_OWNER_KEY for the Admin examples. It is printed once and stored
 only as a SHA-256 hash.
 
 Next steps:
-  1. node examples/tour.ts                     # 5-second zero-key end-to-end order tour (no pnpm install)
-  2. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
-  3. node examples/storefront-graphql/cart-checkout.ts
-  4. ${mcp_step}
+${next_steps}
 
 EOF
 
