@@ -14,6 +14,9 @@ const page = vi.hoisted(() => ({
   refresh: vi.fn(),
   press: new Map<string, () => void>(),
   dialog: null as { onConfirm: () => void; onOpenChange: (open: boolean) => void } | null,
+  // Each menu item as last drawn: the menu it is in, and whether the item itself is off.
+  items: new Map<string, { menu: string; off: boolean }>(),
+  nextCursor: null as string | null,
 }));
 
 vi.mock("next/navigation", () => ({
@@ -36,7 +39,7 @@ vi.mock("../../src/lib/engine.ts", () => ({
     }));
     const data = path.startsWith("/orders/summary")
       ? { ordersCount: 5, itemsOrdered: 5, fulfilledCount: 0, returnsCount: 0, daily: [] }
-      : { orders, pageInfo: { hasNextPage: false, nextCursor: null } };
+      : { orders, pageInfo: { hasNextPage: page.nextCursor !== null, nextCursor: page.nextCursor } };
     return { ok: true, status: 200, data };
   },
 }));
@@ -76,21 +79,35 @@ vi.mock("../../src/components/ui/tooltip.tsx", () => ({
 vi.mock("../../src/components/ui/dropdown-menu.tsx", async () => {
   const { createContext, useContext } = await import("react");
   // As on the page: a menu whose button is off cannot be opened, so none of its items can be pressed.
-  const Off = createContext(false);
+  const Menu = createContext({ name: "", off: false });
   const contents = ({ children }: { children: ReactNode }) => children;
   const Trigger = ({ children }: { children: ReactNode }) => children;
+  type Part = { children?: ReactNode; disabled?: boolean; "aria-label"?: string };
+  /** The menu's trigger, however deep it is wrapped: some menus put a tooltip around it. */
+  const triggerIn = (node: ReactNode): ReactElement<Part> | undefined => {
+    for (const child of Children.toArray(node)) {
+      if (!isValidElement<Part>(child)) continue;
+      const found = child.type === Trigger ? child : triggerIn(child.props.children);
+      if (found) return found;
+    }
+    return undefined;
+  };
   return {
     DropdownMenu: ({ children }: { children: ReactNode }) => {
-      const trigger = Children.toArray(children).find(child => isValidElement(child) && child.type === Trigger);
-      const button = (trigger as ReactElement<{ children?: ReactElement<{ disabled?: boolean }> }> | undefined)?.props.children;
-      return createElement(Off.Provider, { value: Boolean(button?.props?.disabled) }, children);
+      const button = triggerIn(children)?.props.children;
+      // Without the button nothing tells whether the menu can be opened, so fail here and offer none of its items.
+      if (!isValidElement<Part>(button) || !button.props["aria-label"]) {
+        throw new Error("Menu stand-in: a menu has no trigger around a named button.");
+      }
+      return createElement(Menu.Provider, { value: { name: button.props["aria-label"], off: Boolean(button.props.disabled) } }, children);
     },
     DropdownMenuContent: contents, DropdownMenuTrigger: Trigger,
     DropdownMenuCheckboxItem: () => null,
     DropdownMenuItem: ({ children, onSelect, disabled }: { children: ReactNode; onSelect: () => void; disabled?: boolean }) => {
-      const off = useContext(Off);
+      const menu = useContext(Menu);
       const label = Children.toArray(children).join("");
-      if (disabled || off) page.press.delete(label);
+      page.items.set(label, { menu: menu.name, off: Boolean(disabled) });
+      if (disabled || menu.off) page.press.delete(label);
       else page.press.set(label, onSelect);
       return null;
     },
@@ -111,6 +128,8 @@ let sent: Sent[];
 beforeEach(() => {
   page.refresh.mockReset();
   page.press.clear();
+  page.items.clear();
+  page.nextCursor = null;
   page.dialog = null;
   sent = [];
   const doc = new DocShim();
@@ -131,6 +150,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -199,7 +219,11 @@ const line = (order: number, words: string) => `Order #${1000 + order} | ${words
 const allAccepted = [1, 2, 3, 4, 5].map(order => line(order, "Request accepted"));
 const selected = () => container.descendants().filter(n => n.tagName === "TR" && n.getAttribute("data-selected") === "true").length;
 
-/** The handlers React holds for a control the table draws itself, with no stand-in. A control that is off takes no press. */
+/**
+ * The handlers React holds for a control the table draws itself, with no stand-in. A control that is off takes no press, so a
+ * case that presses one during a batch also needs it on then: cases here fail if the tick boxes or "Clear selection" are
+ * turned off during a batch. That they are on is today's behaviour, not a goal.
+ */
 function control(what: string, match: (node: NodeShim) => boolean) {
   const node = container.descendants().find(match);
   expect(node, what).toBeDefined();
@@ -366,6 +390,7 @@ describe("a capture batch and its report", () => {
     expect(report()).toEqual([1, 2, 3].map(order => line(order, "Request accepted")));
   });
 
+  // Today's behaviour, not a goal: another bulk action removes the report, and with it the list of orders to check.
   it("replaces the report as soon as another bulk action runs", async () => {
     await finished();
     await press("Select this page (5)");
@@ -425,6 +450,30 @@ describe("what a capture batch sends", () => {
   });
 });
 
+describe("before a capture batch starts", () => {
+  it("warns staff in the confirm dialog that repeating a request could charge a customer twice", async () => {
+    await showOrders();
+    await press("Select this page (5)");
+    await press("Capture payments");
+    expect(container.textContent).toContain(
+      "Capture authorized payment for 5 order(s)? Check each order and its approvals first. Repeating a request could charge a customer twice.",
+    );
+    expect(requests()).toEqual([]);
+  });
+
+  it("keeps Capture payments off while the store-wide selection is still being read", async () => {
+    await showOrders();
+    await press("Select this page (5)");
+    expect(page.press.has("Capture payments")).toBe(true);
+    await press("Select all matching in store");
+    // The read of the matching orders has no answer yet.
+    expect(requests()).toEqual(["GET /api/admin/orders?limit=100"]);
+    expect(page.press.has("Capture payments")).toBe(false);
+    await answer(0, Response.json({ orders: five.map(number => ({ id: `order-${number - 1000}`, number })), pageInfo: { nextCursor: null } }));
+    expect(page.press.has("Capture payments")).toBe(true);
+  });
+});
+
 describe("a capture batch that is running", () => {
   it("takes no second confirmation and cannot be closed", async () => {
     await showOrders();
@@ -466,6 +515,38 @@ describe("a capture batch that is running", () => {
     await answer(4, refused("Order is on hold"));
     expect(offered()).toEqual(all);
   });
+
+  it("turns each item of More bulk actions off by itself, not only the button that opens the menu", async () => {
+    const itemsOff = () => Object.fromEntries(
+      [...page.items].filter(([, item]) => item.menu === "More bulk actions").map(([label, item]) => [label, item.off]),
+    );
+    const each = (off: boolean) => ({ "Release hold": off, "Unarchive orders": off, "Remove tags": off, "Cancel orders": off });
+    await showOrders();
+    await press("Select this page (5)");
+    expect(itemsOff()).toEqual(each(false));
+    await press("Capture payments");
+    await run(() => page.dialog!.onConfirm());
+    expect(itemsOff()).toEqual(each(true));
+  });
+
+  // The button under the toolbar is drawn only when every row on the page is selected and there is a next page.
+  it("turns off the Select all matching in store button under the toolbar until it ends", async () => {
+    const off = () => {
+      const button = container.descendants().find(n => n.tagName === "BUTTON" && n.textContent === "Select all matching in store");
+      expect(button, "the button under the toolbar").toBeDefined();
+      return button!.getAttribute("disabled") !== null;
+    };
+    page.nextCursor = "next-page";
+    await showOrders();
+    await press("Select this page (5)");
+    expect(off()).toBe(false);
+    await press("Capture payments");
+    await run(() => page.dialog!.onConfirm());
+    expect(off()).toBe(true);
+    await accept(1, 2, 3, 4);
+    await answer(4, refused("Order is on hold"));
+    expect(off()).toBe(false);
+  });
 });
 
 describe("a reply inside a capture batch", () => {
@@ -505,6 +586,36 @@ describe("a reply inside a capture batch", () => {
     expect(report()).toEqual([...allAccepted.slice(0, 4), row]);
   });
 
+  it("clears the selection after a batch in which one order awaits approval and the rest are accepted", async () => {
+    await showOrders();
+    await confirmCapture();
+    await accept(1);
+    await answer(1, Response.json({ status: "pending_approval", requestId: "request-2", level: 1, reason: "Needs an approver" }, { status: 202 }));
+    await accept(3, 4, 5);
+    expect(report()[1]).toContain("Awaiting approval");
+    expect(selected()).toBe(0);
+  });
+
+  it.each([
+    ["an error reply", () => answer(4, refused("Order is on hold"))],
+    ["a lost reply", () => lose(4)],
+  ])("reads the page again and moves focus to the report after %s", async (_what, end) => {
+    // The DOM stand-in ignores focus(), so record it. The next frame is run by hand, after React has drawn the report.
+    const focused: NodeShim[] = [];
+    vi.spyOn(NodeShim.prototype, "focus").mockImplementation(function (this: NodeShim) { focused.push(this); });
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (draw: FrameRequestCallback) => frames.push(draw));
+    await showOrders();
+    await confirmCapture();
+    await accept(1, 2, 3, 4);
+    await end();
+    await run(() => frames.forEach(draw => draw(0)));
+    expect(page.refresh).toHaveBeenCalledTimes(1);
+    expect(focused).toHaveLength(1);
+    expect(focused[0]!.descendants().some(n => n.tagName === "SECTION" && n.getAttribute("aria-label") === "Capture payments")).toBe(true);
+  });
+
+  // These two hold today's behaviour, not a goal: after an error or a lost reply the orders already accepted stay ticked too.
   it("keeps the selection after an error reply", async () => {
     await showOrders();
     await confirmCapture();
