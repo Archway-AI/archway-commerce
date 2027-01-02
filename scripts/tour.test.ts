@@ -600,7 +600,10 @@ describe("examples/tour.ts", () => {
       });
       assert.notEqual(run.code, 0, "must exit non-zero when gift card is depleted");
       assert.match(run.stderr, /DEMO-GIFT-CARD-2026/);
+      assert.match(run.stderr, /--refund to restore the gift card balance automatically/i);
       assert.match(run.stderr, /ARCHWAY_OWNER_KEY='cmk_\.\.\.' node examples\/tour\.ts --refund/);
+      assert.match(run.stderr, /docker compose -f docker-compose\.prebuilt\.yml down -v && \.\/scripts\/quickstart\.sh --prebuilt/);
+      assert.match(run.stderr, /docker compose down -v && \.\/scripts\/quickstart\.sh/);
       assert.doesNotMatch(run.stderr, /ARCHWAY_OWNER_KEY=</, "must not print unquoted shell redirection placeholder");
       assert.equal(mock.requests.some((r) => r.path.startsWith("/checkouts/")), false);
     } finally {

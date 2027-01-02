@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 
 export const dynamic = "force-dynamic";
 
-const OWNER_COMMAND = 'docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org <orgId> --kind person --role owner --display "Owner"';
+const OWNER_COMMAND = 'docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/gov-keys.ts create --org 00000000-0000-4000-8000-000000000001 --kind person --role owner --display "Owner"';
 const SIGNOUT_INCOMPLETE = "You are signed out in this browser, but the server could not record the sign-out. Copies of this session stay valid until they expire.";
 const SIGNED_OUT_NOTICE = "You have been signed out. Sign in again when you are ready.";
 const GENERIC_ERROR_NOTICE = "Sign-in could not be completed. Try signing in again.";
@@ -172,6 +172,9 @@ export default async function SignInPage({
             <pre className="mt-2 overflow-x-auto rounded-[var(--radius-sm)] border border-line bg-surface p-2 font-mono text-[11px] text-fg">
               <code>{OWNER_COMMAND}</code>
             </pre>
+            <p className="mt-2">
+              Using the source Compose stack? Replace <code>-f docker-compose.prebuilt.yml</code> with <code>-f docker-compose.yml</code>, or swap in your own org UUID.
+            </p>
             <CopyButton value={OWNER_COMMAND} label="Copy command" />
           </details>
         )}
