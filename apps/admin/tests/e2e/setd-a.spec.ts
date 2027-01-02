@@ -5,7 +5,7 @@ import { loadFixture, signIn } from "./helpers.ts";
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
 const saved = (page: Page) => page.getByText("Saved", { exact: true });
 const save = (page: Page) => page.getByRole("button", { name: "Save", exact: true });
-const titles = (page: Page) => page.locator("section:not(nav section) > div h2");
+const titles = (page: Page) => page.getByRole("main").locator("section[aria-label] > div h2");
 /** Only disabling sign-in links requires confirmation. */
 const confirmTurnOff = (page: Page) => page.getByRole("alertdialog", { name: "Turn off sign-in links?" }).getByRole("button", { name: "Turn off" }).click();
 
@@ -23,18 +23,31 @@ test.describe("Payments, Checkout, Customer accounts", () => {
   test("Payments lists Stripe, manual methods and capture settings without exposing keys", async ({ page }) => {
     await page.goto("/settings/payments");
     await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeVisible();
-    await expect(titles(page)).toHaveText(["Stripe", "Manual payment methods", "Payment configuration"]);
-    await expect(page.getByText("Accepting payments", { exact: true })).toBeVisible();
-    await expect(page.getByText("Test mode", { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Manage payment provider credentials" })).toHaveAttribute("href", "/settings/archway/payment-provider");
-    await expect(page.getByRole("link", { name: /^Payouts The payout/ })).toHaveAttribute("href", "/settings/archway/payment-provider");
-    await expect(page.getByText("Mark draft orders as paid")).toBeVisible();
-    await expect(page.getByText("Payment capture method")).toBeVisible();
-    await expect(page.getByText(/Automatically at checkout/)).toBeVisible();
-    await expect(page.getByRole("radio")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
+    await expect(titles(page)).toHaveText([
+      "Stripe",
+      "Payment reconciliation",
+      "Direct PayPal",
+      "Manual payment methods",
+      "Payment configuration",
+      "Provider capabilities",
+      "Smart payment routing rules",
+      "Acceptance telemetry",
+    ]);
+    const main = page.getByRole("main");
+    const stripe = main.getByRole("region", { name: "Stripe", exact: true });
+    await expect(stripe.getByText("Accepting payments", { exact: true })).toBeVisible();
+    await expect(stripe.getByText("Test mode", { exact: true })).toBeVisible();
+    await expect(stripe.getByRole("link", { name: "Manage payment provider credentials" })).toHaveAttribute("href", "/settings/archway/payment-provider");
+    await expect(stripe.getByRole("link", { name: /^Payouts The payout/ })).toHaveAttribute("href", "/settings/archway/payment-provider");
+    await expect(main.getByText("Mark draft orders as paid")).toBeVisible();
+    await expect(main.getByText("Payment capture method")).toBeVisible();
+    const capture = main.getByLabel("Payment capture method");
+    await expect(capture).toHaveValue("automatic");
+    await expect(capture.locator("option:checked")).toHaveText("Automatically at checkout");
+    await expect(main.getByRole("radio")).toHaveCount(0);
+    await expect(main.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
 
-    await page.getByRole("button", { name: /Payment methods/ }).click();
+    await stripe.getByRole("button", { name: /Payment methods/ }).click();
     const dialog = page.getByRole("dialog", { name: "Payment methods" });
     await expect(dialog.getByText("Cards and wallets through Stripe")).toBeVisible();
     await expect(dialog.getByText("Apple Pay", { exact: true })).toBeVisible();
@@ -48,10 +61,10 @@ test.describe("Payments, Checkout, Customer accounts", () => {
     expect(html).not.toMatch(/whsec_[0-9a-f]{8}/);
   });
 
-  test("Checkout lists design through cart and payment settings and leaves Order processing on General", async ({ page }) => {
+  test("Checkout lists design through cart settings and leaves Order processing on General", async ({ page }) => {
     await page.goto("/settings/checkout");
     await expect(page.getByRole("heading", { name: "Checkout", level: 1 })).toBeVisible();
-    await expect(titles(page)).toHaveText(["Checkout design", "Customer contact method", "Customer information", "Marketing opt-in", "Order actions", "Cart and payment"]);
+    await expect(titles(page)).toHaveText(["Checkout design", "Customer contact method", "Customer information", "Marketing opt-in", "Order actions", "Tipping", "Cart"]);
     await expect(page.getByText("Order processing")).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Customize", exact: true })).toHaveAttribute("href", "/settings/checkout/theme");
     await expect(page.getByLabel("Preselect email marketing in these countries")).toBeVisible();

@@ -95,7 +95,12 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await page.goto("/keys");
     await expect(page.getByRole("heading", { name: "API and agent keys", level: 1 })).toBeVisible();
     await expect(page.getByRole("tab")).toHaveText(["All", "Active", "Agents"]);
+    await expect(page.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
     await expect(page.getByRole("columnheader")).toHaveText(["Key", "Status", "Role", "Actions"]);
+    // Agents tab is active by default and excludes person keys like the signed-in owner.
+    await expect(page.getByTestId("key-row").filter({ hasText: "Olive Owner" })).toHaveCount(0);
+
+    await page.getByRole("tab", { name: "All" }).click();
     await expect(page.getByTestId("key-row").filter({ hasText: "Olive Owner" })).toContainText("Owner");
     // The signed-in owner cannot revoke themselves, and the old always-open mint card and signed-in card are gone.
     await expect(page.getByRole("button", { name: "More actions for Olive Owner" })).toHaveCount(0);
@@ -104,7 +109,6 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
 
     await page.getByRole("tab", { name: "Agents" }).click();
     await expect(page.getByTestId("key-row").filter({ hasText: "Olive Owner" })).toHaveCount(0);
-    await page.getByRole("tab", { name: "All" }).click();
 
     // Cancel closes the modal without adding anything.
     await page.getByRole("button", { name: "Add API key" }).click();
@@ -116,6 +120,8 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     const name = `Settings E ${Date.now()}`;
     await page.getByRole("button", { name: "Add API key" }).click();
     dialog = page.getByRole("dialog", { name: "Add API or agent key" });
+    await dialog.getByRole("combobox", { name: "Type" }).click();
+    await page.getByRole("option", { name: "Person", exact: true }).click();
     await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByRole("button", { name: "Add key", exact: true }).click();
     const key = dialog.getByTestId("minted-key");
@@ -131,7 +137,8 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await page.reload();
     expect(await page.evaluate((s) => document.documentElement.innerHTML.includes(s), secret)).toBe(false);
 
-    // Revoke it from the row's "..." menu, after a confirmation.
+    // Revoke it from the row's "..." menu, after a confirmation (switch to All because Agents is the default tab).
+    await page.getByRole("tab", { name: "All" }).click();
     const row = page.getByTestId("key-row").filter({ hasText: name });
     await expect(row).toContainText("Active");
     await expect(row).toContainText("Staff");

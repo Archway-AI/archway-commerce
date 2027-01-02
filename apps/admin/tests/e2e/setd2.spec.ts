@@ -4,7 +4,8 @@ import { expect, test, type Page } from "@playwright/test";
 import { loadFixture, signIn } from "./helpers.ts";
 
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
-const saved = (page: Page) => page.getByText("Saved", { exact: true });
+const main = (page: Page) => page.getByRole("main");
+const saved = (page: Page) => main(page).getByText("Saved", { exact: true });
 const save = (page: Page) => page.getByRole("button", { name: "Save", exact: true });
 const refusal = (message: string) => JSON.stringify({ error: message, userErrors: [{ field: null, message, code: "INVALID" }] });
 
@@ -20,8 +21,8 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
   test("Customer accounts: the help says what off does, and turning it off asks first", async ({ page }) => {
     await page.goto("/settings/customer-accounts");
     const toggle = page.getByRole("switch", { name: "Show sign-in links" });
-    await expect(page.getByText("Show sign-in links in the header of online store and at checkout")).toBeVisible();
-    await expect(page.getByText("When this is off, customers cannot sign in or see their orders, and everyone checks out as a guest.")).toBeVisible();
+    await expect(main(page).getByText("Show sign-in links in the header of online store and at checkout")).toBeVisible();
+    await expect(main(page).getByText("When this is off, customers cannot sign in or see their orders, and everyone checks out as a guest.")).toBeVisible();
     if (!(await toggle.isChecked())) { await toggle.check(); await save(page).click(); await expect(saved(page)).toBeVisible(); }
 
     await toggle.uncheck();
@@ -79,21 +80,21 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
 
   test("Notifications: an empty sender name is refused with a field error, not saved", async ({ page }) => {
     await page.goto("/settings/notifications");
-    const name = page.getByLabel("Sender name");
+    const name = main(page).getByLabel("Sender name");
     const before = await name.inputValue();
     await name.fill("");
     await save(page).click();
-    await expect(page.getByText("Enter a sender name.").first()).toBeVisible();
+    await expect(main(page).getByText("Enter a sender name.").first()).toBeVisible();
     await expect(saved(page)).toHaveCount(0);
     await expect(name).toHaveAttribute("aria-invalid", "true");
     await page.reload();
-    await expect(page.getByLabel("Sender name")).toHaveValue(before);
+    await expect(main(page).getByLabel("Sender name")).toHaveValue(before);
   });
 
   test("General: after a partial save the next save sends the current version and the unsaved edit stays", async ({ page }) => {
     await page.goto("/settings/general");
-    const prefix = page.getByLabel("Prefix");
-    const archive = page.getByLabel(/Automatically archive the order/);
+    const prefix = main(page).getByLabel("Prefix");
+    const archive = main(page).getByLabel(/Automatically archive the order/);
     const prefixBefore = await prefix.inputValue();
     const archiveBefore = await archive.isChecked();
     const first = prefixBefore === "S2A-" ? "S2B-" : "S2A-";
@@ -115,21 +116,21 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
     await prefix.fill(second);
     await save(page).click();
     await expect(saved(page)).toBeVisible();
-    await expect(page.getByText("This page changed since you opened it")).toHaveCount(0);
+    await expect(main(page).getByText("This page changed since you opened it")).toHaveCount(0);
     await page.reload();
-    await expect(page.getByLabel("Prefix")).toHaveValue(second);
-    await expect(page.getByLabel(/Automatically archive the order/)).toBeChecked({ checked: !archiveBefore });
+    await expect(main(page).getByLabel("Prefix")).toHaveValue(second);
+    await expect(main(page).getByLabel(/Automatically archive the order/)).toBeChecked({ checked: !archiveBefore });
 
-    await page.getByLabel("Prefix").fill(prefixBefore);
-    await page.getByLabel(/Automatically archive the order/).setChecked(archiveBefore);
+    await main(page).getByLabel("Prefix").fill(prefixBefore);
+    await main(page).getByLabel(/Automatically archive the order/).setChecked(archiveBefore);
     await save(page).click();
     await expect(saved(page)).toBeVisible();
   });
 
   test("Checkout: after a partial save the next save sends the current version and the unsaved edit stays", async ({ page }) => {
     await page.goto("/settings/checkout");
-    const phone = page.getByLabel("Shipping address phone number");
-    const require = page.getByLabel("Require customers to sign in to their account before checkout");
+    const phone = main(page).getByLabel("Shipping address phone number");
+    const require = main(page).getByLabel("Require customers to sign in to their account before checkout");
     const phoneBefore = await phone.inputValue();
     const requireBefore = await require.isChecked();
     const phoneFirst = phoneBefore === "REQUIRED" ? "DONT_INCLUDE" : "REQUIRED";
@@ -150,12 +151,12 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
     await phone.selectOption(phoneBefore);
     await save(page).click();
     await expect(saved(page)).toBeVisible();
-    await expect(page.getByText("This page changed since you opened it")).toHaveCount(0);
+    await expect(main(page).getByText("This page changed since you opened it")).toHaveCount(0);
     await page.reload();
-    await expect(page.getByLabel("Shipping address phone number")).toHaveValue(phoneBefore);
-    await expect(page.getByLabel("Require customers to sign in to their account before checkout")).toBeChecked({ checked: !requireBefore });
+    await expect(main(page).getByLabel("Shipping address phone number")).toHaveValue(phoneBefore);
+    await expect(main(page).getByLabel("Require customers to sign in to their account before checkout")).toBeChecked({ checked: !requireBefore });
 
-    await page.getByLabel("Require customers to sign in to their account before checkout").setChecked(requireBefore);
+    await main(page).getByLabel("Require customers to sign in to their account before checkout").setChecked(requireBefore);
     await save(page).click();
     await expect(saved(page)).toBeVisible();
   });
@@ -168,7 +169,7 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
 
     const name = `Notice app ${Date.now()}-${info.repeatEachIndex}`;
     await page.goto("/settings/apps/develop/new");
-    await page.getByLabel("App name").fill(name);
+    await main(page).getByLabel("App name").fill(name);
     await page.getByRole("button", { name: "Create app" }).click();
     const made = await Promise.race([
       page.waitForURL(/\/settings\/apps\/\d+$/).then(() => true),
@@ -176,15 +177,15 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
     ]);
     test.skip(!made, "This test setup has no app webhook key, so an app cannot be created.");
     await page.getByRole("button", { name: "Install app" }).click();
-    await expect(page.getByText("App installed.")).toBeVisible();
+    await expect(main(page).getByText("App installed.")).toBeVisible();
 
     await page.goto("/settings/apps?view=installed");
     const row = page.getByRole("row").filter({ hasText: name });
     await row.getByRole("button", { name: `More actions for ${name}` }).click();
     await page.getByRole("menuitem", { name: "Uninstall" }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Uninstall", exact: true }).click();
-    await expect(page.getByText("No installed apps")).toBeVisible();
-    await expect(page.getByText(`${name} was uninstalled.`)).toBeVisible();
+    await expect(main(page).getByText("No installed apps")).toBeVisible();
+    await expect(main(page).getByText(`${name} was uninstalled.`)).toBeVisible();
   });
 
   test("Settings links point to pages where staff can make changes", async ({ page }) => {
@@ -197,26 +198,41 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
 
     await page.goto("/settings?section=taxes");
     const extra = page.getByRole("region", { name: "Additional configuration" });
-    await expect(extra).toContainText("It cannot be changed here yet.");
-    await expect(extra.getByRole("link")).toHaveCount(0);
-    await expect(extra).not.toContainText("Change it in");
+    await expect(extra).toContainText("Tax-inclusive pricing is configured per market.");
+    await expect(extra.getByRole("link", { name: "Manage markets", exact: true })).toHaveAttribute("href", "/markets");
+    await expect(extra).not.toContainText("Not available yet");
 
     await page.goto("/settings/customer-privacy");
     const marketing = page.getByRole("region", { name: "Marketing settings" });
-    await expect(marketing).toContainText("Email marketing in checkout");
-    await expect(marketing).toContainText("Show a checkbox for customers to sign up for email marketing at checkout");
-    await expect(marketing.getByText("Not available yet", { exact: true })).toHaveCount(1);
-    await expect(marketing).not.toContainText("news and offers");
-    await expect(marketing.getByRole("link")).toHaveCount(0);
+    await expect(marketing.getByRole("switch", { name: "Show email marketing sign-up checkbox at checkout" })).toBeVisible();
+    await expect(marketing.getByRole("link", { name: "Edit checkout checkbox label and preselected regions" })).toHaveAttribute("href", "/settings/checkout");
+    await expect(marketing.getByText("Not available yet", { exact: true })).toHaveCount(0);
   });
 
   test("Customer notification groups run from Order processing to Abandoned checkouts", async ({ page }) => {
     await page.goto("/settings/notifications/customer");
-    const titles = page.locator("section:not(nav section) > div h2");
-    await expect(titles).toHaveText(["Order processing", "Order exceptions", "Shipping updated", "Returns and cancellations", "Gift cards", "Abandoned checkouts"]);
-    const group = (title: string) => page.getByRole("region", { name: title });
-    await expect(group("Order processing").locator("li > span > span:first-child")).toHaveText(["Order confirmation", "Draft order invoice", "Shipping confirmation"]);
-    await expect(group("Order exceptions").locator("li > span > span:first-child")).toHaveText(["Order edited", "Order canceled", "Order refund"]);
+    const titles = page.getByRole("main").locator("section[aria-label] > div h2");
+    await expect(titles).toHaveText([
+      "Order processing",
+      "Order exceptions",
+      "Payments",
+      "Shipping updated",
+      "Local pickup",
+      "Local delivery",
+      "Returns and cancellations",
+      "Gift cards and store credit",
+      "Back in stock",
+      "Customer accounts",
+      "Saved payment methods",
+      "Abandoned checkouts",
+    ]);
+    const group = (title: string) => page.getByRole("region", { name: title, exact: true });
+    for (const name of ["Order confirmation", "Draft order invoice", "Shipping confirmation", "Order invoice", "Order status link"]) {
+      await expect(group("Order processing").getByText(name, { exact: true })).toBeVisible();
+    }
+    for (const name of ["Order edited", "Order canceled", "Order refund"]) {
+      await expect(group("Order exceptions").getByText(name, { exact: true })).toBeVisible();
+    }
     await expect(group("Shipping updated").getByText("Shipping update", { exact: true })).toBeVisible();
     await expect(group("Returns and cancellations").getByText("Return received", { exact: true })).toBeVisible();
   });
@@ -235,7 +251,7 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
     await page.getByRole("link", { name: new RegExp(name) }).click();
     await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible();
 
-    await page.getByLabel("Name", { exact: true }).fill(`${name} edited`);
+    await main(page).getByLabel("Name", { exact: true }).fill(`${name} edited`);
     await expect(bar(page)).toBeVisible();
     await page.getByRole("button", { name: "More actions" }).click();
     await page.getByRole("menuitem", { name: "Deactivate location" }).click();
