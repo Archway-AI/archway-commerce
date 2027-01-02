@@ -1372,6 +1372,13 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       .where(and(eq(subscriptionCycleCharges.orgId, orgId), eq(subscriptionCycleCharges.id, cycleChargeId)));
     const replayedPaid = await claimMitCycle(t.db, orgId, contractId, clock, undefined, undefined, 0, undefined, mitTarget);
     assert.equal(replayedPaid?.id, cycleChargeId, "already-paid past MIT cycle replays cleanly");
+    const paidReplayGov = await governed(rt, {
+      action: "cm.subscription.billing_attempt_create",
+      params: { contractId, cycleIndex: 0, idempotencyKey: "sub_k_0_paid_replay" },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(paidReplayGov.kind, "executed", "already-paid past MIT cycle resolves frozen snapshot without mitTarget");
 
     // 6b. Normal Stripe renewal retry with expectedInvoiceId resolves recorded unpaid invoice amount without a pre-existing cycle claim,
     // and billCycle() refuses execution (409) if expectedInvoiceId no longer matches the contract's unpaid invoice
@@ -1467,7 +1474,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(bareRecon.kind, "executed");
 
-    assert.equal(mock.proposals.length, 9);
+    assert.equal(mock.proposals.length, 10);
     assert.deepEqual([mock.proposals[0]!.body.amountCents, mock.proposals[0]!.body.currency], [5000, "USD"]);
     assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
     assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
@@ -1475,10 +1482,11 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.deepEqual([mock.proposals[4]!.body.amountCents, mock.proposals[4]!.body.currency], [5000, "CAD"]);
     assert.deepEqual([mock.proposals[5]!.body.amountCents, mock.proposals[5]!.body.currency], [11000, "CAD"]);
     assert.equal(mock.proposals[5]!.body.target, `subscription:${contractId}`);
-    assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [4999, "CAD"]);
-    assert.equal(mock.proposals[6]!.body.target, `subscription:${stripeContractId}`);
-    assert.deepEqual([mock.proposals[7]!.body.amountCents, mock.proposals[7]!.body.currency], [3300, "CAD"]);
-    assert.deepEqual([mock.proposals[8]!.body.amountCents, mock.proposals[8]!.body.currency], [8850, "CAD"]);
+    assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [11000, "CAD"]);
+    assert.deepEqual([mock.proposals[7]!.body.amountCents, mock.proposals[7]!.body.currency], [4999, "CAD"]);
+    assert.equal(mock.proposals[7]!.body.target, `subscription:${stripeContractId}`);
+    assert.deepEqual([mock.proposals[8]!.body.amountCents, mock.proposals[8]!.body.currency], [3300, "CAD"]);
+    assert.deepEqual([mock.proposals[9]!.body.amountCents, mock.proposals[9]!.body.currency], [8850, "CAD"]);
 
     // 9. Unquoted subscription cycle (no frozen snapshot / known invoice) fails closed instead of under-reporting exclusive tax
     await assert.rejects(
@@ -1508,7 +1516,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
-    assert.equal(mock.proposals.length, 9, "Action Ledger was not called for unquoted, unbound, or unresolvable money actions");
+    assert.equal(mock.proposals.length, 10, "Action Ledger was not called for unquoted, unbound, or unresolvable money actions");
   });
 
   test("(q) preview() honors never-throws contract when money-impact DB lookup fails", async () => {
@@ -1728,6 +1736,14 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.deepEqual([prevOther.decision, prevOther.code], ["deny", "org_mismatch"]);
     await assert.rejects(
       pinnedGov.submit({ action: "cm.product.create", params: productParams(), actor: otherAgent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
+    );
+    await assert.rejects(
+      pinnedGov.list(otherOrgId),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
+    );
+    await assert.rejects(
+      pinnedGov.count!(otherOrgId),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
     );
 

@@ -839,6 +839,7 @@ async function resolveMoneyImpact(
         .select({
           currency: subscriptionContracts.currency,
           billingRevision: subscriptionContracts.billingRevision,
+          cyclesBilled: subscriptionContracts.cyclesBilled,
         })
         .from(subscriptionContracts)
         .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)))
@@ -854,6 +855,7 @@ async function resolveMoneyImpact(
                   id: subscriptionCycleCharges.id,
                   snapshotId: subscriptionCycleCharges.snapshotId,
                   billingRevision: subscriptionCycleCharges.billingRevision,
+                  claimState: subscriptionCycleCharges.claimState,
                   stripeInvoiceId: subscriptionCycleCharges.stripeInvoiceId,
                 })
                 .from(subscriptionCycleCharges)
@@ -870,24 +872,29 @@ async function resolveMoneyImpact(
 
       if (charge?.snapshotId) {
         if (pinnedInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) return null;
-        if (!isObject(params.mitTarget)) return null;
-        const mitTarget = params.mitTarget;
-        const targetSnapshotId = typeof mitTarget.snapshotId === "string" ? mitTarget.snapshotId.trim() : "";
-        const targetRevision =
-          typeof mitTarget.billingRevision === "number" && Number.isSafeInteger(mitTarget.billingRevision)
-            ? mitTarget.billingRevision
-            : null;
-        const targetTotal = parseNonNegativeSafeInt(mitTarget.totalMinor);
-        const targetCurrency = normalizeCurrency(mitTarget.currency);
-        if (
-          targetSnapshotId !== charge.snapshotId ||
-          targetRevision === null ||
-          targetRevision !== contract.billingRevision ||
-          charge.billingRevision !== targetRevision ||
-          targetTotal === undefined ||
-          targetCurrency !== contractCurrency
-        ) {
-          return null;
+        const paidPastCycle = charge.claimState === "paid" && cycleIndex !== null && cycleIndex < contract.cyclesBilled;
+        let expectedTargetTotal: number | undefined;
+        if (!paidPastCycle || params.mitTarget !== undefined) {
+          if (!isObject(params.mitTarget)) return null;
+          const mitTarget = params.mitTarget;
+          const targetSnapshotId = typeof mitTarget.snapshotId === "string" ? mitTarget.snapshotId.trim() : "";
+          const targetRevision =
+            typeof mitTarget.billingRevision === "number" && Number.isSafeInteger(mitTarget.billingRevision)
+              ? mitTarget.billingRevision
+              : null;
+          const targetTotal = parseNonNegativeSafeInt(mitTarget.totalMinor);
+          const targetCurrency = normalizeCurrency(mitTarget.currency);
+          if (
+            targetSnapshotId !== charge.snapshotId ||
+            targetRevision === null ||
+            (!paidPastCycle && targetRevision !== contract.billingRevision) ||
+            charge.billingRevision !== targetRevision ||
+            targetTotal === undefined ||
+            targetCurrency !== contractCurrency
+          ) {
+            return null;
+          }
+          expectedTargetTotal = targetTotal;
         }
         const [snapshot] = await db
           .select({ currency: paymentSnapshots.currency, money: paymentSnapshots.money })
@@ -899,7 +906,9 @@ async function resolveMoneyImpact(
         if (snapCurrency !== contractCurrency) return null;
         if (snapshot.money.contractId !== contractId || snapshot.money.cycleIndex !== cycleIndex) return null;
         const amount = parseNonNegativeSafeInt(snapshot.money.totalMinor);
-        return amount !== undefined && amount === targetTotal ? { amountCents: amount, currency: snapCurrency } : null;
+        if (amount === undefined) return null;
+        if (expectedTargetTotal !== undefined && amount !== expectedTargetTotal) return null;
+        return { amountCents: amount, currency: snapCurrency };
       }
 
       if (charge && pinnedInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) {
@@ -2083,9 +2092,13 @@ export function actionLedgerGovernance(
     deliverOutcomes,
     get,
     list: async (orgId, status) => {
+      assertCommerceOrgAllowed(orgId);
       await expireDue(db, orgId, "action_ledger", now());
       return listRequests(db, orgId, status);
     },
-    count: (orgId, status) => countRequests(db, orgId, status, now()),
+    count: (orgId, status) => {
+      assertCommerceOrgAllowed(orgId);
+      return countRequests(db, orgId, status, now());
+    },
   });
 }
