@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
-import { govOutcomeOutbox, govReceipts } from "../db/schema.ts";
+import { govOutcomeOutbox } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { paramsDigest } from "./canonical.ts";
 import { checkedOutcome, isRunnable, lockOutcomeCustomers, requireRequest, settleLockedRequest, withCustomerLocks } from "./ledger.ts";
-import { GovernanceError, isUnknownOutcome } from "./port.ts";
+import { GovernanceError, isActionLedgerRef, isUnknownOutcome } from "./port.ts";
 import type { DeliveryResult, GovernanceMode, GovRequest, Outcome } from "./port.ts";
 
 const BASE_DELAY_MS = 10_000;
@@ -176,12 +176,7 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
       const request = await requireRequest(tx, key.orgId, key.requestId, true);
       const row = await lockReport(tx, key);
       if (row?.state !== "pending" || row.claimId !== claimId || row.nextAttemptAt <= clock()) return null;
-      const [originReceipt] = await tx
-        .select({ decider: sql<string | null>`${govReceipts.detail}->>'decider'` })
-        .from(govReceipts)
-        .where(and(eq(govReceipts.orgId, key.orgId), eq(govReceipts.requestId, key.requestId), eq(govReceipts.event, "requested")))
-        .limit(1);
-      const originMode: "base" | "action_ledger" = originReceipt?.decider === "action_ledger" ? "action_ledger" : "base";
+      const originMode: "base" | "action_ledger" = isActionLedgerRef(request.baseRequestId) ? "action_ledger" : "base";
       if (originMode !== targetMode) {
         await tx.update(govOutcomeOutbox).set({ claimId: null, nextAttemptAt: new Date(now.getTime() + 1_000), updatedAt: now }).where(reportKey(key));
         return "wrong_mode";

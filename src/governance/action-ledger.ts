@@ -14,12 +14,11 @@
 // Fail closed: any transport error, timeout, 401/429/5xx, malformed JSON, digest mismatch, or
 // invalid/expired war_v1 warrant refuses execution and never falls back to standalone rules.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import {
   checkouts,
-  govReceipts,
   govRequests,
   orderEdits,
   orderEditSessions,
@@ -31,13 +30,16 @@ import {
   returns,
   shippingLabels,
   shops,
+  subscriptionBillingAttempts,
   subscriptionContracts,
+  subscriptionCycleCharges,
 } from "../db/schema.ts";
 import { CurrencyError } from "../money/currencies.ts";
-import { minorAsNumber, multiplyMinor, negateMinor, subtractMinor, sumMinor, toMinor } from "../money/money.ts";
+import { minorAsNumber, negateMinor, subtractMinor, toMinor } from "../money/money.ts";
 import { logger } from "../ops/log.ts";
 import { paypalPostCaptureObservationSnapshotId, paypalRequestSnapshotId } from "../payments/paypal-adapter.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
+import { parseOrderAuthorizationOpKey } from "../payments/reconciliation-contract.ts";
 import { ACTIONS, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
 import { paramsDigest } from "./canonical.ts";
 import {
@@ -57,8 +59,10 @@ import { orgBound } from "./org-bound.ts";
 import { deliverDue, reportOutcome } from "./outcome-outbox.ts";
 import type { SendFailure } from "./outcome-outbox.ts";
 import { affectedActions } from "./policy.ts";
-import { GovernanceError, isUnknownOutcome, principalIdOf } from "./port.ts";
+import { encodeActionLedgerRef, GovernanceError, isActionLedgerRef, isUnknownOutcome, parseActionLedgerRef, principalIdOf } from "./port.ts";
 import type { Actor, Decision, Governance, GovRequest, Outcome, Params } from "./port.ts";
+
+export { encodeActionLedgerRef, isActionLedgerRef, parseActionLedgerRef };
 
 export type ActionLedgerConfig = {
   /** Action Ledger origin, such as `https://ledger.archwayai.com`. */
@@ -134,7 +138,6 @@ const MAX_TARGET_LEN = 256;
 const MAX_SUMMARY_LEN = 280;
 const MAX_WARRANT_CACHE_SIZE = 10_000;
 const RECONCILIATION_PROVIDERS = new Set<string>(["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"]);
-const ORDER_AUTH_OP_KEY_RE = /^order:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(?:capture|void):(\d+):/i;
 const OWNER_ONLY_AGENT_REASON =
   "Owner-only actions in action_ledger mode must be requested directly by a shop owner key, not an agent.";
 
@@ -774,30 +777,88 @@ async function resolveMoneyImpact(
 
     case "cm.subscription.billing_attempt_create": {
       const contractId = uuidParam(params, ["contractId"]);
-      if (!contractId) return null;
+      const cycleIndex =
+        typeof params.cycleIndex === "number" && Number.isSafeInteger(params.cycleIndex) && params.cycleIndex >= 0
+          ? params.cycleIndex
+          : null;
+      const bulkInvoiceId =
+        isObject(params.bulkTarget) && typeof params.bulkTarget.invoiceId === "string" && params.bulkTarget.invoiceId.trim()
+          ? params.bulkTarget.invoiceId.trim()
+          : null;
+      if (!contractId || (cycleIndex === null && !bulkInvoiceId)) return null;
       const [contract] = await db
-        .select({
-          currency: subscriptionContracts.currency,
-          lines: subscriptionContracts.lines,
-          deliveryPriceMinor: subscriptionContracts.deliveryPriceMinor,
-        })
+        .select({ currency: subscriptionContracts.currency })
         .from(subscriptionContracts)
         .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)))
         .limit(1);
-      if (!contract) return null;
-      const currency = normalizeCurrency(contract.currency);
-      if (!currency) return null;
-      const parts: bigint[] = [contract.deliveryPriceMinor];
-      for (const line of contract.lines) {
-        if (!line || typeof line.unitMinor !== "string" || !NON_NEG_INT_STRING_RE.test(line.unitMinor.trim())) return null;
-        if (typeof line.quantity !== "number" || !Number.isSafeInteger(line.quantity) || line.quantity < 0) return null;
-        parts.push(multiplyMinor(BigInt(line.unitMinor.trim()), BigInt(line.quantity)));
+      const contractCurrency = normalizeCurrency(contract?.currency);
+      if (!contractCurrency) return null;
+
+      const charge =
+        cycleIndex !== null
+          ? (
+              await db
+                .select({
+                  id: subscriptionCycleCharges.id,
+                  snapshotId: subscriptionCycleCharges.snapshotId,
+                  stripeInvoiceId: subscriptionCycleCharges.stripeInvoiceId,
+                })
+                .from(subscriptionCycleCharges)
+                .where(
+                  and(
+                    eq(subscriptionCycleCharges.orgId, orgId),
+                    eq(subscriptionCycleCharges.contractId, contractId),
+                    eq(subscriptionCycleCharges.cycleIndex, cycleIndex),
+                  ),
+                )
+                .limit(1)
+            )[0]
+          : undefined;
+
+      if (charge?.snapshotId) {
+        if (bulkInvoiceId && charge.stripeInvoiceId !== bulkInvoiceId) return null;
+        const [snapshot] = await db
+          .select({ currency: paymentSnapshots.currency, money: paymentSnapshots.money })
+          .from(paymentSnapshots)
+          .where(and(eq(paymentSnapshots.orgId, orgId), eq(paymentSnapshots.id, charge.snapshotId)))
+          .limit(1);
+        if (!snapshot || !isObject(snapshot.money)) return null;
+        const snapCurrency = normalizeCurrency(snapshot.currency);
+        if (snapCurrency !== contractCurrency) return null;
+        if (snapshot.money.contractId !== contractId || snapshot.money.cycleIndex !== cycleIndex) return null;
+        const amount = parseNonNegativeSafeInt(snapshot.money.totalMinor);
+        return amount !== undefined ? { amountCents: amount, currency: snapCurrency } : null;
       }
-      const total = sumMinor(parts);
-      if (total < 0n) return null;
-      const value = minorAsNumber(total);
-      if (!Number.isSafeInteger(value) || value < 0 || value > MAX_ACTION_LEDGER_AMOUNT) return null;
-      return { amountCents: value, currency };
+
+      if (charge && bulkInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== bulkInvoiceId) {
+        return null;
+      }
+
+      const attemptFilters = [];
+      if (charge) attemptFilters.push(eq(subscriptionBillingAttempts.cycleChargeId, charge.id));
+      const targetInvoiceId = bulkInvoiceId ?? charge?.stripeInvoiceId ?? null;
+      if (targetInvoiceId) attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, targetInvoiceId));
+      if (attemptFilters.length === 0) return null;
+
+      const [attempt] = await db
+        .select({
+          valueText: sql<string>`${subscriptionBillingAttempts.amountMinor}::text`,
+          currency: subscriptionBillingAttempts.currency,
+        })
+        .from(subscriptionBillingAttempts)
+        .where(
+          and(
+            eq(subscriptionBillingAttempts.orgId, orgId),
+            eq(subscriptionBillingAttempts.contractId, contractId),
+            or(...attemptFilters),
+          ),
+        )
+        .orderBy(desc(subscriptionBillingAttempts.attemptedAt), desc(subscriptionBillingAttempts.createdAt))
+        .limit(1);
+      if (!attempt) return null;
+      const amount = parseNonNegativeSafeInt(attempt.valueText);
+      const currency = normalizeCurrency(attempt.currency);
+      return amount !== undefined && currency === contractCurrency ? { amountCents: amount, currency } : null;
     }
 
     case "cm.payment.reconciliation_resolve": {
@@ -823,6 +884,8 @@ async function resolveMoneyImpact(
         const currency = normalizeCurrency(row.currency);
         return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
       }
+
+      let op: typeof providerOperations.$inferSelect | undefined;
       if (rawOpId.startsWith("op_")) {
         let parsed: unknown;
         try {
@@ -844,7 +907,7 @@ async function resolveMoneyImpact(
         ) {
           return null;
         }
-        const [op] = await db
+        [op] = await db
           .select()
           .from(providerOperations)
           .where(
@@ -857,111 +920,118 @@ async function resolveMoneyImpact(
             ),
           )
           .limit(1);
-        if (!op) return null;
-
-        let amount: number | undefined;
-        let currency: string | undefined;
-        let reqMoney: Json | undefined;
-        let obsMoney: Json | undefined;
-
-        const snapIds: string[] = [];
-        if (/^[0-9a-f]{32}/i.test(op.requestDigest)) snapIds.push(paypalRequestSnapshotId(op.requestDigest));
-        if (op.paymentProvider === "paypal") snapIds.push(paypalPostCaptureObservationSnapshotId(op.requestDigest));
-        if (snapIds.length > 0) {
-          const snaps = await db
-            .select({ id: paymentSnapshots.id, money: paymentSnapshots.money })
-            .from(paymentSnapshots)
-            .where(and(eq(paymentSnapshots.orgId, orgId), inArray(paymentSnapshots.id, snapIds)));
-          const byId = new Map(snaps.map((s) => [s.id.toLowerCase(), s.money]));
-          if (/^[0-9a-f]{32}/i.test(op.requestDigest)) {
-            const m = byId.get(paypalRequestSnapshotId(op.requestDigest).toLowerCase());
-            if (isObject(m)) reqMoney = m;
-          }
-          if (op.paymentProvider === "paypal") {
-            const m = byId.get(paypalPostCaptureObservationSnapshotId(op.requestDigest).toLowerCase());
-            if (isObject(m)) obsMoney = m;
-          }
-        }
-
-        const extractSnapshotMoney = (rec: Json | undefined) => {
-          if (!rec) return;
-          if (isObject(rec.amount)) {
-            amount ??= parseNonNegativeSafeInt(rec.amount.minor);
-            currency ??= normalizeCurrency(rec.amount.currency);
-          }
-          amount ??= parseNonNegativeSafeInt(rec.minor);
-          currency ??= normalizeCurrency(rec.currency);
-          if (isObject(rec.payment) && isObject(rec.payment.amount)) {
-            amount ??= parseNonNegativeSafeInt(rec.payment.amount.minor);
-            currency ??= normalizeCurrency(rec.payment.amount.currency);
-          }
-        };
-        extractSnapshotMoney(reqMoney);
-        extractSnapshotMoney(obsMoney);
-
-        const orderAuthMatch = ORDER_AUTH_OP_KEY_RE.exec(op.operationKey);
-        if (orderAuthMatch) {
-          amount ??= parseNonNegativeSafeInt(orderAuthMatch[2]);
-        }
-
-        if (amount === undefined || currency === undefined) {
-          const refundFilters = [];
-          if (UUID_RE.test(op.operationKey)) refundFilters.push(eq(refunds.id, op.operationKey.toLowerCase()));
-          if (op.remoteId) refundFilters.push(eq(refunds.providerRefundId, op.remoteId));
-          if (refundFilters.length > 0) {
-            const [linkedRefund] = await db
-              .select({ valueText: sql<string>`${refunds.amountMinor}::text`, currency: orders.currency })
-              .from(refunds)
-              .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
-              .where(and(eq(refunds.orgId, orgId), or(...refundFilters)))
-              .limit(1);
-            if (linkedRefund) {
-              amount ??= parseNonNegativeSafeInt(linkedRefund.valueText);
-              currency ??= normalizeCurrency(linkedRefund.currency);
-            }
-          }
-        }
-
-        const reqOrderId =
-          orderAuthMatch?.[1]?.toLowerCase() ??
-          (typeof reqMoney?.orderId === "string" && UUID_RE.test(reqMoney.orderId) ? reqMoney.orderId.toLowerCase() : null);
-        if (reqOrderId && (amount === undefined || currency === undefined)) {
-          const order = await orderMoneyOf(db, orgId, reqOrderId);
-          amount ??= order.totalAmount;
-          currency ??= order.currency;
-        }
-
-        const reqCheckoutId =
-          typeof reqMoney?.checkoutId === "string" && UUID_RE.test(reqMoney.checkoutId)
-            ? reqMoney.checkoutId.toLowerCase()
-            : typeof obsMoney?.checkoutId === "string" && UUID_RE.test(obsMoney.checkoutId)
-              ? obsMoney.checkoutId.toLowerCase()
-              : null;
-        if (reqCheckoutId && (amount === undefined || currency === undefined)) {
-          const [chk] = await db
-            .select({
-              totalMinor: checkouts.totalMinor,
-              giftCardMinor: checkouts.giftCardMinor,
-              currency: checkouts.currency,
-            })
-            .from(checkouts)
-            .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, reqCheckoutId)))
-            .limit(1);
-          if (chk) {
-            currency ??= normalizeCurrency(chk.currency);
-            if (amount === undefined && chk.totalMinor !== null) {
-              const due = subtractMinor(chk.totalMinor, chk.giftCardMinor ?? 0n);
-              if (due >= 0n) {
-                const dueNum = minorAsNumber(due);
-                if (Number.isSafeInteger(dueNum) && dueNum <= MAX_ACTION_LEDGER_AMOUNT) amount = dueNum;
-              }
-            }
-          }
-        }
-
-        return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+      } else {
+        const matches = await db
+          .select()
+          .from(providerOperations)
+          .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, rawOpId)))
+          .limit(2);
+        if (matches.length !== 1) return null;
+        op = matches[0];
       }
-      return null;
+      if (!op) return null;
+
+      let amount: number | undefined;
+      let currency: string | undefined;
+      let reqMoney: Json | undefined;
+      let obsMoney: Json | undefined;
+
+      const snapIds: string[] = [];
+      if (/^[0-9a-f]{32}/i.test(op.requestDigest)) snapIds.push(paypalRequestSnapshotId(op.requestDigest));
+      if (op.paymentProvider === "paypal") snapIds.push(paypalPostCaptureObservationSnapshotId(op.requestDigest));
+      if (snapIds.length > 0) {
+        const snaps = await db
+          .select({ id: paymentSnapshots.id, money: paymentSnapshots.money })
+          .from(paymentSnapshots)
+          .where(and(eq(paymentSnapshots.orgId, orgId), inArray(paymentSnapshots.id, snapIds)));
+        const byId = new Map(snaps.map((s) => [s.id.toLowerCase(), s.money]));
+        if (/^[0-9a-f]{32}/i.test(op.requestDigest)) {
+          const m = byId.get(paypalRequestSnapshotId(op.requestDigest).toLowerCase());
+          if (isObject(m)) reqMoney = m;
+        }
+        if (op.paymentProvider === "paypal") {
+          const m = byId.get(paypalPostCaptureObservationSnapshotId(op.requestDigest).toLowerCase());
+          if (isObject(m)) obsMoney = m;
+        }
+      }
+
+      const extractSnapshotMoney = (rec: Json | undefined) => {
+        if (!rec) return;
+        if (isObject(rec.amount)) {
+          amount ??= parseNonNegativeSafeInt(rec.amount.minor);
+          currency ??= normalizeCurrency(rec.amount.currency);
+        }
+        amount ??= parseNonNegativeSafeInt(rec.minor);
+        currency ??= normalizeCurrency(rec.currency);
+        if (isObject(rec.payment) && isObject(rec.payment.amount)) {
+          amount ??= parseNonNegativeSafeInt(rec.payment.amount.minor);
+          currency ??= normalizeCurrency(rec.payment.amount.currency);
+        }
+      };
+      extractSnapshotMoney(reqMoney);
+      extractSnapshotMoney(obsMoney);
+
+      const parsedOrderAuth = parseOrderAuthorizationOpKey(op.operationKey);
+      if (parsedOrderAuth) {
+        amount ??= parseNonNegativeSafeInt(parsedOrderAuth.amountMinor.toString());
+      }
+
+      if (amount === undefined || currency === undefined) {
+        const refundFilters = [];
+        if (UUID_RE.test(op.operationKey)) refundFilters.push(eq(refunds.id, op.operationKey.toLowerCase()));
+        if (op.remoteId) refundFilters.push(eq(refunds.providerRefundId, op.remoteId));
+        if (refundFilters.length > 0) {
+          const [linkedRefund] = await db
+            .select({ valueText: sql<string>`${refunds.amountMinor}::text`, currency: orders.currency })
+            .from(refunds)
+            .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+            .where(and(eq(refunds.orgId, orgId), or(...refundFilters)))
+            .limit(1);
+          if (linkedRefund) {
+            amount ??= parseNonNegativeSafeInt(linkedRefund.valueText);
+            currency ??= normalizeCurrency(linkedRefund.currency);
+          }
+        }
+      }
+
+      const reqOrderId =
+        parsedOrderAuth?.orderId.toLowerCase() ??
+        (typeof reqMoney?.orderId === "string" && UUID_RE.test(reqMoney.orderId) ? reqMoney.orderId.toLowerCase() : null);
+      if (reqOrderId && (amount === undefined || currency === undefined)) {
+        const order = await orderMoneyOf(db, orgId, reqOrderId);
+        amount ??= order.totalAmount;
+        currency ??= order.currency;
+      }
+
+      const reqCheckoutId =
+        typeof reqMoney?.checkoutId === "string" && UUID_RE.test(reqMoney.checkoutId)
+          ? reqMoney.checkoutId.toLowerCase()
+          : typeof obsMoney?.checkoutId === "string" && UUID_RE.test(obsMoney.checkoutId)
+            ? obsMoney.checkoutId.toLowerCase()
+            : null;
+      if (reqCheckoutId && (amount === undefined || currency === undefined)) {
+        const [chk] = await db
+          .select({
+            totalMinor: checkouts.totalMinor,
+            giftCardMinor: checkouts.giftCardMinor,
+            currency: checkouts.currency,
+          })
+          .from(checkouts)
+          .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, reqCheckoutId)))
+          .limit(1);
+        if (chk) {
+          currency ??= normalizeCurrency(chk.currency);
+          if (amount === undefined && chk.totalMinor !== null) {
+            const due = subtractMinor(chk.totalMinor, chk.giftCardMinor ?? 0n);
+            if (due >= 0n) {
+              const dueNum = minorAsNumber(due);
+              if (Number.isSafeInteger(dueNum) && dueNum <= MAX_ACTION_LEDGER_AMOUNT) amount = dueNum;
+            }
+          }
+        }
+      }
+
+      return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
     }
 
     default:
@@ -1060,6 +1130,15 @@ function buildDelayedOutcomeBody(outcome: Outcome): Json {
     ...(outcome.code ? { errorCode: outcome.code.slice(0, 128) } : {}),
     summary: outcome.error.slice(0, 500),
   };
+}
+
+function hasVerifiedHumanApproval(actionObj: Json): boolean {
+  const decision = isObject(actionObj.decision) ? actionObj.decision : null;
+  return (
+    decision?.verdict === "approve" &&
+    typeof decision.approverUserId === "string" &&
+    decision.approverUserId.trim().length > 0
+  );
 }
 
 function decisionMetaOf(actionObj: Json): { approverId: string; note?: string } {
@@ -1256,24 +1335,6 @@ export function actionLedgerGovernance(
     cacheWarrant(expected.actionId, warrant);
   }
 
-  async function loadRequestProvenance(
-    orgId: string,
-    requestId: string,
-  ): Promise<{ isActionLedger: boolean; payloadSha256: string | null }> {
-    const [receipt] = await db
-      .select({ detail: govReceipts.detail })
-      .from(govReceipts)
-      .where(and(eq(govReceipts.orgId, orgId), eq(govReceipts.requestId, requestId), eq(govReceipts.event, "requested")))
-      .limit(1);
-    const detail = isObject(receipt?.detail) ? receipt.detail : null;
-    const isActionLedger = detail?.decider === "action_ledger";
-    const storedDigest =
-      typeof detail?.actionLedgerPayloadSha256 === "string" && DIGEST_RE.test(detail.actionLedgerPayloadSha256)
-        ? detail.actionLedgerPayloadSha256
-        : null;
-    return { isActionLedger, payloadSha256: storedDigest };
-  }
-
   async function markExpiredLocally(orgId: string, requestId: string, actionLedgerId: string): Promise<GovRequest> {
     return withTx(db, async (tx) => {
       const locked = await requireRequest(tx, orgId, requestId, true);
@@ -1303,29 +1364,29 @@ export function actionLedgerGovernance(
   /**
    * Revalidates a runnable, unclaimed `approved` request live against Action Ledger before execution
    * (on `get()` or `submit()` replay), ensuring standalone requests, revocations, or expired warrants fail closed.
+   * Uses the erasure-proof `baseRequestId` (`al:<actionId>:<payloadSha256>`) so customer erasure never loses provenance.
    */
   async function revalidateRunnableApproved(current: GovRequest): Promise<GovRequest> {
-    const provenance = await loadRequestProvenance(current.orgId, current.id);
-    if (!current.baseRequestId || !provenance.isActionLedger) {
+    const ref = parseActionLedgerRef(current.baseRequestId);
+    if (!ref) {
       throw new GovernanceError(
         409,
         "not_authorized_by_action_ledger",
         `request ${current.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
       );
     }
-    const expectedPayloadSha256 =
-      provenance.payloadSha256 ?? actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
+    const { actionId, payloadSha256: expectedPayloadSha256 } = ref;
 
-    const { json } = await call("GET", `/v1/actions/${encodeURIComponent(current.baseRequestId)}`);
+    const { json } = await call("GET", `/v1/actions/${encodeURIComponent(actionId)}`);
     const actionObj = isObject(json.action) ? json.action : null;
     if (!actionObj) throw unavailable("the action lookup reply had no action object");
     const status = typeof actionObj.status === "string" ? actionObj.status : "";
     if (status === "expired") {
-      warrantCache.delete(current.baseRequestId);
-      return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
+      warrantCache.delete(actionId);
+      return markExpiredLocally(current.orgId, current.id, actionId);
     }
     if (status === "denied") {
-      warrantCache.delete(current.baseRequestId);
+      warrantCache.delete(actionId);
       const { approverId, note } = decisionMetaOf(actionObj);
       return withTx(db, async (tx) => {
         const locked = await requireRequest(tx, current.orgId, current.id, true);
@@ -1340,21 +1401,30 @@ export function actionLedgerGovernance(
       }, { orgId: current.orgId });
     }
     if (status !== "approved") {
-      warrantCache.delete(current.baseRequestId);
+      warrantCache.delete(actionId);
       const latest = await requireRequest(db, current.orgId, current.id);
       if (latest.claimedAt !== null || !isRunnable(latest.status)) return latest;
-      throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${current.baseRequestId} is ${status || "unknown"}, not approved`);
+      throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${actionId} is ${status || "unknown"}, not approved`);
+    }
+    const needsHuman = current.requester.requireApproval === true || (isOwnerOnly(current.action) && current.requester.kind === "agent");
+    if (needsHuman && !hasVerifiedHumanApproval(actionObj)) {
+      warrantCache.delete(actionId);
+      throw new GovernanceError(
+        409,
+        "approval_hold_unavailable",
+        `Action Ledger approved ${current.action} without a verified human decision; Commerce did not execute it`,
+      );
     }
     try {
       verifyApprovedWarrant(actionObj, json.warrant, {
-        actionId: current.baseRequestId,
+        actionId,
         action: current.action,
         payloadSha256: expectedPayloadSha256,
       });
     } catch (error) {
-      warrantCache.delete(current.baseRequestId);
+      warrantCache.delete(actionId);
       if (error instanceof GovernanceError && error.code === "warrant_expired") {
-        return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
+        return markExpiredLocally(current.orgId, current.id, actionId);
       }
       throw error;
     }
@@ -1426,8 +1496,7 @@ export function actionLedgerGovernance(
       if (replay.status === "approved" && replay.claimedAt === null) {
         return revalidateRunnableApproved(replay);
       }
-      const provenance = await loadRequestProvenance(replay.orgId, replay.id);
-      if (!replay.baseRequestId || !provenance.isActionLedger) {
+      if (!parseActionLedgerRef(replay.baseRequestId)) {
         throw new GovernanceError(
           409,
           "not_authorized_by_action_ledger",
@@ -1481,6 +1550,13 @@ export function actionLedgerGovernance(
       throw new GovernanceError(403, reason.toLowerCase(), `Action Ledger denied ${action} (${reason})`);
     }
 
+    let encodedRef: string;
+    try {
+      encodedRef = encodeActionLedgerRef(actionId, expectedPayloadSha256);
+    } catch {
+      throw unavailable("the reply had a malformed action.id");
+    }
+
     const receiptDetail = {
       actionLedgerId: actionId,
       actionLedgerPayloadSha256: expectedPayloadSha256,
@@ -1513,18 +1589,14 @@ export function actionLedgerGovernance(
         executor: "commerce",
         approval: null,
         reason,
-        baseRequestId: actionId,
+        baseRequestId: encodedRef,
         receiptDetail,
         now: now(),
       });
     }
 
     if (status === "approved") {
-      const decision = isObject(actionObj.decision) ? actionObj.decision : null;
-      const hasHumanApproval =
-        decision?.verdict === "approve" &&
-        typeof decision.approverUserId === "string" &&
-        decision.approverUserId.trim().length > 0;
+      const hasHumanApproval = hasVerifiedHumanApproval(actionObj);
       if (proposal.requireApproval && !hasHumanApproval) {
         throw new GovernanceError(
           409,
@@ -1556,7 +1628,7 @@ export function actionLedgerGovernance(
         approverId: decisionMeta?.approverId ?? null,
         note: decisionMeta?.note ?? null,
         reason,
-        baseRequestId: actionId,
+        baseRequestId: encodedRef,
         receiptDetail,
         now: now(),
       });
@@ -1594,7 +1666,16 @@ export function actionLedgerGovernance(
     return { kind: "unavailable", code: "send_failed", message: error instanceof Error ? error.message : String(error) };
   };
 
-  async function send(actionId: string, outcome: Outcome): Promise<SendFailure | null> {
+  async function send(baseRef: string, outcome: Outcome): Promise<SendFailure | null> {
+    const parsedRef = parseActionLedgerRef(baseRef);
+    if (!parsedRef) {
+      return {
+        kind: "refused",
+        code: "not_authorized_by_action_ledger",
+        message: "Outcome report does not carry a valid Action Ledger reference",
+      };
+    }
+    const { actionId } = parsedRef;
     const deadlineMs = Date.now() + timeoutMs;
     const remainingMs = () => deadlineMs - Date.now();
     const postDelayedOutcome = async () => {
@@ -1742,8 +1823,7 @@ export function actionLedgerGovernance(
     }
 
     if (isRunnable(current.status)) {
-      const provenance = await loadRequestProvenance(current.orgId, current.id);
-      if (!current.baseRequestId || !provenance.isActionLedger) {
+      if (!parseActionLedgerRef(current.baseRequestId)) {
         throw new GovernanceError(
           409,
           "not_authorized_by_action_ledger",
@@ -1753,11 +1833,14 @@ export function actionLedgerGovernance(
       return current;
     }
 
-    if (current.status !== "pending" || !current.baseRequestId) return current;
+    if (current.status !== "pending") return current;
+    const pendingRef = parseActionLedgerRef(current.baseRequestId);
+    if (!pendingRef) return current;
+    const { actionId: pendingActionId, payloadSha256: expectedPayloadSha256 } = pendingRef;
 
     let json: Json;
     try {
-      ({ json } = await call("GET", `/v1/actions/${encodeURIComponent(current.baseRequestId)}`));
+      ({ json } = await call("GET", `/v1/actions/${encodeURIComponent(pendingActionId)}`));
     } catch (error) {
       logger.warn("governance.action_ledger_refresh_failed", {
         orgId,
@@ -1772,7 +1855,7 @@ export function actionLedgerGovernance(
     if (!actionObj || status === "pending_approval") return current;
 
     if (status === "expired") {
-      return markExpiredLocally(orgId, requestId, current.baseRequestId);
+      return markExpiredLocally(orgId, requestId, pendingActionId);
     }
 
     if (status === "denied") {
@@ -1791,18 +1874,23 @@ export function actionLedgerGovernance(
     }
 
     if (status === "approved") {
-      const provenance = await loadRequestProvenance(orgId, requestId);
-      const expectedPayloadSha256 =
-        provenance.payloadSha256 ?? actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
+      const needsHuman = current.requester.requireApproval === true || (isOwnerOnly(current.action) && current.requester.kind === "agent");
+      if (needsHuman && !hasVerifiedHumanApproval(actionObj)) {
+        throw new GovernanceError(
+          409,
+          "approval_hold_unavailable",
+          `Action Ledger approved ${current.action} without a verified human decision; Commerce did not promote it`,
+        );
+      }
       try {
         verifyApprovedWarrant(actionObj, json.warrant, {
-          actionId: current.baseRequestId,
+          actionId: pendingActionId,
           action: current.action,
           payloadSha256: expectedPayloadSha256,
         });
       } catch (error) {
         if (error instanceof GovernanceError && error.code === "warrant_expired") {
-          return markExpiredLocally(orgId, requestId, current.baseRequestId);
+          return markExpiredLocally(orgId, requestId, pendingActionId);
         }
         throw error;
       }
