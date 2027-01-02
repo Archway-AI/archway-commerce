@@ -10,6 +10,7 @@ export type DoctorOptions = {
 };
 
 export const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
+export const REMOTE_CRON_PROBE_PATH = "/internal/cron/reconcile-stripe";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -96,6 +97,33 @@ function shouldRunRemoteSecurity(apiUrl: string, force?: boolean): boolean {
   return parsed.protocol === "https:" && !LOOPBACK_HOSTS.has(parsed.hostname);
 }
 
+/** Validates RFC 6797 Strict-Transport-Security directives: requires exactly one positive integer max-age. */
+export function parseHstsMaxAge(header: string): { ok: true; maxAge: number } | { ok: false; reason: string } {
+  const directives = header
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const maxAgeValues: string[] = [];
+  for (const directive of directives) {
+    const eq = directive.indexOf("=");
+    const name = (eq >= 0 ? directive.slice(0, eq) : directive).trim().toLowerCase();
+    if (name !== "max-age") continue;
+    if (eq < 0) return { ok: false, reason: "max-age directive has no value" };
+    let raw = directive.slice(eq + 1).trim();
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+      raw = raw.slice(1, -1);
+    }
+    maxAgeValues.push(raw);
+  }
+  if (maxAgeValues.length === 0) return { ok: false, reason: "missing max-age directive" };
+  if (maxAgeValues.length > 1) return { ok: false, reason: "duplicate max-age directives" };
+  const raw = maxAgeValues[0]!;
+  if (!/^\d+$/.test(raw)) return { ok: false, reason: `invalid max-age value "${raw}"` };
+  const maxAge = Number(raw);
+  if (!Number.isFinite(maxAge) || maxAge <= 0) return { ok: false, reason: "max-age is 0 (HSTS disabled)" };
+  return { ok: true, maxAge };
+}
+
 type Probed = Check & { body?: unknown; code?: number; version?: string | null; hsts?: string | null };
 
 async function probe(o: DoctorOptions, name: string, url: string, init: RequestInit = {}, optional = false): Promise<Probed> {
@@ -115,7 +143,7 @@ async function probe(o: DoctorOptions, name: string, url: string, init: RequestI
 
 async function internalCronExposureCheck(o: DoctorOptions, apiUrl: string): Promise<Check> {
   const name = "remote /internal/cron";
-  const url = `${apiUrl}/internal/cron/reconcile`;
+  const url = `${apiUrl}${REMOTE_CRON_PROBE_PATH}`;
   let res: Response;
   try {
     res = await o.fetch(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs ?? 5_000) });
@@ -139,6 +167,10 @@ function hstsHeaderCheck(apiUrl: string, health: Probed): Check {
   const hsts = health.hsts?.trim();
   if (!hsts) {
     return { name, status: "warn", detail: `${apiUrl}/health omitted Strict-Transport-Security header; enable HSTS at the TLS edge` };
+  }
+  const parsed = parseHstsMaxAge(hsts);
+  if (!parsed.ok) {
+    return { name, status: "warn", detail: `${apiUrl}/health sent an invalid or disabled Strict-Transport-Security header (${parsed.reason}): ${hsts}` };
   }
   return { name, status: "ok", detail: `Strict-Transport-Security: ${hsts}` };
 }

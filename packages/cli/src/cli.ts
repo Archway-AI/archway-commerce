@@ -325,7 +325,7 @@ const COMMANDS: Command[] = [
       "--api-url    Engine base URL (default: ARCHWAY_API_URL or http://127.0.0.1:4318)",
       "--admin-url  Admin base URL (default: ADMIN_BASE_URL or http://127.0.0.1:3713)",
       "--demo             Query the seeded demo storefront and allow host Node 22/24 LTS against a running Docker stack",
-      "--remote-security  Verify /internal/cron/reconcile returns 404 and inspect HSTS even on loopback URLs (auto-enabled on non-loopback https://)",
+      "--remote-security  Verify /internal/cron/reconcile-stripe returns 404 and inspect HSTS even on loopback URLs (auto-enabled on non-loopback https://)",
       "--json             Print machine-readable JSON check output",
     ],
     examples: [

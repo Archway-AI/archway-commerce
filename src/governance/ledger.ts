@@ -93,7 +93,7 @@ export const REMOTE_EXECUTED: Outcome = { ok: true, detail: { executedBy: "base"
 export type NewRequest = {
   orgId: string; action: ActionName; params: Params; paramsSha256: string; movesMoney: boolean; level: Level; requester: Actor; idempotencyKey: string;
   status: "pending" | "approved" | "executed"; executor: "commerce" | "base"; approval: GovRequest["approval"]; approverId?: string | null; reason: string; note?: string | null;
-  baseRequestId?: string | null; now: Date;
+  baseRequestId?: string | null; receiptDetail?: Record<string, unknown>; now: Date;
   /** When Base was asked, before its reply: a Base refund settles the credit the order had then (orders/edit-balance.ts). Defaults to `now`. */
   askedAt?: Date;
   /** Where Base was asked among the order's money writes (baseRefundAskSeq, db/0732): the late-Base rule compares this with the other writes' write_seq. */
@@ -174,7 +174,7 @@ const insertRequestIn = (db: Db, mode: Receipt["mode"], n: NewRequest): Promise<
     const request = toRequest(row);
     await overdrawn?.(request.id);
     await appendReceipt(tx, receiptOf(mode, request, "requested", {
-      decision: n.status === "pending" ? "needs_approval" : "allow", approverId: n.approverId, note: n.note ?? n.reason, detail: { level: n.level, approval: n.approval, executor: n.executor },
+      decision: n.status === "pending" ? "needs_approval" : "allow", approverId: n.approverId, note: n.note ?? n.reason, detail: { level: n.level, approval: n.approval, executor: n.executor, ...(n.receiptDetail ?? {}) },
     }));
     return request;
   }, { orgId: n.orgId });

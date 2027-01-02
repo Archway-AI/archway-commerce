@@ -7,16 +7,19 @@
 // Endpoints:
 //   POST /v1/actions?dryRun=true    preview without side effects
 //   POST /v1/actions                propose with Idempotency-Key -> approved (+ war_v1), pending_approval, or denied
-//   GET  /v1/actions/:id            poll pending requests for Cockpit/Slack decisions and recover warrants
+//   GET  /v1/actions/:id            poll pending requests, revalidate runnable approvals, and recover warrants
 //   POST /v1/actions/:id/complete   consume single-use war_v1 warrant and record succeeded | failed | unknown
+//   POST /v1/actions/:id/outcome    record delayed or reconciled outcomes after warrant consumption or expiry
 //
 // Fail closed: any transport error, timeout, 401/429/5xx, malformed JSON, digest mismatch, or
 // invalid/expired war_v1 warrant refuses execution and never falls back to standalone rules.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
-import { govRequests } from "../db/schema.ts";
+import { govReceipts, govRequests, orderEdits, orderEditSessions, orderPaymentSchedules, orders, returns, shippingLabels, shops } from "../db/schema.ts";
+import { CurrencyError } from "../money/currencies.ts";
+import { minorAsNumber, negateMinor, toMinor } from "../money/money.ts";
 import { logger } from "../ops/log.ts";
 import { ACTIONS, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
 import { paramsDigest } from "./canonical.ts";
@@ -26,6 +29,7 @@ import {
   expireDue,
   findByKey,
   insertRequest,
+  isRunnable,
   listRequests,
   recordDecision,
   recordDenied,
@@ -44,7 +48,7 @@ export type ActionLedgerConfig = {
   url: string;
   /** Action Ledger agent API key (`al_...`). Never logged. */
   apiKey: string;
-  /** Optional active HMAC-SHA256 secret (>= 32 UTF-8 bytes) for offline `war_v1` verification. */
+  /** Optional active HMAC-SHA256 secret (>= 32 UTF-8 bytes) for offline `war_v1` signature verification. */
   warrantSecret?: string;
   /** Optional previous HMAC-SHA256 secrets accepted during key rotation (each >= 32 UTF-8 bytes). */
   warrantPreviousSecrets?: readonly string[];
@@ -80,6 +84,11 @@ export type ActionLedgerProposal = {
   readonly requireApproval?: true;
 };
 
+export type MoneyImpactOverride = {
+  readonly amountCents?: number;
+  readonly currency?: string;
+};
+
 export const ACTION_PAYLOAD_DIGEST_DOMAIN = "action_ledger.action_payload.v1";
 export const MIN_WARRANT_SECRET_BYTES = 32;
 export const DEFAULT_ACTION_LEDGER_TIMEOUT_MS = 5_000;
@@ -88,12 +97,17 @@ export const MAX_ACTION_LEDGER_TIMEOUT_MS = 120_000;
 
 const WARRANT_PREFIX = "war_v1";
 const DIGEST_RE = /^[0-9a-f]{64}$/;
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const CURRENCY_RE = /^[A-Za-z]{3}$/;
+const NON_NEG_INT_STRING_RE = /^(?:0|[1-9]\d{0,10})$/;
 const NUL_BYTE = Buffer.from([0x00]);
 const CANONICAL_MAX_DEPTH = 64;
 const MAX_ACTION_LEDGER_AMOUNT = 100_000_000_00;
 const MAX_TARGET_LEN = 256;
 const MAX_SUMMARY_LEN = 280;
 const MAX_WARRANT_CACHE_SIZE = 10_000;
+const OWNER_ONLY_AGENT_REASON =
+  "Owner-only actions in action_ledger mode must be requested directly by a shop owner key, not an agent.";
 
 type Json = Record<string, unknown>;
 
@@ -221,48 +235,19 @@ export function signWarrantToken(claims: WarrantClaims, secret: string): string 
   return `${WARRANT_PREFIX}.${encodedPayload}.${signature}`;
 }
 
-/**
- * Verifies a signed `war_v1` warrant offline against an ordered keyring `[active, ...previous]`
- * using constant-time HMAC-SHA256 checks, expiry validation, and exact action/digest bindings.
- */
-export function verifyWarrantToken(
-  token: string,
-  secrets: readonly string[],
-  opts: {
-    now?: Date;
-    expectedOrgId?: string;
-    expectedActionId?: string;
-    expectedAgentId?: string;
-    expectedAction?: string;
-    expectedPayloadSha256?: string;
-  } = {},
-): WarrantVerifyResult {
-  if (secrets.length === 0) throw new RangeError("at least one warrant secret is required");
-  for (let i = 0; i < secrets.length; i++) {
-    assertSecretLength(secrets[i]!, i === 0 ? "warrant secret" : `previous warrant secret #${i}`);
-  }
-  const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== WARRANT_PREFIX) {
-    return { ok: false, reason: "malformed_warrant" };
-  }
-  const [, encodedPayload, providedSig] = parts;
-  if (!encodedPayload || !providedSig) {
-    return { ok: false, reason: "malformed_warrant" };
-  }
+type WarrantClaimExpectations = {
+  now?: Date;
+  expectedOrgId?: string;
+  expectedActionId?: string;
+  expectedAgentId?: string;
+  expectedAction?: string;
+  expectedPayloadSha256?: string;
+};
 
-  const providedBuf = Buffer.from(providedSig, "utf8");
-  let matchedKeyIndex = -1;
-  for (let i = 0; i < secrets.length; i++) {
-    const expectedBuf = Buffer.from(signWarrantBody(encodedPayload, secrets[i]!), "utf8");
-    if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
-      matchedKeyIndex = i;
-      break;
-    }
-  }
-  if (matchedKeyIndex < 0) {
-    return { ok: false, reason: "invalid_signature" };
-  }
-
+function parseAndCheckWarrantClaims(
+  encodedPayload: string,
+  opts: WarrantClaimExpectations,
+): { readonly ok: true; readonly claims: WarrantClaims } | { readonly ok: false; readonly reason: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
@@ -314,7 +299,59 @@ export function verifyWarrantToken(
     return { ok: false, reason: "payload_digest_mismatch" };
   }
 
-  return { ok: true, claims, keyIndex: matchedKeyIndex };
+  return { ok: true, claims };
+}
+
+function validateWarrantStructure(token: string, opts: WarrantClaimExpectations): WarrantVerifyResult {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== WARRANT_PREFIX) {
+    return { ok: false, reason: "malformed_warrant" };
+  }
+  const [, encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) {
+    return { ok: false, reason: "malformed_warrant" };
+  }
+  const checked = parseAndCheckWarrantClaims(encodedPayload, opts);
+  return checked.ok ? { ok: true, claims: checked.claims, keyIndex: -1 } : checked;
+}
+
+/**
+ * Verifies a signed `war_v1` warrant offline against an ordered keyring `[active, ...previous]`
+ * using constant-time HMAC-SHA256 checks, expiry validation, and exact action/digest bindings.
+ */
+export function verifyWarrantToken(
+  token: string,
+  secrets: readonly string[],
+  opts: WarrantClaimExpectations = {},
+): WarrantVerifyResult {
+  if (secrets.length === 0) throw new RangeError("at least one warrant secret is required");
+  for (let i = 0; i < secrets.length; i++) {
+    assertSecretLength(secrets[i]!, i === 0 ? "warrant secret" : `previous warrant secret #${i}`);
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== WARRANT_PREFIX) {
+    return { ok: false, reason: "malformed_warrant" };
+  }
+  const [, encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) {
+    return { ok: false, reason: "malformed_warrant" };
+  }
+
+  const providedBuf = Buffer.from(providedSig, "utf8");
+  let matchedKeyIndex = -1;
+  for (let i = 0; i < secrets.length; i++) {
+    const expectedBuf = Buffer.from(signWarrantBody(encodedPayload, secrets[i]!), "utf8");
+    if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
+      matchedKeyIndex = i;
+      break;
+    }
+  }
+  if (matchedKeyIndex < 0) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+
+  const checked = parseAndCheckWarrantClaims(encodedPayload, opts);
+  return checked.ok ? { ok: true, claims: checked.claims, keyIndex: matchedKeyIndex } : checked;
 }
 
 function sanitizeJsonValue(value: unknown): unknown {
@@ -360,23 +397,64 @@ function deriveTarget(params: Params, orgId: string): string {
   return `shop:${orgId}`.slice(0, MAX_TARGET_LEN);
 }
 
-function extractMinorAmount(params: Params): number | undefined {
-  for (const key of ["amountMinor", "totalMinor", "owedMinor", "balanceMinor"] as const) {
-    const raw = params[key];
-    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_ACTION_LEDGER_AMOUNT) {
-      return raw;
-    }
+const isObject = (v: unknown): v is Json => Boolean(v && typeof v === "object" && !Array.isArray(v));
+
+function parseNonNegativeSafeInt(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_ACTION_LEDGER_AMOUNT ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!NON_NEG_INT_STRING_RE.test(trimmed)) return undefined;
+    const parsed = JSON.parse(trimmed) as number;
+    return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_ACTION_LEDGER_AMOUNT ? parsed : undefined;
   }
   return undefined;
 }
 
+function normalizeCurrency(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return CURRENCY_RE.test(trimmed) ? trimmed.toUpperCase() : undefined;
+}
+
+function extractMoneyFromObject(obj: Json): { amount?: number; currency?: string } {
+  let amount: number | undefined;
+  for (const key of ["amountMinor", "initialMinor", "totalMinor", "owedMinor", "balanceMinor"] as const) {
+    amount = parseNonNegativeSafeInt(obj[key]);
+    if (amount !== undefined) break;
+  }
+  const currency = normalizeCurrency(obj.currency);
+  return { amount, currency };
+}
+
+function extractParamMoney(params: Params): { amount?: number; currency?: string } {
+  const top = extractMoneyFromObject(params);
+  let amount = top.amount;
+  let currency = currencyOfParams(params) ?? top.currency;
+  for (const nestedKey of ["plan", "body"] as const) {
+    const nested = params[nestedKey];
+    if (!isObject(nested)) continue;
+    const found = extractMoneyFromObject(nested);
+    if (amount === undefined && found.amount !== undefined) amount = found.amount;
+    if (currency === undefined && found.currency !== undefined) currency = found.currency;
+  }
+  return { amount, currency };
+}
+
 /** Deterministic mapper from a Commerce governed write to an Action Ledger `POST /v1/actions` proposal. */
-export function buildActionLedgerProposal(action: string, params: Params, actor: Actor): ActionLedgerProposal {
+export function buildActionLedgerProposal(
+  action: string,
+  params: Params,
+  actor: Actor,
+  moneyOverride?: MoneyImpactOverride,
+): ActionLedgerProposal {
   const movesMoney = isAction(action) ? ACTIONS[action].movesMoney : false;
   const target = deriveTarget(params, actor.orgId);
-  const amount = extractMinorAmount(params);
-  const currency = currencyOfParams(params);
-  const hasMoneyAmount = amount !== undefined && currency !== null;
+  const extracted = extractParamMoney(params);
+  const amount = moneyOverride?.amountCents ?? extracted.amount;
+  const currency = moneyOverride?.currency ?? extracted.currency;
+  const hasMoneyAmount = amount !== undefined && currency !== undefined;
   const requireApproval = actor.requireApproval === true || (isOwnerOnly(action) && actor.kind === "agent");
   const risk: ActionLedgerRisk = movesMoney || isOwnerOnly(action) ? "high" : "standard";
   const input: Record<string, unknown> = {
@@ -404,6 +482,162 @@ export function buildActionLedgerProposal(action: string, params: Params, actor:
   };
 }
 
+function uuidParam(params: Params, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const v = params[key];
+    if (typeof v === "string" && UUID_RE.test(v.trim())) return v.trim().toLowerCase();
+  }
+  return null;
+}
+
+async function resolveMoneyImpact(
+  db: Db,
+  orgId: string,
+  action: string,
+  params: Params,
+): Promise<MoneyImpactOverride | null> {
+  if (!isAction(action) || !ACTIONS[action].movesMoney) return {};
+  const extracted = extractParamMoney(params);
+  let amount = extracted.amount;
+  let currency = extracted.currency;
+
+  if (action === "cm.order.collect_balance" && (amount === undefined || currency === undefined)) {
+    const scheduleId = uuidParam(params, ["scheduleId"]);
+    const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
+    if (scheduleId) {
+      const [row] = await db
+        .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
+        .from(orderPaymentSchedules)
+        .where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, scheduleId)))
+        .limit(1);
+      if (row) {
+        amount ??= parseNonNegativeSafeInt(row.valueText);
+        currency ??= normalizeCurrency(row.currency);
+      }
+    } else if (orderId) {
+      const [row] = await db
+        .select({ valueText: sql<string>`${orderPaymentSchedules.amountMinor}::text`, currency: orderPaymentSchedules.currency })
+        .from(orderPaymentSchedules)
+        .where(
+          and(
+            eq(orderPaymentSchedules.orgId, orgId),
+            eq(orderPaymentSchedules.orderId, orderId),
+            inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
+          ),
+        )
+        .orderBy(asc(orderPaymentSchedules.createdAt))
+        .limit(1);
+      if (row) {
+        amount ??= parseNonNegativeSafeInt(row.valueText);
+        currency ??= normalizeCurrency(row.currency);
+      }
+    }
+  }
+
+  if (action === "cm.shipping_label.record_adjustment" && (amount === undefined || currency === undefined)) {
+    const labelId = uuidParam(params, ["id", "labelId"]);
+    if (labelId) {
+      const [label] = await db
+        .select({ currency: shippingLabels.currency })
+        .from(shippingLabels)
+        .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, labelId)))
+        .limit(1);
+      const labelCurrency = normalizeCurrency(label?.currency);
+      if (labelCurrency) {
+        currency ??= labelCurrency;
+        const rawDecimal = isObject(params.body) && typeof params.body.amount === "string" ? params.body.amount.trim() : null;
+        if (amount === undefined && rawDecimal) {
+          try {
+            const signed = toMinor(rawDecimal, labelCurrency);
+            const magnitude = signed < 0n ? negateMinor(signed) : signed;
+            const num = minorAsNumber(magnitude);
+            if (num >= 0 && num <= MAX_ACTION_LEDGER_AMOUNT) amount = num;
+          } catch (error) {
+            if (!(error instanceof CurrencyError) && !(error instanceof RangeError)) throw error;
+          }
+        }
+      }
+    }
+  }
+
+  if (currency === undefined) {
+    let orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
+    if (action === "cm.order_edit.commit") {
+      const sessionId = uuidParam(params, ["id", "sessionId"]);
+      if (sessionId) {
+        const [session] = await db
+          .select({ orderId: orderEditSessions.orderId })
+          .from(orderEditSessions)
+          .where(and(eq(orderEditSessions.orgId, orgId), eq(orderEditSessions.id, sessionId)))
+          .limit(1);
+        if (session) orderId = session.orderId;
+      }
+    } else if (action === "cm.order_edit.send_payment_link" || action === "cm.order_edit.mark_paid") {
+      const editId = uuidParam(params, ["id", "editId"]);
+      if (editId) {
+        const [edit] = await db
+          .select({ orderId: orderEdits.orderId })
+          .from(orderEdits)
+          .where(and(eq(orderEdits.orgId, orgId), eq(orderEdits.id, editId)))
+          .limit(1);
+        if (edit) orderId = edit.orderId;
+      }
+    } else if (action === "cm.return.settle_exchange" || (action === "cm.payment.refund" && uuidParam(params, ["returnId"]))) {
+      const returnId = uuidParam(params, ["returnId"]);
+      if (returnId) {
+        const [ret] = await db
+          .select({ orderId: returns.orderId })
+          .from(returns)
+          .where(and(eq(returns.orgId, orgId), eq(returns.id, returnId)))
+          .limit(1);
+        if (ret) orderId = ret.orderId;
+      }
+    }
+    if (orderId) {
+      const [order] = await db
+        .select({
+          currency: orders.currency,
+          authText: sql<string>`${orders.authorizedMinor}::text`,
+          totalText: sql<string>`${orders.totalMinor}::text`,
+        })
+        .from(orders)
+        .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)))
+        .limit(1);
+      if (order) {
+        currency ??= normalizeCurrency(order.currency);
+        if (amount === undefined && (action === "cm.orders.capture" || action === "cm.orders.void")) {
+          const authAmt = parseNonNegativeSafeInt(order.authText);
+          amount = authAmt !== undefined && authAmt > 0 ? authAmt : parseNonNegativeSafeInt(order.totalText);
+        }
+      }
+    }
+  } else if (amount === undefined && (action === "cm.orders.capture" || action === "cm.orders.void")) {
+    const orderId = uuidParam(params, ["orderId", "idOrNumber", "id"]);
+    if (orderId) {
+      const [order] = await db
+        .select({
+          authText: sql<string>`${orders.authorizedMinor}::text`,
+          totalText: sql<string>`${orders.totalMinor}::text`,
+        })
+        .from(orders)
+        .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId)))
+        .limit(1);
+      if (order) {
+        const authAmt = parseNonNegativeSafeInt(order.authText);
+        amount = authAmt !== undefined && authAmt > 0 ? authAmt : parseNonNegativeSafeInt(order.totalText);
+      }
+    }
+  }
+
+  if (currency === undefined) {
+    const [shop] = await db.select({ currency: shops.currency }).from(shops).where(eq(shops.orgId, orgId)).limit(1);
+    currency = normalizeCurrency(shop?.currency);
+  }
+
+  if (amount === undefined || currency === undefined) return null;
+  return { amountCents: amount, currency };
+}
+
 const unavailable = (why: string) =>
   new GovernanceError(503, "decider_unavailable", `Action Ledger could not be asked (${why}); nothing was allowed and nothing was done`);
 
@@ -428,8 +662,6 @@ function classifyHttpError(status: number, json: Json): GovernanceError {
   if (status === 409) return make(409, "conflict");
   return unavailable(`HTTP ${status}`);
 }
-
-const isObject = (v: unknown): v is Json => Boolean(v && typeof v === "object" && !Array.isArray(v));
 
 function textField(v: unknown, name: string): string {
   if (typeof v !== "string" || !v.trim()) throw unavailable(`the reply had no ${name}`);
@@ -471,6 +703,29 @@ function buildCompleteBody(warrant: string, outcome: Outcome): Json {
   return {
     warrant,
     outcome: "failed",
+    ...(outcome.code ? { errorCode: outcome.code.slice(0, 128) } : {}),
+    summary: outcome.error.slice(0, 500),
+  };
+}
+
+function buildDelayedOutcomeBody(outcome: Outcome): Json {
+  if (isUnknownOutcome(outcome)) {
+    return {
+      status: "unknown",
+      errorCode: (outcome.code ?? "outcome_unknown").slice(0, 128),
+      summary: outcome.reason.slice(0, 500),
+    };
+  }
+  if (outcome.ok) {
+    const providerRef = extractProviderRef(outcome);
+    return {
+      status: "succeeded",
+      ...(providerRef ? { providerRef } : {}),
+      summary: "Completed in Archway Commerce",
+    };
+  }
+  return {
+    status: "failed",
     ...(outcome.code ? { errorCode: outcome.code.slice(0, 128) } : {}),
     summary: outcome.error.slice(0, 500),
   };
@@ -540,7 +795,9 @@ export function actionLedgerGovernance(
     path: string,
     body?: Json,
     extraHeaders?: Record<string, string>,
+    callTimeoutMs = timeoutMs,
   ): Promise<{ status: number; json: Json }> {
+    if (callTimeoutMs <= 0) throw unavailable("no answer in time");
     let res: Response;
     try {
       res = await doFetch(`${baseUrl}${path}`, {
@@ -551,7 +808,7 @@ export function actionLedgerGovernance(
           ...extraHeaders,
         },
         body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(callTimeoutMs),
       });
     } catch (error) {
       throw unavailable(error instanceof Error && error.name === "TimeoutError" ? "no answer in time" : "the connection failed");
@@ -582,6 +839,12 @@ export function actionLedgerGovernance(
     return `Action Ledger approves each action on its own, and this ${action} also does ${others.join(" and ")}: make that change with its own action, then commit the draft without it.`;
   }
 
+  function verifyWarrant(token: string, expectations: WarrantClaimExpectations): WarrantVerifyResult {
+    return verificationKeys.length > 0
+      ? verifyWarrantToken(token, verificationKeys, expectations)
+      : validateWarrantStructure(token, expectations);
+  }
+
   function verifyApprovedWarrant(
     actionObj: Json,
     warrantRaw: unknown,
@@ -592,31 +855,152 @@ export function actionLedgerGovernance(
       throw new GovernanceError(403, "payload_digest_mismatch", "Action Ledger returned a payloadSha256 that does not match the submitted action");
     }
     const warrant = typeof warrantRaw === "string" && warrantRaw.trim() ? warrantRaw.trim() : null;
-    if (verificationKeys.length > 0) {
-      if (!warrant) {
-        throw new GovernanceError(403, "missing_warrant", "Action Ledger approved the action without a signed war_v1 warrant");
-      }
-      const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
-      const verified = verifyWarrantToken(warrant, verificationKeys, {
-        now: now(),
-        expectedActionId: expected.actionId,
-        expectedAction: expected.action,
-        expectedPayloadSha256: expected.payloadSha256,
-        ...(expectedOrgId ? { expectedOrgId } : {}),
-      });
-      if (!verified.ok) {
-        throw new GovernanceError(403, verified.reason, `Action Ledger warrant verification failed (${verified.reason})`);
-      }
+    if (!warrant) {
+      throw new GovernanceError(403, "missing_warrant", "Action Ledger approved the action without a war_v1 warrant");
     }
-    if (warrant) cacheWarrant(expected.actionId, warrant);
+    const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
+    const verified = verifyWarrant(warrant, {
+      now: now(),
+      expectedActionId: expected.actionId,
+      expectedAction: expected.action,
+      expectedPayloadSha256: expected.payloadSha256,
+      ...(expectedOrgId ? { expectedOrgId } : {}),
+    });
+    if (!verified.ok) {
+      throw new GovernanceError(403, verified.reason, `Action Ledger warrant verification failed (${verified.reason})`);
+    }
+    cacheWarrant(expected.actionId, warrant);
+  }
+
+  async function loadRequestProvenance(
+    orgId: string,
+    requestId: string,
+  ): Promise<{ isActionLedger: boolean; payloadSha256: string | null }> {
+    const [receipt] = await db
+      .select({ detail: govReceipts.detail })
+      .from(govReceipts)
+      .where(and(eq(govReceipts.orgId, orgId), eq(govReceipts.requestId, requestId), eq(govReceipts.event, "requested")))
+      .limit(1);
+    const detail = isObject(receipt?.detail) ? receipt.detail : null;
+    const isActionLedger = detail?.decider === "action_ledger";
+    const storedDigest =
+      typeof detail?.actionLedgerPayloadSha256 === "string" && DIGEST_RE.test(detail.actionLedgerPayloadSha256)
+        ? detail.actionLedgerPayloadSha256
+        : null;
+    return { isActionLedger, payloadSha256: storedDigest };
+  }
+
+  async function markExpiredLocally(orgId: string, requestId: string, actionLedgerId: string): Promise<GovRequest> {
+    return withTx(db, async (tx) => {
+      const locked = await requireRequest(tx, orgId, requestId, true);
+      if (locked.status !== "pending" && locked.status !== "approved") return locked;
+      const at = now();
+      const [row] = await tx
+        .update(govRequests)
+        .set({ status: "expired", updatedAt: at })
+        .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, requestId)))
+        .returning();
+      const expired = toRequest(row);
+      await appendReceipt(tx, {
+        orgId: expired.orgId,
+        requestId: expired.id,
+        mode: "action_ledger",
+        action: expired.action,
+        event: "expired",
+        requester: expired.requester,
+        paramsSha256: expired.paramsSha256,
+        detail: { actionLedgerId },
+      });
+      return expired;
+    }, { orgId });
+  }
+
+  /**
+   * Revalidates a runnable, unclaimed `approved` request before execution (on `get()` or `submit()` replay),
+   * ensuring requests created outside Action Ledger or with expired/revoked warrants fail closed.
+   */
+  async function revalidateRunnableApproved(current: GovRequest): Promise<GovRequest> {
+    const provenance = await loadRequestProvenance(current.orgId, current.id);
+    if (!current.baseRequestId || !provenance.isActionLedger) {
+      throw new GovernanceError(
+        409,
+        "not_authorized_by_action_ledger",
+        `request ${current.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
+      );
+    }
+    const expectedPayloadSha256 =
+      provenance.payloadSha256 ?? actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
+
+    const cached = warrantCache.get(current.baseRequestId);
+    if (cached) {
+      const checked = verifyWarrant(cached, {
+        now: now(),
+        expectedActionId: current.baseRequestId,
+        expectedAction: current.action,
+        expectedPayloadSha256,
+      });
+      if (checked.ok) return current;
+      warrantCache.delete(current.baseRequestId);
+    }
+
+    const { json } = await call("GET", `/v1/actions/${encodeURIComponent(current.baseRequestId)}`);
+    const actionObj = isObject(json.action) ? json.action : null;
+    if (!actionObj) throw unavailable("the action lookup reply had no action object");
+    const status = typeof actionObj.status === "string" ? actionObj.status : "";
+    if (status === "expired") {
+      return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
+    }
+    if (status === "denied") {
+      const { approverId, note } = decisionMetaOf(actionObj);
+      return withTx(db, async (tx) => {
+        const locked = await requireRequest(tx, current.orgId, current.id, true);
+        if (locked.status !== "approved") return locked;
+        return recordDecision(tx, "action_ledger", locked, {
+          verdict: "reject",
+          approver: { id: approverId },
+          note,
+          executor: "commerce",
+          now: now(),
+        });
+      }, { orgId: current.orgId });
+    }
+    if (status !== "approved") {
+      throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${current.baseRequestId} is ${status || "unknown"}, not approved`);
+    }
+    try {
+      verifyApprovedWarrant(actionObj, json.warrant, {
+        actionId: current.baseRequestId,
+        action: current.action,
+        payloadSha256: expectedPayloadSha256,
+      });
+    } catch (error) {
+      if (error instanceof GovernanceError && error.code === "warrant_expired") {
+        return markExpiredLocally(current.orgId, current.id, current.baseRequestId);
+      }
+      throw error;
+    }
+    return current;
   }
 
   async function preview(action: string, params: Params, actor: Actor): Promise<Decision> {
     const movesMoney = isAction(action) ? ACTIONS[action].movesMoney : false;
+    if (isOwnerOnly(action) && actor.kind === "agent") {
+      return { decision: "deny", reason: OWNER_ONLY_AGENT_REASON, level: 0, movesMoney, code: "owner_only" };
+    }
     const apart = separately(action, params);
     if (apart) return { decision: "deny", reason: apart, level: 0, movesMoney, code: "separate_approvals" };
+    const money = await resolveMoneyImpact(db, actor.orgId, action, params);
+    if (money === null) {
+      return {
+        decision: "deny",
+        reason: `Action Ledger requires a known monetary amount and currency for ${action}`,
+        level: 0,
+        movesMoney,
+        code: "money_amount_unavailable",
+      };
+    }
     try {
-      const proposal = buildActionLedgerProposal(action, params, actor);
+      const proposal = buildActionLedgerProposal(action, params, actor, money);
       const expectedDigest = actionPayloadDigest(proposal);
       const { json } = await call("POST", "/v1/actions?dryRun=true", proposal);
       if (json.payloadSha256 !== undefined && json.payloadSha256 !== expectedDigest) {
@@ -643,12 +1027,38 @@ export function actionLedgerGovernance(
     const { action, params, actor, idempotencyKey } = input;
     const digest = paramsDigest(params);
     const replay = await findByKey(db, actor.orgId, idempotencyKey, action, digest);
-    if (replay) return replay;
+    if (replay) {
+      if (!isRunnable(replay.status)) return replay;
+      if (replay.status === "approved" && replay.claimedAt === null) {
+        return revalidateRunnableApproved(replay);
+      }
+      const provenance = await loadRequestProvenance(replay.orgId, replay.id);
+      if (!replay.baseRequestId || !provenance.isActionLedger) {
+        throw new GovernanceError(
+          409,
+          "not_authorized_by_action_ledger",
+          `request ${replay.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
+        );
+      }
+      return replay;
+    }
+
     const apart = separately(action, params);
     if (apart) throw new GovernanceError(409, "separate_approvals", apart);
     if (!isAction(action)) throw new GovernanceError(403, "unknown_action", `${action} is not a governed action`);
+    if (isOwnerOnly(action) && actor.kind === "agent") {
+      await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, OWNER_ONLY_AGENT_REASON, "owner_only");
+      throw new GovernanceError(403, "owner_only", OWNER_ONLY_AGENT_REASON);
+    }
 
-    const proposal = buildActionLedgerProposal(action, params, actor);
+    const money = await resolveMoneyImpact(db, actor.orgId, action, params);
+    if (money === null) {
+      const reason = `Action Ledger requires a known monetary amount and currency for ${action}`;
+      await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, reason, "money_amount_unavailable");
+      throw new GovernanceError(403, "money_amount_unavailable", reason);
+    }
+
+    const proposal = buildActionLedgerProposal(action, params, actor, money);
     const expectedPayloadSha256 = actionPayloadDigest(proposal);
 
     let json: Json;
@@ -675,6 +1085,12 @@ export function actionLedgerGovernance(
       throw new GovernanceError(403, reason.toLowerCase(), `Action Ledger denied ${action} (${reason})`);
     }
 
+    const receiptDetail = {
+      actionLedgerId: actionId,
+      actionLedgerPayloadSha256: expectedPayloadSha256,
+      ...(proposal.amountCents !== undefined && proposal.currency ? { amountCents: proposal.amountCents, currency: proposal.currency } : {}),
+    };
+
     if (status === "pending_approval") {
       if (actionObj.payloadSha256 !== expectedPayloadSha256) {
         await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, "Action Ledger returned a mismatched payloadSha256", "payload_digest_mismatch");
@@ -694,6 +1110,7 @@ export function actionLedgerGovernance(
         approval: null,
         reason,
         baseRequestId: actionId,
+        receiptDetail,
         now: now(),
       });
     }
@@ -728,6 +1145,7 @@ export function actionLedgerGovernance(
         approval: "policy",
         reason,
         baseRequestId: actionId,
+        receiptDetail,
         now: now(),
       });
     }
@@ -749,38 +1167,6 @@ export function actionLedgerGovernance(
     );
   }
 
-  async function resolveWarrantForCompletion(actionId: string, outcome: Outcome): Promise<string | SendFailure> {
-    const cached = warrantCache.get(actionId);
-    if (cached) return cached;
-    const { json } = await call("GET", `/v1/actions/${encodeURIComponent(actionId)}`);
-    const actionObj = isObject(json.action) ? json.action : null;
-    if (!actionObj) throw unavailable("the action lookup reply had no action object");
-    const status = typeof actionObj.status === "string" ? actionObj.status : "";
-    if (status === "succeeded" || status === "failed" || status === "reconciled") {
-      return { kind: "already_settled", code: "already_settled", message: `Action Ledger action ${actionId} is already ${status}` };
-    }
-    if (status === "outcome_unknown" && isUnknownOutcome(outcome)) {
-      return { kind: "already_settled", code: "already_settled", message: `Action Ledger action ${actionId} is already outcome_unknown` };
-    }
-    const warrant = typeof json.warrant === "string" && json.warrant.trim() ? json.warrant.trim() : null;
-    if (!warrant) {
-      return { kind: "refused", code: "warrant_unavailable", message: `Action Ledger returned no active warrant for ${actionId} (status: ${status || "unknown"})` };
-    }
-    if (verificationKeys.length > 0) {
-      const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
-      const verified = verifyWarrantToken(warrant, verificationKeys, {
-        now: now(),
-        expectedActionId: actionId,
-        ...(expectedOrgId ? { expectedOrgId } : {}),
-      });
-      if (!verified.ok) {
-        return { kind: "refused", code: verified.reason, message: `Action Ledger warrant invalid (${verified.reason})` };
-      }
-    }
-    cacheWarrant(actionId, warrant);
-    return warrant;
-  }
-
   const failureOf = (error: unknown): SendFailure => {
     if (error instanceof GovernanceError && error.code === "decider_unavailable") {
       return { kind: "unavailable", code: error.code, message: error.message, error };
@@ -796,12 +1182,120 @@ export function actionLedgerGovernance(
   };
 
   async function send(actionId: string, outcome: Outcome): Promise<SendFailure | null> {
-    try {
-      const resolved = await resolveWarrantForCompletion(actionId, outcome);
-      if (typeof resolved !== "string") return resolved;
-      await call("POST", `/v1/actions/${encodeURIComponent(actionId)}/complete`, buildCompleteBody(resolved, outcome));
+    const deadlineMs = Date.now() + timeoutMs;
+    const remainingMs = () => deadlineMs - Date.now();
+    const postDelayedOutcome = async () => {
+      await call(
+        "POST",
+        `/v1/actions/${encodeURIComponent(actionId)}/outcome`,
+        buildDelayedOutcomeBody(outcome),
+        undefined,
+        remainingMs(),
+      );
       warrantCache.delete(actionId);
-      return null;
+    };
+
+    try {
+      const cached = warrantCache.get(actionId);
+      if (cached) {
+        const checked = verifyWarrant(cached, { now: now(), expectedActionId: actionId });
+        if (checked.ok) {
+          try {
+            await call(
+              "POST",
+              `/v1/actions/${encodeURIComponent(actionId)}/complete`,
+              buildCompleteBody(cached, outcome),
+              undefined,
+              remainingMs(),
+            );
+            warrantCache.delete(actionId);
+            return null;
+          } catch (error) {
+            const recoverableAfterConsume =
+              error instanceof GovernanceError &&
+              ((error.status === 409 &&
+                (error.code === "warrant_already_consumed" ||
+                  error.code === "action_not_executable" ||
+                  error.code === "warrant_expired")) ||
+                (error.status === 403 && error.code === "warrant_expired"));
+            if (!recoverableAfterConsume) throw error;
+            warrantCache.delete(actionId);
+          }
+        } else {
+          warrantCache.delete(actionId);
+        }
+      }
+
+      const { json } = await call("GET", `/v1/actions/${encodeURIComponent(actionId)}`, undefined, undefined, remainingMs());
+      const actionObj = isObject(json.action) ? json.action : null;
+      if (!actionObj) throw unavailable("the action lookup reply had no action object");
+      const status = typeof actionObj.status === "string" ? actionObj.status : "";
+
+      if (status === "succeeded" || status === "failed" || status === "reconciled") {
+        warrantCache.delete(actionId);
+        return { kind: "already_settled", code: "already_settled", message: `Action Ledger action ${actionId} is already ${status}` };
+      }
+
+      if (status === "outcome_unknown") {
+        if (isUnknownOutcome(outcome)) {
+          warrantCache.delete(actionId);
+          return { kind: "already_settled", code: "already_settled", message: `Action Ledger action ${actionId} is already outcome_unknown` };
+        }
+        await postDelayedOutcome();
+        return null;
+      }
+
+      if (status === "expired") {
+        await postDelayedOutcome();
+        return null;
+      }
+
+      if (status === "approved" || status === "executing") {
+        const warrant = typeof json.warrant === "string" && json.warrant.trim() ? json.warrant.trim() : null;
+        if (warrant) {
+          const expectedOrgId = typeof actionObj.orgId === "string" && actionObj.orgId.trim() ? actionObj.orgId.trim() : undefined;
+          const verified = verifyWarrant(warrant, {
+            now: now(),
+            expectedActionId: actionId,
+            ...(expectedOrgId ? { expectedOrgId } : {}),
+          });
+          if (verified.ok) {
+            cacheWarrant(actionId, warrant);
+            try {
+              await call(
+                "POST",
+                `/v1/actions/${encodeURIComponent(actionId)}/complete`,
+                buildCompleteBody(warrant, outcome),
+                undefined,
+                remainingMs(),
+              );
+              warrantCache.delete(actionId);
+              return null;
+            } catch (error) {
+              const fallback =
+                error instanceof GovernanceError &&
+                ((error.status === 409 &&
+                  (error.code === "warrant_already_consumed" ||
+                    error.code === "action_not_executable" ||
+                    error.code === "warrant_expired")) ||
+                  (error.status === 403 && error.code === "warrant_expired"));
+              if (!fallback) throw error;
+              warrantCache.delete(actionId);
+              await postDelayedOutcome();
+              return null;
+            }
+          }
+          if (verified.reason === "warrant_expired") {
+            await postDelayedOutcome();
+            return null;
+          }
+          return { kind: "refused", code: verified.reason, message: `Action Ledger warrant invalid (${verified.reason})` };
+        }
+        await postDelayedOutcome();
+        return null;
+      }
+
+      return { kind: "refused", code: "action_not_executable", message: `Action Ledger action ${actionId} is ${status || "unknown"}` };
     } catch (error) {
       const failure = failureOf(error);
       if (failure.kind === "already_settled") warrantCache.delete(actionId);
@@ -818,6 +1312,23 @@ export function actionLedgerGovernance(
   async function get(orgId: string, requestId: string): Promise<GovRequest> {
     await expireDue(db, orgId, "action_ledger", now());
     const current = await requireRequest(db, orgId, requestId);
+
+    if (current.status === "approved" && current.claimedAt === null) {
+      return revalidateRunnableApproved(current);
+    }
+
+    if (isRunnable(current.status)) {
+      const provenance = await loadRequestProvenance(current.orgId, current.id);
+      if (!current.baseRequestId || !provenance.isActionLedger) {
+        throw new GovernanceError(
+          409,
+          "not_authorized_by_action_ledger",
+          `request ${current.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
+        );
+      }
+      return current;
+    }
+
     if (current.status !== "pending" || !current.baseRequestId) return current;
 
     let json: Json;
@@ -837,28 +1348,7 @@ export function actionLedgerGovernance(
     if (!actionObj || status === "pending_approval") return current;
 
     if (status === "expired") {
-      return withTx(db, async (tx) => {
-        const locked = await requireRequest(tx, orgId, requestId, true);
-        if (locked.status !== "pending") return locked;
-        const at = now();
-        const [row] = await tx
-          .update(govRequests)
-          .set({ status: "expired", updatedAt: at })
-          .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, requestId)))
-          .returning();
-        const expired = toRequest(row);
-        await appendReceipt(tx, {
-          orgId: expired.orgId,
-          requestId: expired.id,
-          mode: "action_ledger",
-          action: expired.action,
-          event: "expired",
-          requester: expired.requester,
-          paramsSha256: expired.paramsSha256,
-          detail: { actionLedgerId: current.baseRequestId },
-        });
-        return expired;
-      }, { orgId });
+      return markExpiredLocally(orgId, requestId, current.baseRequestId);
     }
 
     if (status === "denied") {
@@ -877,12 +1367,21 @@ export function actionLedgerGovernance(
     }
 
     if (status === "approved") {
-      const expectedPayloadSha256 = actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
-      verifyApprovedWarrant(actionObj, json.warrant, {
-        actionId: current.baseRequestId,
-        action: current.action,
-        payloadSha256: expectedPayloadSha256,
-      });
+      const provenance = await loadRequestProvenance(orgId, requestId);
+      const expectedPayloadSha256 =
+        provenance.payloadSha256 ?? actionPayloadDigest(buildActionLedgerProposal(current.action, current.params, current.requester));
+      try {
+        verifyApprovedWarrant(actionObj, json.warrant, {
+          actionId: current.baseRequestId,
+          action: current.action,
+          payloadSha256: expectedPayloadSha256,
+        });
+      } catch (error) {
+        if (error instanceof GovernanceError && error.code === "warrant_expired") {
+          return markExpiredLocally(orgId, requestId, current.baseRequestId);
+        }
+        throw error;
+      }
       const { approverId, note } = decisionMetaOf(actionObj);
       return withTx(db, async (tx) => {
         const locked = await requireRequest(tx, orgId, requestId, true);

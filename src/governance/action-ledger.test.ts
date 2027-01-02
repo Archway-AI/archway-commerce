@@ -5,9 +5,10 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
 import { after, before, describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { testDatabase } from "../checkout/test-support.ts";
-import { govOutcomeOutbox, govReceipts, govRequests, orgs } from "../db/schema.ts";
+import { govOutcomeOutbox, govReceipts, govRequests, orderPaymentSchedules, orders, orgs, shops } from "../db/schema.ts";
 import {
   actionLedgerGovernance,
   actionPayloadDigest,
@@ -22,6 +23,7 @@ import type { Actor, Governance } from "./port.ts";
 import { governed, runApproved } from "./run.ts";
 import type { Executors, GovRuntime } from "./run.ts";
 import { governanceFromEnv } from "./runtime.ts";
+import { standaloneGovernance } from "./standalone.ts";
 
 const ACTIVE_SECRET = "test-active-warrant-secret-0123456789abcdef";
 const PREVIOUS_SECRET = "test-previous-warrant-secret-fedcba9876543210";
@@ -47,6 +49,7 @@ type MockActionState = {
   expiresAt: string;
   warrantId?: string;
   warrant?: string;
+  warrantConsumedAt?: string | null;
   decision?: {
     verdict: "approve" | "decline";
     approverUserId: string;
@@ -66,6 +69,11 @@ type ForcedResponse = {
   destroy?: boolean;
 };
 
+type RouteDelay = {
+  match: RegExp;
+  delayMs: number;
+};
+
 type RecordedProposal = {
   idempotencyKey: string | undefined;
   body: Record<string, unknown>;
@@ -81,10 +89,12 @@ class MockActionLedger {
   url = "";
   apiKey = API_KEY;
   signingSecret = ACTIVE_SECRET;
+  acceptedSecrets: readonly string[] = [ACTIVE_SECRET, PREVIOUS_SECRET];
   defaultDecision: "auto" | "require_approval" | "deny" = "auto";
   warrantTtlMs = 5 * 60_000;
   clock = () => new Date("2027-01-02T12:00:00Z");
   force: ForcedResponse | null = null;
+  routeDelays: RouteDelay[] = [];
   tamperWarrant: ((warrant: string, claims: WarrantClaims) => string) | null = null;
   tamperPayloadSha256: string | null = null;
   omitWarrant = false;
@@ -92,6 +102,7 @@ class MockActionLedger {
   readonly actions = new Map<string, MockActionState>();
   readonly proposals: RecordedProposal[] = [];
   readonly completions: RecordedCompletion[] = [];
+  readonly delayedOutcomes: RecordedCompletion[] = [];
   readonly byIdempotency = new Map<string, string>();
   private seq = 0;
 
@@ -115,15 +126,18 @@ class MockActionLedger {
 
   reset(): void {
     this.signingSecret = ACTIVE_SECRET;
+    this.acceptedSecrets = [ACTIVE_SECRET, PREVIOUS_SECRET];
     this.defaultDecision = "auto";
     this.warrantTtlMs = 5 * 60_000;
     this.force = null;
+    this.routeDelays = [];
     this.tamperWarrant = null;
     this.tamperPayloadSha256 = null;
     this.omitWarrant = false;
     this.actions.clear();
     this.proposals.length = 0;
     this.completions.length = 0;
+    this.delayedOutcomes.length = 0;
     this.byIdempotency.clear();
     this.seq = 0;
   }
@@ -160,6 +174,7 @@ class MockActionLedger {
     };
     record.warrantId = `war_${++this.seq}`;
     record.warrant = this.mintWarrant(record, opts.secret ?? this.signingSecret);
+    record.warrantConsumedAt = null;
     return record.warrant;
   }
 
@@ -179,6 +194,7 @@ class MockActionLedger {
   }
 
   private sendJson(res: ServerResponse, status: number, body: unknown): void {
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(status, { "content-type": "application/json", "x-archway-version": "2026-12-12" });
     res.end(JSON.stringify(body));
   }
@@ -187,6 +203,13 @@ class MockActionLedger {
     const rawUrl = req.url ?? "/";
     const parsedUrl = new URL(rawUrl, this.url);
     const routeKey = `${req.method ?? "GET"} ${parsedUrl.pathname}${parsedUrl.search}`;
+
+    for (const rule of this.routeDelays) {
+      if (rule.match.test(routeKey)) {
+        await delay(rule.delayMs);
+        if (req.destroyed || res.destroyed) return;
+      }
+    }
 
     if (this.force && this.force.match.test(routeKey)) {
       const f = this.force;
@@ -274,6 +297,7 @@ class MockActionLedger {
               ? "policy_denied"
               : "policy_requires_approval",
         expiresAt: new Date(this.clock().getTime() + this.warrantTtlMs).toISOString(),
+        warrantConsumedAt: null,
       };
       if (status === "approved") {
         record.warrantId = `war_${++this.seq}`;
@@ -300,7 +324,7 @@ class MockActionLedger {
       }
       this.sendJson(res, 200, {
         action: record,
-        ...(record.status === "approved" && record.warrant && !this.omitWarrant ? { warrant: record.warrant } : {}),
+        ...(record.status === "approved" && record.warrant && !record.warrantConsumedAt && !this.omitWarrant ? { warrant: record.warrant } : {}),
         receipts: [],
       });
       return;
@@ -319,14 +343,58 @@ class MockActionLedger {
         this.sendJson(res, 400, { code: "validation_error", message: "warrant is required" });
         return;
       }
-      if (record.status === "succeeded" || record.status === "failed") {
+      if (record.warrantConsumedAt || record.status === "succeeded" || record.status === "failed" || record.status === "outcome_unknown") {
         this.sendJson(res, 409, { code: "warrant_already_consumed", message: "Warrant already consumed" });
         return;
       }
+      if (record.status !== "approved") {
+        this.sendJson(res, 409, { code: "action_not_executable", message: `Action is ${record.status}` });
+        return;
+      }
+      const verified = verifyWarrantToken(body.warrant, this.acceptedSecrets, {
+        now: this.clock(),
+        expectedOrgId: record.orgId,
+        expectedActionId: record.id,
+        expectedAgentId: record.agentId,
+        expectedAction: record.action,
+        expectedPayloadSha256: record.payloadSha256,
+      });
+      if (!verified.ok) {
+        this.sendJson(res, 403, { code: verified.reason, message: `Invalid warrant: ${verified.reason}` });
+        return;
+      }
+      if (body.outcome !== "succeeded" && body.outcome !== "failed" && body.outcome !== "unknown") {
+        this.sendJson(res, 400, { code: "validation_error", message: "Invalid outcome" });
+        return;
+      }
       this.completions.push({ actionId, body });
-      const outcome = String(body.outcome);
-      record.status = outcome === "succeeded" ? "succeeded" : outcome === "failed" ? "failed" : "outcome_unknown";
+      record.warrantConsumedAt = this.clock().toISOString();
       record.warrant = undefined;
+      record.status = body.outcome === "succeeded" ? "succeeded" : body.outcome === "failed" ? "failed" : "outcome_unknown";
+      this.sendJson(res, 200, { action: record, receipt: { id: `rcpt_${++this.seq}` } });
+      return;
+    }
+
+    const outcomeMatch = /^\/v1\/actions\/([^/]+)\/outcome$/.exec(parsedUrl.pathname);
+    if (req.method === "POST" && outcomeMatch) {
+      const actionId = decodeURIComponent(outcomeMatch[1]!);
+      const record = this.actions.get(actionId);
+      if (!record) {
+        this.sendJson(res, 404, { code: "action_not_found", message: "Action not found" });
+        return;
+      }
+      const body = JSON.parse(await text(req)) as Record<string, unknown>;
+      if (body.status !== "succeeded" && body.status !== "failed" && body.status !== "unknown") {
+        this.sendJson(res, 400, { code: "validation_error", message: "Invalid outcome status" });
+        return;
+      }
+      this.delayedOutcomes.push({ actionId, body });
+      record.warrant = undefined;
+      if (body.status === "succeeded" || body.status === "failed") {
+        record.status = body.status;
+      } else {
+        record.status = "outcome_unknown";
+      }
       this.sendJson(res, 200, { action: record, receipt: { id: `rcpt_${++this.seq}` } });
       return;
     }
@@ -393,7 +461,29 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     },
     "cm.payment.refund": async () => {
       ran.push("cm.payment.refund");
+      if (executorMode === "unknown") throw Object.assign(new Error("provider timed out"), { outcomeUnknown: true });
+      if (executorMode === "fail") throw new Error("provider rejected");
       return { status: 200, body: { refundId: "re_456", status: "succeeded" } };
+    },
+    "cm.gift_card.issue": async () => {
+      ran.push("cm.gift_card.issue");
+      return { status: 201, body: { id: "gc_123" } };
+    },
+    "cm.order.mark_as_paid": async () => {
+      ran.push("cm.order.mark_as_paid");
+      return { status: 200, body: { paid: true } };
+    },
+    "cm.order.collect_balance": async () => {
+      ran.push("cm.order.collect_balance");
+      return { status: 200, body: { collected: true } };
+    },
+    "cm.payment.reconciliation_resolve": async () => {
+      ran.push("cm.payment.reconciliation_resolve");
+      return { status: 200, body: { resolved: true } };
+    },
+    "cm.backup.create": async () => {
+      ran.push("cm.backup.create");
+      return { status: 201, body: { id: "bak_1" } };
     },
   });
 
@@ -559,24 +649,19 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(asked.request.status, "pending");
     assert.deepEqual(ran, []);
 
-    // Local decide() must fail closed because human approval auth belongs to Action Ledger Cockpit/Slack
     await assert.rejects(
       gov.decide(orgId, asked.request.id, owner, "approve"),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "decided_in_action_ledger",
     );
 
-    // Still pending before human decision
     assert.equal((await gov.get(orgId, asked.request.id)).status, "pending");
 
-    // Human approves in Cockpit (using previous rotation key to verify rotation on poll too)
     mock.approveInCockpit(asked.request.baseRequestId!, { approverUserId: "usr_mike", secret: PREVIOUS_SECRET });
 
-    // Polling get() transitions local request to approved and verifies war_v1 offline
     const polled = await gov.get(orgId, asked.request.id);
     assert.equal(polled.status, "approved");
     assert.equal(polled.approverId, "usr_mike");
 
-    // Executing runs once and seals completion in Action Ledger
     const executed = await runApproved(rt, orgId, asked.request.id, owner);
     assert.equal(executed.kind, "executed");
     assert.deepEqual(ran, ["cm.product.create"]);
@@ -584,7 +669,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(mock.completions[0]!.body.outcome, "succeeded");
     assert.equal(mock.actions.get(asked.request.baseRequestId!)?.status, "succeeded");
 
-    // Second pending request declined in Cockpit transitions to rejected
     const second = await governed(rt, {
       action: "cm.product.create",
       params: productParams(),
@@ -597,7 +681,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(rejected.status, "rejected");
     assert.match(rejected.decisionNote ?? "", /wrong_judgment/);
 
-    // Third pending request expired in Action Ledger transitions to expired
     const third = await governed(rt, {
       action: "cm.product.create",
       params: productParams(),
@@ -653,7 +736,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     const [queued] = await t.db.select().from(govOutcomeOutbox).where(eq(govOutcomeOutbox.orgId, orgId));
     assert.equal(queued.state, "pending");
 
-    // Simulate process restart with a brand-new adapter instance (empty in-memory warrant cache)
     mock.force = null;
     clock = new Date(clock.getTime() + 60_000);
     const restartedGov = makeGov();
@@ -665,7 +747,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     const [afterRow] = await t.db.select().from(govOutcomeOutbox).where(eq(govOutcomeOutbox.orgId, orgId));
     assert.equal(afterRow.state, "delivered");
 
-    // Idempotent: never re-delivered
     clock = new Date(clock.getTime() + 3_600_000);
     assert.deepEqual(await restartedGov.deliverOutcomes!({ orgId }), { claimed: 0, delivered: 0, retrying: 0, refused: 0 });
     assert.equal(mock.completions.length, 1);
@@ -691,7 +772,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       code: "outcome_unknown",
     });
 
-    // Deliver queued outcome_unknown once Action Ledger recovers
     mock.force = null;
     clock = new Date(clock.getTime() + 60_000);
     const res = await gov.deliverOutcomes!({ orgId });
@@ -779,6 +859,299 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       t.db,
     );
     assert.equal(configured.mode, "action_ledger");
+  });
+
+  test("(i) approved response without war_v1 warrant fails closed even when ACTION_LEDGER_WARRANT_SECRET is omitted", async () => {
+    await fresh();
+    const noSecretGov = makeGov({ warrantSecret: undefined, warrantPreviousSecrets: undefined });
+    mock.omitWarrant = true;
+
+    await assert.rejects(
+      governed(runtime(noSecretGov), { action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "missing_warrant",
+    );
+    assert.deepEqual(ran, []);
+
+    mock.omitWarrant = false;
+    const ok = await governed(runtime(noSecretGov), { action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() });
+    assert.equal(ok.kind, "executed");
+    assert.equal(mock.completions.length, 1);
+  });
+
+  test("(j) switching from standalone refuses unclaimed standalone approvals while preserving completed replays", async () => {
+    await fresh();
+    const standalone = standaloneGovernance(t.db, { now: () => clock });
+    const kUnclaimed = key();
+    const paramsUnclaimed = productParams();
+    const standaloneApproved = await standalone.submit({
+      action: "cm.product.create",
+      params: paramsUnclaimed,
+      actor: agent,
+      idempotencyKey: kUnclaimed,
+    });
+    assert.equal(standaloneApproved.status, "approved");
+
+    const kDone = key();
+    const paramsDone = productParams();
+    const standaloneExecuted = await governed(runtime(standalone), {
+      action: "cm.product.create",
+      params: paramsDone,
+      actor: agent,
+      idempotencyKey: kDone,
+    });
+    assert.equal(standaloneExecuted.kind, "executed");
+    assert.equal(ran.length, 1);
+
+    const gov = makeGov();
+    await assert.rejects(
+      governed(runtime(gov), { action: "cm.product.create", params: paramsUnclaimed, actor: agent, idempotencyKey: kUnclaimed }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_action_ledger",
+    );
+    await assert.rejects(
+      runApproved(runtime(gov), orgId, standaloneApproved.id, owner),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_action_ledger",
+    );
+    assert.equal(ran.length, 1, "unclaimed standalone approval never executes in action_ledger mode");
+
+    const replayed = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: paramsDone,
+      actor: agent,
+      idempotencyKey: kDone,
+    });
+    assert.equal(replayed.kind, "executed");
+    assert.equal(ran.length, 1, "completed replay returns stored result without re-running");
+    assert.equal(mock.proposals.length, 0);
+  });
+
+  test("(k) stored approved requests revalidate warrant expiry on runApproved() and submit() replay before execution", async () => {
+    await fresh();
+    mock.defaultDecision = "require_approval";
+    const gov = makeGov();
+    const rt = runtime(gov);
+
+    const k1 = key();
+    const p1 = productParams();
+    const asked = await governed(rt, { action: "cm.product.create", params: p1, actor: agent, idempotencyKey: k1 });
+    assert.equal(asked.kind, "pending");
+    mock.approveInCockpit(asked.request.baseRequestId!, { approverUserId: "usr_mike" });
+    assert.equal((await gov.get(orgId, asked.request.id)).status, "approved");
+
+    // Advance past warrant TTL while Action Ledger record status is still "approved"
+    clock = new Date(clock.getTime() + mock.warrantTtlMs + 5_000);
+    await assert.rejects(
+      runApproved(rt, orgId, asked.request.id, owner),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_approved",
+    );
+    assert.deepEqual(ran, []);
+    assert.equal((await gov.get(orgId, asked.request.id)).status, "expired");
+
+    // Also verify submit() replay after restart does not execute an expired unclaimed approval
+    mock.defaultDecision = "auto";
+    const k2 = key();
+    const p2 = productParams();
+    const preApproved = await gov.submit({ action: "cm.product.create", params: p2, actor: agent, idempotencyKey: k2 });
+    assert.equal(preApproved.status, "approved");
+
+    clock = new Date(clock.getTime() + mock.warrantTtlMs + 5_000);
+    const restarted = makeGov();
+    const replayed = await governed(runtime(restarted), { action: "cm.product.create", params: p2, actor: agent, idempotencyKey: k2 });
+    assert.equal(replayed.kind, "ended");
+    assert.equal(replayed.request.status, "expired");
+    assert.deepEqual(ran, []);
+  });
+
+  test("(l) money actions populate trusted amountCents/currency across plan, string, and schedule state, and fail closed when unresolvable", async () => {
+    await fresh();
+    const orderId = randomUUID();
+    const scheduleId = randomUUID();
+    await t.db.insert(shops).values({ orgId, name: "North Shop", currency: "CAD", storefrontTokenSha256: "a".repeat(64) });
+    await t.db.insert(orders).values({
+      orgId,
+      id: orderId,
+      legacyId: 1000000000001001n,
+      number: 1001,
+      currency: "CAD",
+      subtotalMinor: 12500n,
+      totalMinor: 12500n,
+      stripeAmountTotalMinor: 12500n,
+      stripeCheckoutSessionId: `cs_test_${orderId.slice(0, 8)}`,
+      financialStatus: "pending",
+      placedAt: clock,
+    });
+    await t.db.insert(orderPaymentSchedules).values({
+      orgId,
+      id: scheduleId,
+      orderId,
+      amountMinor: 12500n,
+      currency: "CAD",
+      status: "pending",
+    });
+
+    const gov = makeGov();
+    const rt = runtime(gov);
+
+    // 1. cm.gift_card.issue reads params.plan.{initialMinor, currency}
+    const gc = await governed(rt, {
+      action: "cm.gift_card.issue",
+      params: { plan: { initialMinor: 5000, currency: "usd", note: "VIP" } },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(gc.kind, "executed");
+
+    // 2. cm.order.mark_as_paid reads decimal-string amountMinor + order currency
+    const markPaid = await governed(rt, {
+      action: "cm.order.mark_as_paid",
+      params: { id: orderId, amountMinor: "7500" },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(markPaid.kind, "executed");
+
+    // 3. cm.order.collect_balance resolves schedule amountMinor + currency from DB
+    const collect = await governed(rt, {
+      action: "cm.order.collect_balance",
+      params: { idOrNumber: orderId, scheduleId },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(collect.kind, "executed");
+
+    assert.equal(mock.proposals.length, 3);
+    assert.deepEqual([mock.proposals[0]!.body.amountCents, mock.proposals[0]!.body.currency], [5000, "USD"]);
+    assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
+    assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
+
+    // 4. Unresolvable money action fails closed before contacting Action Ledger
+    const unresolvedParams = { operationId: "op_missing", resolution: "confirm", reason: "verified" };
+    const previewRes = await gov.preview("cm.payment.reconciliation_resolve", unresolvedParams, owner);
+    assert.deepEqual([previewRes.decision, previewRes.code], ["deny", "money_amount_unavailable"]);
+    await assert.rejects(
+      governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
+    );
+    assert.equal(mock.proposals.length, 3, "Action Ledger was not called for unresolvable money action");
+  });
+
+  test("(m) owner-only actions refuse agent requesters up front (403 owner_only) while permitting shop owner keys", async () => {
+    await fresh();
+    const gov = makeGov();
+    const rt = runtime(gov);
+
+    const previewAgent = await gov.preview("cm.backup.create", {}, agent);
+    assert.deepEqual([previewAgent.decision, previewAgent.code], ["deny", "owner_only"]);
+    await assert.rejects(
+      governed(rt, { action: "cm.backup.create", params: {}, actor: agent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "owner_only",
+    );
+    assert.equal(mock.proposals.length, 0, "agent owner-only request never strands a Cockpit approval");
+
+    const ownerOut = await governed(rt, { action: "cm.backup.create", params: {}, actor: owner, idempotencyKey: key() });
+    assert.equal(ownerOut.kind, "executed");
+    assert.deepEqual(ran, ["cm.backup.create"]);
+  });
+
+  test("(n) unknown-to-final outcome reconciles across restart via POST /v1/actions/:id/outcome after single-use warrant consumption", async () => {
+    await fresh();
+    const gov = makeGov();
+    const k = key();
+    const refundParams = { orderId: "ord_resumable", amountMinor: 1500, currency: "USD" };
+
+    // First run times out at provider -> consumes single-use war_v1 with outcome=unknown
+    executorMode = "unknown";
+    await assert.rejects(
+      governed(runtime(gov), { action: "cm.payment.refund", params: refundParams, actor: agent, idempotencyKey: k }),
+      /provider timed out/,
+    );
+    assert.equal(mock.completions.length, 1);
+    assert.equal(mock.completions[0]!.body.outcome, "unknown");
+    const actionId = mock.completions[0]!.actionId;
+    assert.ok(mock.actions.get(actionId)?.warrantConsumedAt, "single-use warrant was consumed by unknown report");
+
+    // Reusing the consumed warrant on /complete is rejected 409 by the strict mock contract
+    const reuseRes = await fetch(`${mock.url}/v1/actions/${encodeURIComponent(actionId)}/complete`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ warrant: mock.completions[0]!.body.warrant, outcome: "succeeded" }),
+    });
+    assert.equal(reuseRes.status, 409);
+
+    // Process restarts (fresh adapter, empty cache), provider now succeeds on resumed Idempotency-Key retry
+    executorMode = "ok";
+    const restarted = makeGov();
+    const resumed = await governed(runtime(restarted), {
+      action: "cm.payment.refund",
+      params: refundParams,
+      actor: agent,
+      idempotencyKey: k,
+    });
+    assert.equal(resumed.kind, "executed");
+    assert.equal(resumed.request.status, "executed");
+    assert.equal(mock.delayedOutcomes.length, 1);
+    assert.equal(mock.delayedOutcomes[0]!.actionId, actionId);
+    assert.equal(mock.delayedOutcomes[0]!.body.status, "succeeded");
+    assert.equal(mock.delayedOutcomes[0]!.body.providerRef, "re_456");
+    assert.equal(mock.actions.get(actionId)?.status, "succeeded");
+
+    const [outboxRow] = await t.db.select().from(govOutcomeOutbox).where(eq(govOutcomeOutbox.orgId, orgId));
+    assert.equal(outboxRow.state, "delivered");
+  });
+
+  test("(o) expired-warrant outcome delivery recovers across restart via POST /v1/actions/:id/outcome instead of refusing", async () => {
+    await fresh();
+    const gov = makeGov();
+    mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+
+    const out = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(out.kind, "executed");
+    assert.equal(mock.completions.length, 0);
+
+    // Outage lasts past the warrant's expiry and Commerce restarts with an empty cache
+    mock.force = null;
+    clock = new Date(clock.getTime() + mock.warrantTtlMs + 60_000);
+    const restarted = makeGov();
+    const delivered = await restarted.deliverOutcomes!({ orgId });
+    assert.deepEqual(delivered, { claimed: 1, delivered: 1, retrying: 0, refused: 0 });
+    assert.equal(mock.completions.length, 0);
+    assert.equal(mock.delayedOutcomes.length, 1);
+    assert.equal(mock.delayedOutcomes[0]!.actionId, out.request.baseRequestId);
+    assert.equal(mock.delayedOutcomes[0]!.body.status, "succeeded");
+    assert.equal(mock.actions.get(out.request.baseRequestId!)?.status, "succeeded");
+
+    const [outboxRow] = await t.db.select().from(govOutcomeOutbox).where(eq(govOutcomeOutbox.orgId, orgId));
+    assert.equal(outboxRow.state, "delivered");
+  });
+
+  test("(p) cold-cache send enforces a single shared timeoutMs deadline across GET and POST", async () => {
+    await fresh();
+    const gov = makeGov({ timeoutMs: 1_000 });
+    mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+
+    const out = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(out.kind, "executed");
+
+    // Cold-cache restart with 180ms total budget; each leg takes 120ms (<180ms), combined 240ms (>180ms)
+    mock.force = null;
+    mock.routeDelays = [
+      { match: /^GET \/v1\/actions\/[^/]+$/, delayMs: 120 },
+      { match: /^POST \/v1\/actions\/[^/]+\/complete$/, delayMs: 120 },
+    ];
+    clock = new Date(clock.getTime() + 60_000);
+    const tightGov = makeGov({ timeoutMs: 180 });
+    const timedOut = await tightGov.deliverOutcomes!({ orgId });
+    assert.deepEqual(timedOut, { claimed: 1, delivered: 0, retrying: 1, refused: 0 });
+    assert.equal(mock.completions.length, 0);
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {
