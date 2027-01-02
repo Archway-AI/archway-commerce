@@ -8,7 +8,7 @@
       "pnpmVersion": "12.23.0"
     }
   },
-  "forwardPorts": [4318, 3713],
+  "forwardPorts": [4318, 3713, 4321],
   "portsAttributes": {
     "4318": {
       "label": "Commerce API & GraphQL Playground",
@@ -17,6 +17,10 @@
     "3713": {
       "label": "Merchant Admin",
       "onAutoForward": "notify"
+    },
+    "4321": {
+      "label": "Demo Storefront",
+      "onAutoForward": "silent"
     }
   },
   "postAttachCommand": "printf '\\nArchway Commerce Codespace ready.\\nRun ./scripts/quickstart.sh --prebuilt --tour to boot the stack and verify Order #1001 end-to-end.\\nAdd --mcp to print Claude Code, Cursor, and Claude Desktop MCP configs.\\n\\n'"
