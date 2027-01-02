@@ -478,6 +478,8 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     let tree = render();
     (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-pp-release-fail", "open resolve").onClick as () => void)();
     tree = render();
+    (one(tree, (el) => el.type === "input" && el.props.name === "resolution" && el.props.value === "refund_or_void", "select refund_or_void").onChange as () => void)();
+    tree = render();
     (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Reversed capture in PayPal" } });
     tree = render();
     await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
@@ -527,10 +529,16 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     async (resolutionStatus, state, providerStatus, nextDueAt, checkoutReleased) => {
       hooks.reset();
       hooks.active = true;
-      const testOp: ReconciliationItem =
+      const isBindCase = resolutionStatus === "ownership_bound_pending";
+      const expectedResolution =
         resolutionStatus === "checkout_release_pending"
-          ? { ...UNRESOLVED_OP, kind: "confirm" }
-          : UNRESOLVED_OP;
+          ? "refund_or_void"
+          : isBindCase
+            ? "bind_candidate"
+            : "confirm";
+      const testOp: ReconciliationItem = isBindCase
+        ? UNRESOLVED_OP
+        : { ...UNRESOLVED_OP, kind: "confirm" };
       const calls: string[] = [];
       vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
         const method = init?.method ?? "GET";
@@ -540,7 +548,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
             ok: true,
             operationId: testOp.operationId,
             provider: testOp.provider,
-            resolution: resolutionStatus === "checkout_release_pending" ? "refund_or_void" : "confirm",
+            resolution: expectedResolution,
             state,
             resolutionStatus,
             resolved: false,
@@ -581,6 +589,14 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
       let tree = render();
       (one(tree, (el) => el.props["data-testid"] === `resolve-open-${UNRESOLVED_OP.operationId}`, "open").onClick as () => void)();
       tree = render();
+      if (resolutionStatus === "checkout_release_pending") {
+        (one(tree, (el) => el.type === "input" && el.props.name === "resolution" && el.props.value === "refund_or_void", "select refund_or_void").onChange as () => void)();
+        tree = render();
+      }
+      if (isBindCase) {
+        (one(tree, (el) => el.props.id === "recon-provider-ref", "provider ref").onChange as (e: unknown) => void)({ target: { value: "bt_ref_bound_1" } });
+        tree = render();
+      }
       (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Checked provider console" } });
       tree = render();
       await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
@@ -707,6 +723,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
   });
 
   it("deduplicates receipts by operationId when a pending operation is re-resolved, replacing the old banner cleanly (R2 Low #7)", async () => {
+    const dedupOp: ReconciliationItem = { ...UNRESOLVED_OP, kind: "confirm" };
     let postCount = 0;
     vi.stubGlobal("fetch", async (_url: URL | string, init?: RequestInit) => {
       const method = init?.method ?? "GET";
@@ -715,8 +732,8 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         if (postCount === 1) {
           return Response.json({
             ok: true,
-            operationId: UNRESOLVED_OP.operationId,
-            provider: UNRESOLVED_OP.provider,
+            operationId: dedupOp.operationId,
+            provider: dedupOp.provider,
             resolution: "confirm",
             state: "reconciling",
             resolutionStatus: "provider_pending",
@@ -730,8 +747,8 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         if (postCount === 2) {
           return Response.json({
             ok: true,
-            operationId: UNRESOLVED_OP.operationId,
-            provider: UNRESOLVED_OP.provider,
+            operationId: dedupOp.operationId,
+            provider: dedupOp.provider,
             resolution: "confirm",
             state: "needs_manual_resolution",
             resolutionStatus: "provider_failed",
@@ -744,8 +761,8 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         }
         return Response.json({
           ok: true,
-          operationId: UNRESOLVED_OP.operationId,
-          provider: UNRESOLVED_OP.provider,
+          operationId: dedupOp.operationId,
+          provider: dedupOp.provider,
           resolution: "confirm",
           state: "confirmed",
           resolutionStatus: "resolved",
@@ -757,7 +774,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
         });
       }
       return Response.json({
-        items: [{ ...UNRESOLVED_OP, state: postCount === 2 ? "needs_manual_resolution" : "reconciling" }],
+        items: [{ ...dedupOp, state: postCount === 2 ? "needs_manual_resolution" : "reconciling" }],
         counts: {
           total: 1,
           reconciling: postCount === 2 ? 0 : 1,
@@ -773,7 +790,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     const render = () => {
       hooks.begin();
       return ReconciliationQueue({
-        initialItems: [UNRESOLVED_OP],
+        initialItems: [dedupOp],
         initialCounts: { total: 1, reconciling: 0, needsManualResolution: 0, unknown: 1 },
         timeZone: "UTC",
       });

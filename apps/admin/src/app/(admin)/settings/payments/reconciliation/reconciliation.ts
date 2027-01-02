@@ -63,6 +63,8 @@ export type ReconciliationItem = {
   candidates: ReconciliationCandidate[];
   createdAt: string;
   updatedAt: string;
+  allowedResolutions?: readonly ReconciliationResolution[];
+  lastErrorCode?: string | null;
   settlementStatus?: SettlementStage | "awaiting_local_order" | "settled" | (string & {}) | null;
   providerConfirmed?: boolean | null;
   locallySettled?: boolean | null;
@@ -477,6 +479,16 @@ export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
   );
 }
 
+function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
+  const err = rec.error;
+  if (err !== undefined && err !== null && err !== false) {
+    if (typeof err !== "string" || err.trim().length > 0) return true;
+  }
+  if (Array.isArray(rec.errors) && rec.errors.length > 0) return true;
+  if (Array.isArray(rec.userErrors) && rec.userErrors.length > 0) return true;
+  return false;
+}
+
 /**
  * Returns a contradiction description when a reconciliation resolution response combines mutually
  * incompatible fields (for example `resolved: true` with a non-terminal state, pending providerStatus,
@@ -485,15 +497,34 @@ export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
 export function reconciliationResponseContradiction(
   res: ResolveReconciliationResponse,
   expectedOperation?: string | null,
+  expectedResolution?: string | null,
+  expectedOperationId?: string | null,
 ): string | null {
+  if (!res || typeof res !== "object" || Array.isArray(res)) {
+    return "response must be an object";
+  }
+  if (hasReconciliationEnvelopeError(res as unknown as Record<string, unknown>)) {
+    return "response contains error, errors, or userErrors";
+  }
   if (res.ok !== true) {
     return "ok must be true";
   }
-  const normalizedResolution = typeof res.resolution === "string" ? res.resolution.trim() : "";
-  if (!VALID_RESOLUTIONS.has(normalizedResolution as ReconciliationResolution)) {
+  const opId = typeof res.operationId === "string" ? res.operationId.trim() : "";
+  if (!opId) {
+    return "operationId must be a non-empty string";
+  }
+  const targetOpId = typeof expectedOperationId === "string" && expectedOperationId.trim() ? expectedOperationId.trim() : null;
+  if (targetOpId && opId !== targetOpId) {
+    return `response operationId=${opId} does not match expected operationId=${targetOpId}`;
+  }
+  if (typeof res.resolution !== "string" || !VALID_RESOLUTIONS.has(res.resolution as ReconciliationResolution)) {
     return `unknown resolution=${res.resolution}`;
   }
-  const resolution = normalizedResolution as ReconciliationResolution;
+  const resolution = res.resolution as ReconciliationResolution;
+  const targetResolution = typeof expectedResolution === "string" && expectedResolution.trim() ? expectedResolution.trim() : null;
+  if (targetResolution && resolution !== targetResolution) {
+    return `response resolution=${resolution} does not match expected resolution=${targetResolution}`;
+  }
 
   if (!VALID_RESOLVE_STATES.has(res.state)) {
     return `unknown state=${res.state}`;
@@ -521,7 +552,7 @@ export function reconciliationResponseContradiction(
   if (res.operation !== undefined && (typeof res.operation !== "string" || !res.operation.trim())) {
     return `unknown operation=${String(res.operation)}`;
   }
-  const responseOp = typeof res.operation === "string" ? res.operation.trim() : null;
+  const responseOp = typeof res.operation === "string" ? res.operation : null;
   const targetOp = typeof expectedOperation === "string" && expectedOperation.trim() ? expectedOperation.trim() : null;
   if (responseOp && targetOp && responseOp !== targetOp) {
     return `response operation=${responseOp} does not match expected operation=${targetOp}`;
@@ -536,7 +567,11 @@ export function reconciliationResponseContradiction(
     }
     if (
       normalizedProvider !== null &&
-      !allowedResolutionsFor({ provider: normalizedProvider as ReconciliationProvider, kind: operation }).includes(resolution)
+      !allowedResolutionsFor({
+        provider: normalizedProvider as ReconciliationProvider,
+        kind: operation,
+        lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      }).includes(resolution)
     ) {
       return `resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${operation}`;
     }
@@ -635,22 +670,25 @@ export function parseResolveReconciliationResponse(
   raw: unknown,
   expectedOperationId?: string,
   expectedOperation?: string | null,
+  expectedResolution?: string | null,
 ): ResolveReconciliationResponse | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
 
+  if (hasReconciliationEnvelopeError(rec)) return null;
   if (rec.ok !== true) return null;
   if (typeof rec.operationId !== "string" || !rec.operationId.trim()) return null;
   const operationId = rec.operationId.trim();
-  if (expectedOperationId && operationId !== expectedOperationId) return null;
+  if (expectedOperationId && operationId !== expectedOperationId.trim()) return null;
 
   if (
     typeof rec.resolution !== "string" ||
-    !VALID_RESOLUTIONS.has(rec.resolution.trim() as ReconciliationResolution)
+    !VALID_RESOLUTIONS.has(rec.resolution as ReconciliationResolution)
   ) {
     return null;
   }
-  const resolution = rec.resolution.trim() as ReconciliationResolution;
+  const resolution = rec.resolution as ReconciliationResolution;
+  if (expectedResolution && resolution !== expectedResolution.trim()) return null;
 
   if (typeof rec.state !== "string" || !VALID_RESOLVE_STATES.has(rec.state as ResolveReconciliationState)) {
     return null;
@@ -684,8 +722,7 @@ export function parseResolveReconciliationResponse(
   if (rec.operation !== undefined && (typeof rec.operation !== "string" || !rec.operation.trim())) {
     return null;
   }
-  const operation =
-    typeof rec.operation === "string" && rec.operation.trim() ? rec.operation.trim() : undefined;
+  const operation = typeof rec.operation === "string" ? rec.operation : undefined;
   if (rec.provider !== undefined) {
     if (typeof rec.provider !== "string" || !KNOWN_RECONCILIATION_PROVIDERS.has(rec.provider.trim().toLowerCase())) {
       return null;
@@ -724,7 +761,7 @@ export function parseResolveReconciliationResponse(
     ...(checkoutReleased !== undefined ? { checkoutReleased } : {}),
   };
 
-  if (reconciliationResponseContradiction(parsed, expectedOperation) !== null) return null;
+  if (reconciliationResponseContradiction(parsed, expectedOperation, expectedResolution, expectedOperationId) !== null) return null;
   return parsed;
 }
 
@@ -837,16 +874,68 @@ const EMPTY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([])
 const CONFIRM_AND_FAIL_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "mark_failed"]);
 const CHECKOUT_CONFIRM_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
 const BINDABLE_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const BRAINTREE_ORDINARY_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["bind_candidate", "mark_failed"]);
 const MARK_FAILED_ONLY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
+export const LATE_CREDIT_AFTER_FAILED_REFUND_ERROR = "late_credit_after_failed_refund";
+
+function filterKnownResolutions(raw: readonly unknown[]): readonly ReconciliationResolution[] {
+  const seen = new Set<ReconciliationResolution>();
+  const out: ReconciliationResolution[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string" && VALID_RESOLUTIONS.has(entry as ReconciliationResolution)) {
+      const value = entry as ReconciliationResolution;
+      if (!seen.has(value)) {
+        seen.add(value);
+        out.push(value);
+      }
+    }
+  }
+  return out;
+}
+
+export function normalizeReconciliationItem(item: ReconciliationItem): ReconciliationItem {
+  const raw = item as ReconciliationItem & { allowedResolutions?: unknown; lastErrorCode?: unknown };
+  const hasAllowed = "allowedResolutions" in raw && raw.allowedResolutions !== undefined;
+  const normalizedAllowed = Array.isArray(raw.allowedResolutions)
+    ? filterKnownResolutions(raw.allowedResolutions)
+    : undefined;
+  const hasLastErrorCode = "lastErrorCode" in raw && raw.lastErrorCode !== undefined;
+  const normalizedLastErrorCode =
+    raw.lastErrorCode === null
+      ? null
+      : typeof raw.lastErrorCode === "string" && raw.lastErrorCode.trim()
+        ? raw.lastErrorCode.trim()
+        : undefined;
+
+  if (!hasAllowed && !hasLastErrorCode) return item;
+  const next: ReconciliationItem = { ...item };
+  if (normalizedAllowed !== undefined) {
+    next.allowedResolutions = normalizedAllowed;
+  } else {
+    delete next.allowedResolutions;
+  }
+  if (normalizedLastErrorCode !== undefined) {
+    next.lastErrorCode = normalizedLastErrorCode;
+  } else {
+    delete next.lastErrorCode;
+  }
+  return next;
+}
 
 /**
- * Returns the server-supported resolution actions for a `(provider, operation)` reconciliation item.
- * Mirrors `allowedResolutionsForReconciliationItem` in `src/payments/reconciliation-contract.ts` and fails closed on
- * unknown providers or non-reconcilable operations.
+ * Returns the server-supported resolution actions for a reconciliation item.
+ * When the server emits `item.allowedResolutions`, filters to known resolutions and uses that exact list.
+ * Otherwise mirrors `allowedResolutionsForReconciliationItem` in `src/payments/reconciliation-contract.ts`
+ * (including hiding unsupported generic `confirm` on ordinary Braintree refunds while preserving it for
+ * `late_credit_after_failed_refund` exceptions) and fails closed on unknown providers or operations.
  */
 export function allowedResolutionsFor(
-  item: Pick<ReconciliationItem, "provider" | "kind">,
+  item: Pick<ReconciliationItem, "provider" | "kind"> &
+    Partial<Pick<ReconciliationItem, "allowedResolutions" | "lastErrorCode">>,
 ): readonly ReconciliationResolution[] {
+  if (Array.isArray(item.allowedResolutions)) {
+    return filterKnownResolutions(item.allowedResolutions);
+  }
   const provider = typeof item.provider === "string" ? item.provider.trim().toLowerCase() : "";
   const kind = typeof item.kind === "string" ? item.kind.trim() : "";
   if (!KNOWN_RECONCILIATION_PROVIDERS.has(provider) || !kind) {
@@ -861,9 +950,13 @@ export function allowedResolutionsFor(
     case "confirm":
       return CHECKOUT_CONFIRM_RESOLUTIONS;
     case "refund":
-      return BIND_CANDIDATE_PROVIDERS.has(provider)
-        ? BINDABLE_REFUND_RESOLUTIONS
-        : MARK_FAILED_ONLY_RESOLUTIONS;
+      if (provider === "paypal") return BINDABLE_REFUND_RESOLUTIONS;
+      if (provider === "braintree") {
+        return item.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR
+          ? BINDABLE_REFUND_RESOLUTIONS
+          : BRAINTREE_ORDINARY_REFUND_RESOLUTIONS;
+      }
+      return MARK_FAILED_ONLY_RESOLUTIONS;
     case "refund_poll":
     case "credit":
       return MARK_FAILED_ONLY_RESOLUTIONS;
@@ -881,7 +974,8 @@ export function allowedResolutionsFor(
 }
 
 export function resolutionOptionsFor(
-  item: Pick<ReconciliationItem, "provider" | "kind">,
+  item: Pick<ReconciliationItem, "provider" | "kind"> &
+    Partial<Pick<ReconciliationItem, "allowedResolutions" | "lastErrorCode">>,
 ): ResolutionOption[] {
   return allowedResolutionsFor(item).map((value) => RESOLUTION_OPTION_BY_VALUE[value]);
 }
@@ -1146,7 +1240,7 @@ export async function fetchReconciliationQueue(args: {
     return { ok: false, error: "The server returned an unexpected reconciliation page response." };
   }
 
-  const items = json.items as ReconciliationItem[];
+  const items = (json.items as ReconciliationItem[]).map(normalizeReconciliationItem);
   const rawCounts = json.counts as ReconciliationCounts | undefined;
   const counts = normalizeReconciliationCounts(items, rawCounts);
   const nextCursor = typeof json.nextCursor === "string" && json.nextCursor.trim() ? json.nextCursor.trim() : null;
@@ -1278,19 +1372,37 @@ export async function resolveReconciliationOperation(
   const interpreted = interpretResponse<Record<string, unknown>>(res.status, json);
   if (interpreted.kind !== "ok") return interpreted;
 
-  if (json.ok === false) {
+  if (json.ok === false || hasReconciliationEnvelopeError(json)) {
     const userErrors = Array.isArray(json.userErrors) ? (json.userErrors as UserError[]) : [];
+    const errorMsg =
+      typeof json.error === "string" && json.error.trim()
+        ? json.error.trim()
+        : json.error && typeof json.error === "object" && !Array.isArray(json.error)
+            && typeof (json.error as Record<string, unknown>).message === "string"
+            && String((json.error as Record<string, unknown>).message).trim()
+          ? String((json.error as Record<string, unknown>).message).trim()
+          : null;
+    const firstErrorsMsg =
+      Array.isArray(json.errors) && json.errors.length > 0
+        ? (typeof json.errors[0] === "string" && json.errors[0].trim()
+            ? json.errors[0].trim()
+            : json.errors[0] && typeof json.errors[0] === "object"
+                && typeof (json.errors[0] as Record<string, unknown>).message === "string"
+                && String((json.errors[0] as Record<string, unknown>).message).trim()
+              ? String((json.errors[0] as Record<string, unknown>).message).trim()
+              : null)
+        : null;
     const msg =
       userErrors[0]?.message ??
-      (typeof json.error === "string" && json.error.trim()
-        ? json.error.trim()
-        : typeof json.message === "string" && json.message.trim()
-          ? json.message.trim()
-          : "The reconciliation resolution was not accepted. The operation remains open.");
+      errorMsg ??
+      firstErrorsMsg ??
+      (typeof json.message === "string" && json.message.trim()
+        ? json.message.trim()
+        : "The reconciliation resolution was not accepted. The operation remains open.");
     return { kind: "error", message: msg, userErrors };
   }
 
-  const parsed = parseResolveReconciliationResponse(json, operationId, expectedOperation);
+  const parsed = parseResolveReconciliationResponse(json, operationId, expectedOperation, body.resolution);
   if (!parsed) {
     return {
       kind: "error",

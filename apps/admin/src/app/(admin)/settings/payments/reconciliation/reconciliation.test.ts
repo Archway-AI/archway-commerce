@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { proxyPathProblem } from "../../../../../lib/proxy-prefixes.ts";
 import { unknownOutcomeMessage } from "../../../../../lib/settings-write.ts";
 import {
+  LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
   RESOLUTION_OPTIONS,
   RESOLVED_BIND_CANDIDATE_STATUSES,
   RESOLVED_CONFIRM_STATUSES,
@@ -19,6 +20,7 @@ import {
   isResolutionFullyResolved,
   kindLabel,
   normalizeReconciliationCounts,
+  normalizeReconciliationItem,
   parseResolveReconciliationResponse,
   providerLabel,
   recomputeReconciliationCounts,
@@ -1233,13 +1235,53 @@ describe("payment reconciliation helpers", () => {
     }
     expect(allowedResolutionsFor(makeItem("stripe", "external_refund")), "stripe:external_refund").toEqual([]);
     expect(allowedResolutionsFor(makeItem("adyen", "external_refund")), "adyen:external_refund").toEqual([]);
-    // PayPal & Braintree refund allows bind_candidate; external_refund allows confirm/mark_failed; refund_poll/credit allow mark_failed only
+    // PayPal refund allows confirm, bind_candidate, mark_failed; ordinary Braintree refund hides unsupported confirm (P2-4);
+    // Braintree late-credit exception allows confirm, bind_candidate, mark_failed; external_refund allows confirm/mark_failed; refund_poll/credit allow mark_failed only.
+    expect(allowedResolutionsFor(makeItem("paypal", "refund")), "paypal:refund").toEqual([
+      "confirm",
+      "bind_candidate",
+      "mark_failed",
+    ]);
+    expect(allowedResolutionsFor(makeItem("braintree", "refund")), "braintree:refund (ordinary)").toEqual([
+      "bind_candidate",
+      "mark_failed",
+    ]);
+    expect(
+      allowedResolutionsFor(makeItem("braintree", "refund", { lastErrorCode: "braintree_ambiguous_refund" })),
+      "braintree:refund (non-late-credit error code)",
+    ).toEqual(["bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("braintree", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR })),
+      "braintree:refund (late credit exception)",
+    ).toEqual(["confirm", "bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("stripe", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR })),
+      "stripe:refund (stays mark_failed only)",
+    ).toEqual(["mark_failed"]);
+    // Server-provided allowedResolutions takes precedence after filtering to known valid resolutions.
+    expect(
+      allowedResolutionsFor(
+        makeItem("braintree", "refund", {
+          allowedResolutions: ["bind_candidate", "bogus_action" as never, "mark_failed", "bind_candidate"],
+        }),
+      ),
+      "server-provided allowedResolutions filtered and deduplicated",
+    ).toEqual(["bind_candidate", "mark_failed"]);
+    expect(
+      allowedResolutionsFor(makeItem("paypal", "confirm", { allowedResolutions: [] })),
+      "server-provided empty allowedResolutions respected",
+    ).toEqual([]);
+    expect(
+      normalizeReconciliationItem({
+        ...makeItem("braintree", "refund"),
+        allowedResolutions: ["confirm", "unknown_op" as never, "confirm"],
+        lastErrorCode: "  late_credit_after_failed_refund  ",
+      }),
+    ).toMatchObject({
+      allowedResolutions: ["confirm"],
+      lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+    });
     for (const provider of ["paypal", "braintree"] as const) {
-      expect(allowedResolutionsFor(makeItem(provider, "refund")), `${provider}:refund`).toEqual([
-        "confirm",
-        "bind_candidate",
-        "mark_failed",
-      ]);
       expect(allowedResolutionsFor(makeItem(provider, "external_refund")), `${provider}:external_refund`).toEqual([
         "confirm",
         "mark_failed",
@@ -1266,7 +1308,17 @@ describe("payment reconciliation helpers", () => {
     expect(bindOpt!.description.toLowerCase()).not.toContain("stripe");
     expect(bindOpt!.label.toLowerCase()).not.toContain("stripe");
 
-    // defaultResolutionFor never selects an option unsupported by (provider, kind) even if candidates/reason suggest it.
+    // defaultResolutionFor never selects an option unsupported by (provider, kind, lastErrorCode) even without candidates.
+    expect(
+      defaultResolutionFor(makeItem("braintree", "refund", { candidates: [] })),
+      "ordinary Braintree refund without candidates defaults to bind_candidate, never confirm",
+    ).toBe("bind_candidate");
+    expect(
+      defaultResolutionFor(
+        makeItem("braintree", "refund", { candidates: [], lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR }),
+      ),
+      "late-credit Braintree refund without candidates allows confirm",
+    ).toBe("confirm");
     expect(
       defaultResolutionFor(
         makeItem("stripe", "refund", {
@@ -1279,7 +1331,19 @@ describe("payment reconciliation helpers", () => {
     ).toBe("confirm");
     expect(resolutionOptionsFor(makeItem("stripe", "refund")).map((o) => o.value)).toEqual(["mark_failed"]);
 
-    // buildResolutionPayload rejects disallowed resolutions.
+    // buildResolutionPayload rejects disallowed resolutions (including confirm on ordinary Braintree refund).
+    expect(
+      buildResolutionPayload(makeItem("braintree", "refund"), {
+        resolution: "confirm",
+        reason: "Trying generic confirm on ordinary Braintree refund",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      buildResolutionPayload(makeItem("braintree", "refund", { lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR }), {
+        resolution: "confirm",
+        reason: "Confirming verified Braintree late credit",
+      }),
+    ).toMatchObject({ ok: true });
     expect(
       buildResolutionPayload(makeItem("stripe", "refund"), {
         resolution: "bind_candidate",
@@ -1295,7 +1359,66 @@ describe("payment reconciliation helpers", () => {
     ).toMatchObject({ ok: false });
   });
 
-  it("matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses + 22 allowed resolutions)", () => {
+  it("P1-16: rejects HTTP 200 envelope errors (userErrors, error, errors) and mismatched resolution/operationId in validator and HTTP client", async () => {
+    const validBase = {
+      ok: true,
+      operationId: "op-admin-1",
+      operation: "confirm",
+      provider: "stripe",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "paid",
+      nextDueAt: null,
+    };
+
+    for (const [label, extra] of [
+      ["non-empty userErrors", { userErrors: [{ field: null, message: "Operation locked", code: "CONFLICT" }] }],
+      ["non-empty error", { error: "downstream write failed" }],
+      ["non-empty errors", { errors: [{ message: "ledger failed" }] }],
+    ] as const) {
+      const payload = { ...validBase, ...extra };
+      expect(parseResolveReconciliationResponse(payload, "op-admin-1", "confirm", "confirm"), label).toBeNull();
+      expect(reconciliationResponseContradiction(payload as unknown as ResolveReconciliationResponse), label).not.toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-admin-1",
+          { resolution: "confirm", reason: "Verify" },
+          "recon-env-err",
+          "confirm",
+        );
+        expect(res.kind, `${label} (HTTP client)`).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // Mismatched operationId and resolution rejected in validator and HTTP client.
+    expect(parseResolveReconciliationResponse(validBase, "op-other", "confirm", "confirm")).toBeNull();
+    expect(parseResolveReconciliationResponse(validBase, "op-admin-1", "confirm", "mark_failed")).toBeNull();
+    const mismatchCases: readonly [string, string, "confirm" | "mark_failed"][] = [
+      ["mismatched operationId", "op-other", "confirm"],
+      ["mismatched resolution", "op-admin-1", "mark_failed"],
+    ];
+    for (const [label, reqOpId, reqRes] of mismatchCases) {
+      vi.stubGlobal("fetch", async () => Response.json(validBase, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          reqOpId,
+          { resolution: reqRes, reason: "Verify" },
+          `recon-mm-${reqOpId}-${reqRes}`,
+          "confirm",
+        );
+        expect(res.kind, label).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("matches 100% of shared src/payments/reconciliation-contract.fixtures.json across validator and HTTP client (P1-16 & P2-4)", async () => {
     const fixturePath = fileURLToPath(
       new URL("../../../../../../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url),
     );
@@ -1307,45 +1430,95 @@ describe("payment reconciliation helpers", () => {
         description: string;
         provider: string;
         operation: string;
+        lastErrorCode?: string | null;
         expected: string[];
       }[];
       resolveResponseCases: {
         id: string;
         description: string;
         expectValid: boolean;
-        payload: Record<string, unknown> & { operationId: string; resolved: boolean };
+        envelopeError?: boolean;
+        request?: { operationId?: string; resolution?: string };
+        payload: Record<string, unknown> & { operationId: string; resolution?: string; resolved: boolean };
       }[];
     };
 
-    expect(fixtures.allowedResolutionsCases.length).toBeGreaterThanOrEqual(22);
+    expect(fixtures.allowedResolutionsCases.length).toBeGreaterThanOrEqual(25);
     const seenAllowed = new Set<string>();
     for (const tc of fixtures.allowedResolutionsCases) {
       expect(seenAllowed.has(tc.id), `duplicate allowedResolutionsCases id: ${tc.id}`).toBe(false);
       seenAllowed.add(tc.id);
       expect(
-        allowedResolutionsFor({ provider: tc.provider as ReconciliationItem["provider"], kind: tc.operation }),
+        allowedResolutionsFor({
+          provider: tc.provider as ReconciliationItem["provider"],
+          kind: tc.operation,
+          ...(tc.lastErrorCode !== undefined ? { lastErrorCode: tc.lastErrorCode } : {}),
+        }),
         `${tc.id}: ${tc.description}`,
       ).toEqual(tc.expected);
     }
 
-    expect(fixtures.resolveResponseCases.length).toBeGreaterThanOrEqual(67);
+    expect(fixtures.resolveResponseCases.length).toBeGreaterThanOrEqual(75);
+    const knownResolutions = new Set(["confirm", "bind_candidate", "refund_or_void", "mark_failed"]);
     const seenResolve = new Set<string>();
     for (const tc of fixtures.resolveResponseCases) {
       expect(seenResolve.has(tc.id), `duplicate resolveResponseCases id: ${tc.id}`).toBe(false);
       seenResolve.add(tc.id);
-      const parsed = parseResolveReconciliationResponse(tc.payload, tc.payload.operationId);
-      const contradiction = reconciliationResponseContradiction(tc.payload as unknown as ResolveReconciliationResponse);
+      const reqOperationId = tc.request?.operationId ?? tc.payload.operationId;
+      const reqResolution = (
+        tc.request?.resolution ??
+        (typeof tc.payload.resolution === "string" && knownResolutions.has(tc.payload.resolution)
+          ? tc.payload.resolution
+          : "confirm")
+      ) as ReconciliationItem["provider"] extends string ? "confirm" | "bind_candidate" | "refund_or_void" | "mark_failed" : never;
+
+      const parsed = parseResolveReconciliationResponse(
+        tc.payload,
+        reqOperationId,
+        undefined,
+        tc.request?.resolution,
+      );
+      const contradiction = reconciliationResponseContradiction(
+        tc.payload as unknown as ResolveReconciliationResponse,
+        undefined,
+        tc.request?.resolution,
+        reqOperationId,
+      );
+
+      vi.stubGlobal("fetch", async () => Response.json(tc.payload, { status: 200 }));
+      let httpResult: Awaited<ReturnType<typeof resolveReconciliationOperation>>;
+      try {
+        httpResult = await resolveReconciliationOperation(
+          reqOperationId,
+          {
+            resolution: reqResolution,
+            ...(reqResolution === "bind_candidate" ? { providerReferenceId: "ref_1" } : {}),
+            reason: "shared fixture verification",
+          },
+          `fixture-${tc.id}`,
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
       if (tc.expectValid) {
         expect(parsed, `${tc.id}: ${tc.description}`).not.toBeNull();
         expect(contradiction, `${tc.id}: ${tc.description}`).toBeNull();
         expect(isResolutionFullyResolved(parsed!), `${tc.id}: ${tc.description}`).toBe(tc.payload.resolved === true);
+        expect(httpResult.kind, `${tc.id} (HTTP): ${tc.description}`).toBe("ok");
+        if (httpResult.kind === "ok") {
+          expect(isResolutionFullyResolved(httpResult.data), `${tc.id} (HTTP): ${tc.description}`).toBe(tc.payload.resolved === true);
+        }
       } else {
         expect(parsed, `${tc.id} (${tc.description}) must be rejected`).toBeNull();
         expect(contradiction, `${tc.id} (${tc.description}) must report contradiction`).not.toBeNull();
-        expect(
-          isResolutionFullyResolved(tc.payload as unknown as ResolveReconciliationResponse),
-          `${tc.id} (${tc.description}) must never be considered resolved`,
-        ).toBe(false);
+        expect(httpResult.kind, `${tc.id} (HTTP: ${tc.description}) must be rejected`).toBe("error");
+        if (!tc.request) {
+          expect(
+            isResolutionFullyResolved(tc.payload as unknown as ResolveReconciliationResponse),
+            `${tc.id} (${tc.description}) must never be considered resolved`,
+          ).toBe(false);
+        }
       }
     }
   });
@@ -1557,6 +1730,19 @@ describe("ReconciliationQueue component", () => {
       ...BRAINTREE_AMBIGUOUS,
       operationId: "op-bt-refund",
     };
+    const braintreeRefundNoCandidates: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-refund-empty",
+      candidates: [],
+    };
+    const braintreeLateCredit: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-late-credit",
+      reason: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      allowedResolutions: ["confirm", "bind_candidate", "mark_failed"],
+      candidates: [],
+    };
     const manualVoid: ReconciliationItem = {
       ...STRIPE_PENDING,
       operationId: "op-void-1",
@@ -1564,7 +1750,16 @@ describe("ReconciliationQueue component", () => {
       kind: "order_void",
       reason: "void_unknown",
     };
-    const matrix = [stripeCapture, stripeConfirm, stripeRefund, paypalRefund, braintreeRefund, manualVoid];
+    const matrix = [
+      stripeCapture,
+      stripeConfirm,
+      stripeRefund,
+      paypalRefund,
+      braintreeRefund,
+      braintreeRefundNoCandidates,
+      braintreeLateCredit,
+      manualVoid,
+    ];
 
     hooks.active = true;
     const render = () => {
@@ -1585,7 +1780,9 @@ describe("ReconciliationQueue component", () => {
     };
 
     const cases: [string, string[], string][] = [
-      ["op-bt-refund", ["confirm", "bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-refund", ["bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-refund-empty", ["bind_candidate", "mark_failed"], "bind_candidate"],
+      ["op-bt-late-credit", ["confirm", "bind_candidate", "mark_failed"], "confirm"],
       ["op-st-refund", ["mark_failed"], "mark_failed"],
       ["op-pp-refund", ["confirm", "bind_candidate", "mark_failed"], "confirm"],
       ["op-st-cap", ["confirm", "mark_failed"], "confirm"],
